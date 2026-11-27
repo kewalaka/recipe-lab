@@ -1,6 +1,6 @@
 # Recipe Lab
 
-A private household recipe library and cooking lab for storing recipes, running cooking experiments, and tracking planned and past meals.
+A recipe library and cooking lab for storing recipes, running cooking experiments, and tracking planned and past meals — initially for a private household, with potential to scale wider in a later phase.
 
 ## Language
 
