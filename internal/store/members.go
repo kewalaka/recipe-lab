@@ -20,11 +20,14 @@ type HouseholdMember struct {
 }
 
 func ParseAllowedEmails(raw string) []string {
-	parts := strings.Split(raw, ",")
-	seen := make(map[string]struct{}, len(parts))
-	out := make([]string, 0, len(parts))
-	for _, p := range parts {
-		email := strings.ToLower(strings.TrimSpace(p))
+	return normalizeEmails(strings.Split(raw, ","))
+}
+
+func normalizeEmails(rawEmails []string) []string {
+	seen := make(map[string]struct{}, len(rawEmails))
+	out := make([]string, 0, len(rawEmails))
+	for _, raw := range rawEmails {
+		email := strings.ToLower(strings.TrimSpace(raw))
 		if email == "" {
 			continue
 		}
@@ -46,19 +49,7 @@ func defaultDisplayName(email string) string {
 }
 
 func (s *Store) SyncHouseholdMembers(ctx context.Context, rawEmails []string) error {
-	seen := make(map[string]struct{}, len(rawEmails))
-	emails := make([]string, 0, len(rawEmails))
-	for _, raw := range rawEmails {
-		email := strings.ToLower(strings.TrimSpace(raw))
-		if email == "" {
-			continue
-		}
-		if _, exists := seen[email]; exists {
-			continue
-		}
-		seen[email] = struct{}{}
-		emails = append(emails, email)
-	}
+	emails := normalizeEmails(rawEmails)
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {

@@ -11,13 +11,20 @@ import (
 	"github.com/kewalaka/recipe-lab/internal/store"
 )
 
+type Store interface {
+	Ping(ctx context.Context) error
+	GetHouseholdMember(ctx context.Context, email string) (store.HouseholdMember, error)
+	CreateRecipe(ctx context.Context, in store.CreateRecipeInput) (store.Recipe, error)
+	GetRecipe(ctx context.Context, id string) (store.Recipe, error)
+}
+
 type Config struct {
 	AppEnv       string
 	DevUserEmail string
 }
 
 type Server struct {
-	store  *store.Store
+	store  Store
 	cfg    Config
 	mux    *http.ServeMux
 	webFS  fs.FS
@@ -27,7 +34,7 @@ type contextKey string
 
 const userContextKey contextKey = "authenticated_user"
 
-func New(st *store.Store, cfg Config, webFS fs.FS) *Server {
+func New(st Store, cfg Config, webFS fs.FS) *Server {
 	s := &Server{
 		store: st,
 		cfg:   cfg,
