@@ -43,3 +43,8 @@ Read before writing code and again at review.
 ## Deep Modules
 
 - Design **deep modules**: put a lot of behaviour behind a small interface, placed at a clean seam, testable through that interface. Use this language and these principles wherever code is being designed or restructured. The aim is leverage for callers, locality for maintainers, and testability for everyone.
+
+## Commits & Pull Requests
+
+- Use **Conventional Commits** (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`, etc.) for all commit messages and pull request titles.
+
