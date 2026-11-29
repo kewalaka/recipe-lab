@@ -40,6 +40,25 @@ func TestOriginVerifyAndProdStartupGuard(t *testing.T) {
 		}
 	})
 
+	t.Run("refuses to start when OIDC is configured without SESSION_SECRET", func(t *testing.T) {
+		_, err := server.New(s, server.Config{
+			AppEnv: "dev",
+			OIDC:   &stubOIDC{},
+		}, nil)
+		if err == nil {
+			t.Fatal("expected error when OIDC is configured without SESSION_SECRET")
+		}
+
+		_, err = server.New(s, server.Config{
+			AppEnv:        "dev",
+			OIDC:          &stubOIDC{},
+			SessionSecret: "   ",
+		}, nil)
+		if err == nil {
+			t.Fatal("expected error when OIDC is configured with blank SESSION_SECRET")
+		}
+	})
+
 	t.Run("enforces X-Origin-Verify on all routes except GET /healthz", func(t *testing.T) {
 		webFS := fstest.MapFS{
 			"index.html": {Data: []byte("<!doctype html><html><body>SPA</body></html>")},
@@ -462,6 +481,44 @@ func TestGoogleOIDCSessionLifecycleAndRevocation(t *testing.T) {
 	cleared := findCookie(logoutRec.Result().Cookies(), "recipelab_session")
 	if cleared == nil || cleared.MaxAge >= 0 {
 		t.Fatalf("expected cleared session cookie with MaxAge < 0, got %v", cleared)
+	}
+}
+
+func TestTransientStoreErrorPreservesSessionCookie(t *testing.T) {
+	s := newTestStore(t, "stu@example.com")
+	oidcStub := &stubOIDC{
+		identity: server.OIDCIdentity{Email: "stu@example.com", EmailVerified: true},
+	}
+
+	srv, err := server.New(s, server.Config{
+		AppEnv:             "prod",
+		PublicBaseURL:      "https://recipelab.eat",
+		OriginVerifySecret: "edge-secret",
+		SessionSecret:      "session-signing-secret-32-bytes!",
+		OIDC:               oidcStub,
+	}, nil)
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+
+	sessionCookie := loginViaOIDC(t, srv, "edge-secret")
+
+	// Simulate a transient SQLite failure by closing the underlying store.
+	if err := s.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/me", nil)
+	req.Header.Set("X-Origin-Verify", "edge-secret")
+	req.AddCookie(sessionCookie)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 on transient store error, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if cleared := findCookie(rec.Result().Cookies(), "recipelab_session"); cleared != nil {
+		t.Fatalf("expected session cookie to be preserved on transient store error, got Set-Cookie: %+v", cleared)
 	}
 }
 

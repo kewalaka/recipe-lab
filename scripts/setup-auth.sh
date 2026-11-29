@@ -206,6 +206,21 @@ _gen_secret() {
   fi
 }
 
+_ensure_gitignored() {
+  local target="$1" repo_root rel
+  command -v git >/dev/null 2>&1 || return 0
+  repo_root=$(git rev-parse --show-toplevel 2>/dev/null) || return 0
+  if git check-ignore -q "$target" 2>/dev/null; then
+    return 0
+  fi
+  rel="${target#"$repo_root"/}"
+  rel="${rel#./}"
+  if [[ "$rel" != /* && "$rel" != ../* ]]; then
+    printf '\n%s\n' "$rel" >> "$repo_root/.gitignore"
+    printf '  %s✓ added%s %s to .gitignore\n' "$GREEN" "$RESET" "$rel"
+  fi
+}
+
 _ensure_secret() {
   local key="$1" regen_prompt="$2" existing
   existing=$(_existing "$key" || true)
@@ -224,6 +239,10 @@ _ensure_secret() {
 run_wizard() {
 
 TOTAL_STAGES=5
+PROD_ENV_FILE="${PROD_ENV_FILE:-.env.prod}"
+
+_ensure_gitignored "$ENV_FILE"
+_ensure_gitignored "$PROD_ENV_FILE"
 
 banner "Recipe Lab — Auth, Edge Security & Agent Bearer Setup"
 
@@ -258,11 +277,15 @@ write_env GOOGLE_CLIENT_SECRET "$GOOGLE_CLIENT_SECRET"
 
 # ── Stage 3: Session & Edge Origin Secrets ───────────────────────────────
 stage "Generate SESSION_SECRET & ORIGIN_VERIFY_SECRET"
-say "Session cookies are signed with SESSION_SECRET, and Cloudflare sends"
-say "ORIGIN_VERIFY_SECRET in the X-Origin-Verify header to Azure Container Apps."
+say "Session cookies are signed with SESSION_SECRET (written to $ENV_FILE)."
+say "ORIGIN_VERIFY_SECRET is production-only (sent by the Cloudflare Worker to ACA)"
+say "so it is written to $PROD_ENV_FILE instead of $ENV_FILE to avoid blocking local dev."
 
 _ensure_secret SESSION_SECRET "Regenerate SESSION_SECRET (invalidates existing sessions)?"
+local_env_file="$ENV_FILE"
+ENV_FILE="$PROD_ENV_FILE"
 _ensure_secret ORIGIN_VERIFY_SECRET "Regenerate ORIGIN_VERIFY_SECRET (must also update Cloudflare Worker)?"
+ENV_FILE="$local_env_file"
 
 # ── Stage 4: Optional Agent Static Bearer Token ──────────────────────────
 stage "Optional: Agent Static Bearer Token"
@@ -280,7 +303,7 @@ fi
 # ── Stage 5: Push Secrets to GitHub Actions (Prod) ───────────────────────
 stage "Sync Prod Auth Secrets to GitHub Actions"
 say "If you deploy via GitHub Actions, we can upload these secrets now using gh."
-note "Remember to also set the same ORIGIN_VERIFY_SECRET on the Cloudflare Worker."
+note "Remember to also set the same ORIGIN_VERIFY_SECRET (from $PROD_ENV_FILE) on the Cloudflare Worker."
 if confirm "Upload auth secrets to GitHub Actions repository secrets?"; then
   set_secret ALLOWED_EMAILS "$ALLOWED_EMAILS"
   set_secret GOOGLE_CLIENT_ID "$GOOGLE_CLIENT_ID"
@@ -294,6 +317,11 @@ if confirm "Upload auth secrets to GitHub Actions repository secrets?"; then
 fi
 
 finish
+
+say "Next step — export your local env file before starting the server:"
+note "  set -a; source \"$ENV_FILE\"; set +a"
+note "  go run ./cmd/recipelab"
+printf '\n'
 }
 
 run_wizard "$@"; exit

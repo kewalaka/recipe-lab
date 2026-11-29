@@ -85,7 +85,10 @@ async function parseError(res: Response): Promise<string> {
 export async function createRecipe(payload: CreateRecipePayload): Promise<Recipe> {
   const res = await fetch('/api/recipes', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'fetch',
+    },
     body: JSON.stringify(payload),
   });
   if (!res.ok) {

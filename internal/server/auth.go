@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/coreos/go-oidc/v3/oidc"
+	"github.com/kewalaka/recipe-lab/internal/store"
 	"golang.org/x/oauth2"
 )
 
@@ -255,7 +256,12 @@ func (s *Server) handleAuthCallback(w http.ResponseWriter, r *http.Request) {
 
 	member, err := s.store.GetHouseholdMember(r.Context(), identity.Email)
 	if err != nil {
-		writeError(w, http.StatusForbidden, "not a household member")
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusForbidden, "not a household member")
+			return
+		}
+		s.logger.Error("failed to look up household member during oidc callback", "error", err)
+		writeError(w, http.StatusServiceUnavailable, "database unavailable")
 		return
 	}
 

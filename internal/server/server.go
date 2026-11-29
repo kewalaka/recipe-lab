@@ -39,6 +39,9 @@ func (c Config) Validate() error {
 	if c.AppEnv == "prod" && strings.TrimSpace(c.OriginVerifySecret) == "" {
 		return errors.New("ORIGIN_VERIFY_SECRET is required when APP_ENV=prod")
 	}
+	if c.OIDC != nil && strings.TrimSpace(c.SessionSecret) == "" {
+		return errors.New("SESSION_SECRET is required when Google OIDC is configured")
+	}
 	return nil
 }
 
@@ -147,8 +150,13 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 			}
 			member, err := s.store.GetHouseholdMember(r.Context(), claims.Email)
 			if err != nil {
-				s.clearSessionCookie(w)
-				writeError(w, http.StatusUnauthorized, "unauthorized")
+				if errors.Is(err, store.ErrNotFound) {
+					s.clearSessionCookie(w)
+					writeError(w, http.StatusUnauthorized, "unauthorized")
+					return
+				}
+				s.logger.Error("failed to verify household membership", "error", err)
+				writeError(w, http.StatusServiceUnavailable, "database unavailable")
 				return
 			}
 			if !s.verifyCSRF(r) {
