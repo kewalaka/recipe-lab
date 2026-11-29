@@ -161,9 +161,11 @@ resource environment 'Microsoft.App/managedEnvironments@2026-01-01' = {
 }
 
 // App-level secrets (ORIGIN_VERIFY_SECRET, SESSION_SECRET, Google OIDC, AGENT_API_TOKEN)
-// are intentionally NOT declared here so Bicep does not manage or overwrite them.
-// Set them via `scripts/setup-production.sh` (`az containerapp secret set` + `update --set-env-vars`).
-// CI deploys new container images via `az containerapp update --image` which preserves all secrets and env vars.
+// are intentionally NOT declared in configuration.secrets so secret values stay out of IaC.
+// Set them via `scripts/setup-production.sh` Stage 5 (`az containerapp secret set` + `update --set-env-vars`).
+// Note: ARM PUT replaces template.containers[0].env, so CI deploys via `az containerapp update --image`
+// (never Bicep). If you re-run this template on an existing app, pass its current containerImage and
+// re-run Stage 5 (`bash scripts/setup-production.sh --from 5`) to re-bind secretref env vars.
 resource containerApp 'Microsoft.App/containerApps@2026-01-01' = {
   name: containerAppName
   location: location

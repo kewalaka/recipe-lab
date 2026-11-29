@@ -283,21 +283,36 @@ if should_run 2; then
   stage "Provision Azure infrastructure via Bicep"
   say "Deploys infra/main.bicep in australiaeast: ACA Express (0..1 replicas, Single revision),"
   say "Hot LRS Storage (14-day soft delete + versioning), AI Foundry (gpt-5.4-nano & mini), and Managed Identity."
-  note "Uses a public placeholder image on first deploy so it succeeds before GHCR has an image."
-  note "App secrets are NOT managed by Bicep, so re-running Bicep will not erase them."
+  note "Uses a public placeholder image on first deploy; preserves the running image if the app already exists."
+  note "If re-running Stage 2 on an already-configured app, also re-run Stage 5 to re-bind secretref env vars."
 
   if confirm "Deploy infra/main.bicep to $AZURE_RESOURCE_GROUP now?"; then
+    EXISTING_IMAGE=$(az_docker containerapp show \
+      --resource-group "$AZURE_RESOURCE_GROUP" \
+      --name "${ACA_APP_NAME:-ca-recipelab-prod}" \
+      --query "properties.template.containers[0].image" \
+      -o tsv 2>/dev/null || true)
+
+    BICEP_PARAMS=()
+    if [[ -n "$EXISTING_IMAGE" ]]; then
+      say "Preserving existing container image: $EXISTING_IMAGE"
+      BICEP_PARAMS+=(--parameters "containerImage=${EXISTING_IMAGE}")
+    fi
+
     az_docker deployment group create \
       --resource-group "$AZURE_RESOURCE_GROUP" \
       --name recipelab-infra \
       --template-file infra/main.bicep \
+      "${BICEP_PARAMS[@]}" \
       -o none
 
-    ACA_APP_NAME=$(az_docker deployment group show -g "$AZURE_RESOURCE_GROUP" -n recipelab-infra --query properties.outputs.acaAppName.value -o tsv)
-    ACA_ORIGIN=$(az_docker deployment group show -g "$AZURE_RESOURCE_GROUP" -n recipelab-infra --query properties.outputs.acaOrigin.value -o tsv)
-    AZURE_MANAGED_IDENTITY_CLIENT_ID=$(az_docker deployment group show -g "$AZURE_RESOURCE_GROUP" -n recipelab-infra --query properties.outputs.managedIdentityClientId.value -o tsv)
-    AZURE_STORAGE_ACCOUNT=$(az_docker deployment group show -g "$AZURE_RESOURCE_GROUP" -n recipelab-infra --query properties.outputs.storageAccountName.value -o tsv)
-    AZURE_OPENAI_ENDPOINT=$(az_docker deployment group show -g "$AZURE_RESOURCE_GROUP" -n recipelab-infra --query properties.outputs.foundryEndpoint.value -o tsv)
+    IFS=$'\t' read -r ACA_APP_NAME ACA_ORIGIN AZURE_MANAGED_IDENTITY_CLIENT_ID AZURE_STORAGE_ACCOUNT AZURE_OPENAI_ENDPOINT < <(
+      az_docker deployment group show \
+        -g "$AZURE_RESOURCE_GROUP" \
+        -n recipelab-infra \
+        --query "[properties.outputs.acaAppName.value, properties.outputs.acaOrigin.value, properties.outputs.managedIdentityClientId.value, properties.outputs.storageAccountName.value, properties.outputs.foundryEndpoint.value]" \
+        -o tsv
+    )
 
     write_env ACA_APP_NAME "$ACA_APP_NAME"
     write_env ACA_ORIGIN "$ACA_ORIGIN"
@@ -443,19 +458,36 @@ if should_run 6; then
   pause "Press Enter once the proxied DNS record for recipelab.eat is in place"
 
   say "Next, deploy the Worker from cloudflare/ with ACA_ORIGIN=${ACA_ORIGIN:-<set in Stage 2>}."
-  step "Run in Docker (interactive browser login on first run):"
-  note "  docker run --rm -it -v \"\$PWD/cloudflare:/work\" -w /work node:22-alpine sh -c 'npx wrangler login && npx wrangler deploy --var \"ACA_ORIGIN:${ACA_ORIGIN}\" && printf \"%s\" \"\$ORIGIN_VERIFY_SECRET\" | npx wrangler secret put ORIGIN_VERIFY_SECRET'"
-  if confirm "Run Cloudflare Worker deployment via Docker now (requires CLOUDFLARE_API_TOKEN or interactive login)?"; then
-    docker run --rm -it \
-      -v "$PWD/cloudflare:/work" \
-      -w /work \
-      -e "ORIGIN_VERIFY_SECRET=${ORIGIN_VERIFY_SECRET}" \
-      -e "ACA_ORIGIN=${ACA_ORIGIN}" \
-      node:22-alpine sh -c '
-        npx --yes wrangler@4 login
-        npx --yes wrangler@4 deploy --var "ACA_ORIGIN:${ACA_ORIGIN}"
-        printf "%s" "$ORIGIN_VERIFY_SECRET" | npx --yes wrangler@4 secret put ORIGIN_VERIFY_SECRET
-      '
+  note "Recommended: create a Cloudflare API Token (Edit Cloudflare Workers template) or leave blank for interactive OAuth."
+  if confirm "Run Cloudflare Worker deployment via Docker now?"; then
+    ask_secret CLOUDFLARE_API_TOKEN "Cloudflare API Token (or Enter for interactive OAuth)"
+    if [[ -n "$CLOUDFLARE_API_TOKEN" ]]; then
+      docker run --rm -i \
+        -v "$PWD/cloudflare:/work" \
+        -w /work \
+        -e "CLOUDFLARE_API_TOKEN=${CLOUDFLARE_API_TOKEN}" \
+        -e "ORIGIN_VERIFY_SECRET=${ORIGIN_VERIFY_SECRET}" \
+        -e "ACA_ORIGIN=${ACA_ORIGIN}" \
+        node:22-alpine sh -c '
+          set -e
+          npx --yes wrangler@4 deploy --var "ACA_ORIGIN:${ACA_ORIGIN}"
+          printf "%s" "$ORIGIN_VERIFY_SECRET" | npx --yes wrangler@4 secret put ORIGIN_VERIFY_SECRET
+        '
+    else
+      note "Open the printed Cloudflare OAuth URL in your browser (port 8976 is forwarded for the callback)."
+      docker run --rm -it \
+        -p 8976:8976 \
+        -v "$PWD/cloudflare:/work" \
+        -w /work \
+        -e "ORIGIN_VERIFY_SECRET=${ORIGIN_VERIFY_SECRET}" \
+        -e "ACA_ORIGIN=${ACA_ORIGIN}" \
+        node:22-alpine sh -c '
+          set -e
+          npx --yes wrangler@4 login --browser=false
+          npx --yes wrangler@4 deploy --var "ACA_ORIGIN:${ACA_ORIGIN}"
+          printf "%s" "$ORIGIN_VERIFY_SECRET" | npx --yes wrangler@4 secret put ORIGIN_VERIFY_SECRET
+        '
+    fi
   else
     SKIPPED+=("Cloudflare Worker deploy (cloudflare/)")
   fi

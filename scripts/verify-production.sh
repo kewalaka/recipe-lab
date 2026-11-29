@@ -47,8 +47,8 @@ fi
 echo "    PASS: unauthenticated /api/* returned 401"
 
 if [[ -z "${AGENT_API_TOKEN:-}" ]]; then
-  echo "==> Skipping Litestream restore drill: AGENT_API_TOKEN is not set."
-  exit 0
+  echo "FAIL: AGENT_API_TOKEN is required to run the production Litestream restore drill." >&2
+  exit 1
 fi
 
 echo "==> 4. Running production Litestream restore drill..."
@@ -76,19 +76,62 @@ if [[ -z "$ACTIVE_REV" ]]; then
   exit 1
 fi
 
+OLD_REPLICAS=$(az_docker containerapp replica list \
+  --name "$ACA_APP_NAME" \
+  --resource-group "$AZURE_RESOURCE_GROUP" \
+  --revision "$ACTIVE_REV" \
+  --query "[].name" \
+  -o tsv || true)
+
 az_docker containerapp revision restart \
   --name "$ACA_APP_NAME" \
   --resource-group "$AZURE_RESOURCE_GROUP" \
   --revision "$ACTIVE_REV" \
   -o none
-echo "    Restarted revision ${ACTIVE_REV}; waiting for cold-start healthz..."
+echo "    Restarted revision ${ACTIVE_REV}; waiting for old replica(s) to terminate..."
 
+if [[ -n "$OLD_REPLICAS" ]]; then
+  REPLICA_GONE=false
+  for _ in $(seq 1 30); do
+    CUR_REPLICAS=$(az_docker containerapp replica list \
+      --name "$ACA_APP_NAME" \
+      --resource-group "$AZURE_RESOURCE_GROUP" \
+      --revision "$ACTIVE_REV" \
+      --query "[].name" \
+      -o tsv || true)
+    STILL_RUNNING=false
+    while IFS= read -r old_rep; do
+      [[ -z "$old_rep" ]] && continue
+      if printf '%s\n' "$CUR_REPLICAS" | grep -Fxq "$old_rep"; then
+        STILL_RUNNING=true
+        break
+      fi
+    done <<< "$OLD_REPLICAS"
+    if [[ "$STILL_RUNNING" == false ]]; then
+      REPLICA_GONE=true
+      break
+    fi
+    sleep 2
+  done
+  if [[ "$REPLICA_GONE" != true ]]; then
+    echo "FAIL: pre-restart replica(s) did not terminate within 60s" >&2
+    exit 1
+  fi
+fi
+
+echo "    Old replica terminated; triggering cold start and waiting for /healthz..."
+HEALTHZ_OK=false
 for _ in $(seq 1 60); do
   if [[ "$(curl -s -o /dev/null -w '%{http_code}' "${PUBLIC_BASE_URL}/healthz")" == "200" ]]; then
+    HEALTHZ_OK=true
     break
   fi
   sleep 2
 done
+if [[ "$HEALTHZ_OK" != true ]]; then
+  echo "FAIL: ${PUBLIC_BASE_URL}/healthz did not return 200 within 120s after cold start" >&2
+  exit 1
+fi
 
 echo "==> 6. Reading Recipe ${RECIPE_ID} back after cold start..."
 FETCHED_JSON=$(curl -sf "${PUBLIC_BASE_URL}/api/recipes/${RECIPE_ID}" \
