@@ -22,6 +22,9 @@ type Store interface {
 	GetHouseholdMember(ctx context.Context, email string) (store.HouseholdMember, error)
 	CreateRecipe(ctx context.Context, in store.CreateRecipeInput) (store.Recipe, error)
 	GetRecipe(ctx context.Context, id string) (store.Recipe, error)
+	ListRecipes(ctx context.Context, filter store.ListRecipesFilter) ([]store.RecipeSummary, error)
+	UpdateRecipe(ctx context.Context, id string, in store.UpdateRecipeInput) (store.Recipe, error)
+	ListTags(ctx context.Context) ([]store.TagCount, error)
 }
 
 type Config struct {
@@ -115,8 +118,11 @@ func (s *Server) registerRoutes() {
 
 	apiMux := http.NewServeMux()
 	apiMux.HandleFunc("GET /api/me", s.handleMe)
+	apiMux.HandleFunc("GET /api/recipes", s.handleListRecipes)
 	apiMux.HandleFunc("POST /api/recipes", s.handleCreateRecipe)
 	apiMux.HandleFunc("GET /api/recipes/{id}", s.handleGetRecipe)
+	apiMux.HandleFunc("PATCH /api/recipes/{id}", s.handlePatchRecipe)
+	apiMux.HandleFunc("GET /api/tags", s.handleListTags)
 
 	s.mux.Handle("/api/", s.requireAuth(apiMux))
 

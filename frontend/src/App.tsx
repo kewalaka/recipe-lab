@@ -12,7 +12,9 @@ import {
   Users,
   UtensilsCrossed,
 } from 'lucide-react';
-import { createRecipe, getRecipe, Recipe, SourceKind } from './api';
+import { createRecipe, getRecipe, Recipe, SourceKind, updateRecipe } from './api';
+import { LibraryView } from './components/LibraryView';
+import { InlineTagEditor } from './components/InlineTagEditor';
 
 type Tab = 'meals' | 'library' | 'lab' | 'import' | 'new' | 'detail' | 'settings' | 'profile';
 
@@ -60,6 +62,8 @@ export function App() {
   ]);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [savingTags, setSavingTags] = useState(false);
+  const [tagError, setTagError] = useState<string | null>(null);
 
   useEffect(() => {
     const onPopState = () => {
@@ -217,68 +221,17 @@ export function App() {
 
       <main className="max-w-4xl mx-auto px-6">
         {tab === 'library' && (
-          <section className="space-y-6">
-            <div className="flex items-center justify-between">
-              <div>
-                <h1 className="text-2xl font-semibold tracking-tight">Library</h1>
-                <p className="text-sm text-stone-500 mt-0.5">
-                  Your household recipes, ready for the kitchen.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  resetForm();
-                  navigateTab('new');
-                }}
-                className="inline-flex items-center gap-2 rounded-full bg-stone-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-stone-800 transition-colors cursor-pointer"
-              >
-                <Plus className="w-4 h-4" />
-                New Recipe
-              </button>
-            </div>
-
-            {recipe ? (
-              <div className="bg-white rounded-2xl p-5 ring-1 ring-stone-200/80 flex items-center justify-between">
-                <div>
-                  <span className="inline-block text-xs font-medium px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-900 mb-2">
-                    {recipe.is_tried ? 'Tried' : 'Untried'}
-                  </span>
-                  <h2 className="text-base font-semibold text-stone-900">{recipe.title}</h2>
-                  {recipe.description && (
-                    <p className="text-sm text-stone-500 mt-0.5">{recipe.description}</p>
-                  )}
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    window.history.pushState({}, '', `/recipes/${encodeURIComponent(recipe.id)}`);
-                    setTab('detail');
-                  }}
-                  className="text-sm font-medium text-stone-700 hover:text-stone-900 px-3 py-1.5 rounded-lg hover:bg-stone-100 cursor-pointer"
-                >
-                  View
-                </button>
-              </div>
-            ) : (
-              <div className="bg-white rounded-2xl p-8 ring-1 ring-stone-200/80 text-center space-y-3">
-                <p className="text-stone-600 text-sm">
-                  Add your first Recipe to start building the household library.
-                </p>
-                <button
-                  type="button"
-                  onClick={() => {
-                    resetForm();
-                    navigateTab('new');
-                  }}
-                  className="inline-flex items-center gap-2 rounded-full bg-stone-900 px-4 py-2 text-sm font-medium text-white hover:bg-stone-800 cursor-pointer"
-                >
-                  <Plus className="w-4 h-4" />
-                  Create a Recipe
-                </button>
-              </div>
-            )}
-          </section>
+          <LibraryView
+            onSelectRecipe={(id) => {
+              setRecipeId(id);
+              window.history.pushState({}, '', `/recipes/${encodeURIComponent(id)}`);
+              setTab('detail');
+            }}
+            onNewRecipe={() => {
+              resetForm();
+              navigateTab('new');
+            }}
+          />
         )}
 
         {tab === 'new' && (
@@ -670,6 +623,34 @@ export function App() {
                   {recipe.description && (
                     <p className="text-stone-600 text-sm">{recipe.description}</p>
                   )}
+                  <div className="pt-1 space-y-1.5">
+                    <InlineTagEditor
+                      tags={recipe.tags}
+                      saving={savingTags}
+                      onChangeTags={async (nextTags) => {
+                        const targetId = recipe.id;
+                        setSavingTags(true);
+                        setTagError(null);
+                        try {
+                          const updated = await updateRecipe(targetId, { tags: nextTags });
+                          setRecipe((current) =>
+                            current && current.id === targetId ? updated : current
+                          );
+                        } catch (err: unknown) {
+                          setTagError(
+                            err instanceof Error ? err.message : 'Could not update tags'
+                          );
+                        } finally {
+                          setSavingTags(false);
+                        }
+                      }}
+                    />
+                    {tagError && (
+                      <p role="alert" className="text-xs text-red-700">
+                        {tagError}
+                      </p>
+                    )}
+                  </div>
                 </div>
 
                 <div className="flex flex-wrap gap-4 text-sm text-stone-600 border-y border-stone-100 py-3">

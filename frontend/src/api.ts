@@ -59,6 +59,38 @@ export interface Recipe {
   active_version: RecipeVersion;
 }
 
+export interface RecipeSummary {
+  id: string;
+  title: string;
+  description: string;
+  hero_image_key: string | null;
+  is_favourite: boolean;
+  is_retired: boolean;
+  is_tried: boolean;
+  in_cook_next: boolean;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+  tags: string[];
+  servings: number;
+  servings_unit: string;
+  prep_time_min: number | null;
+  cook_time_min: number | null;
+}
+
+export type LibraryStatus = 'all' | 'favourites' | 'untried' | 'tried' | 'retired';
+export type LibrarySort = 'recently_added' | 'az';
+
+export interface TagCount {
+  name: string;
+  count: number;
+}
+
+export interface TagsResponse {
+  tags: TagCount[];
+  starter_vocabulary: string[];
+}
+
 export interface CreateRecipePayload {
   title: string;
   description?: string;
@@ -70,6 +102,14 @@ export interface CreateRecipePayload {
   steps: Step[];
   notes?: string;
   sources: Array<{ kind: SourceKind; label: string; url: string }>;
+  tags?: string[];
+}
+
+export interface PatchRecipePayload {
+  is_favourite?: boolean;
+  is_retired?: boolean;
+  is_tried?: boolean;
+  tags?: string[];
 }
 
 async function parseError(res: Response): Promise<string> {
@@ -103,4 +143,57 @@ export async function getRecipe(id: string): Promise<Recipe> {
     throw new Error(await parseError(res));
   }
   return (await res.json()) as Recipe;
+}
+
+export async function listRecipes(params: {
+  status?: LibraryStatus;
+  tags?: string[];
+  sort?: LibrarySort;
+  q?: string;
+}): Promise<RecipeSummary[]> {
+  const sp = new URLSearchParams();
+  if (params.status && params.status !== 'all') {
+    sp.set('status', params.status);
+  }
+  if (params.tags) {
+    for (const tag of params.tags) {
+      sp.append('tag', tag);
+    }
+  }
+  if (params.sort) {
+    sp.set('sort', params.sort);
+  }
+  if (params.q && params.q.trim() !== '') {
+    sp.set('q', params.q.trim());
+  }
+  const qs = sp.toString();
+  const res = await fetch(`/api/recipes${qs ? `?${qs}` : ''}`);
+  if (!res.ok) {
+    throw new Error(await parseError(res));
+  }
+  const data = (await res.json()) as { recipes: RecipeSummary[] };
+  return data.recipes;
+}
+
+export async function updateRecipe(id: string, patch: PatchRecipePayload): Promise<Recipe> {
+  const res = await fetch(`/api/recipes/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'fetch',
+    },
+    body: JSON.stringify(patch),
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res));
+  }
+  return (await res.json()) as Recipe;
+}
+
+export async function listTags(): Promise<TagsResponse> {
+  const res = await fetch('/api/tags');
+  if (!res.ok) {
+    throw new Error(await parseError(res));
+  }
+  return (await res.json()) as TagsResponse;
 }

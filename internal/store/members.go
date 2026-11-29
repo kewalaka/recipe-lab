@@ -9,7 +9,10 @@ import (
 	"time"
 )
 
-var ErrNotFound = errors.New("not found")
+var (
+	ErrNotFound     = errors.New("not found")
+	ErrInvalidInput = errors.New("invalid input")
+)
 
 type HouseholdMember struct {
 	Email           string `json:"email"`
