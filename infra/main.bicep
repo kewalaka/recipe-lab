@@ -187,7 +187,6 @@ resource containerApp 'Microsoft.App/containerApps@2026-07-01' = {
       }
     }
     template: {
-      terminationGracePeriodSeconds: 30
       containers: [
         {
           name: 'recipelab'
