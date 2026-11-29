@@ -1,0 +1,115 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+type Store struct {
+	db *sql.DB
+}
+
+func Open(dbPath string) (*Store, error) {
+	if dbPath == "" {
+		return nil, fmt.Errorf("db path is required")
+	}
+
+	if dbPath != ":memory:" {
+		if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+			return nil, fmt.Errorf("create db directory: %w", err)
+		}
+	}
+
+	dsn := buildDSN(dbPath)
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+
+	// Single-writer SQLite connection avoids SQLITE_BUSY within a single process,
+	// while per-connection DSN pragmas guarantee foreign_keys and busy_timeout on every connection.
+	db.SetMaxOpenConns(1)
+
+	s := &Store{db: db}
+	if err := s.initSchema(context.Background()); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+
+	return s, nil
+}
+
+func buildDSN(dbPath string) string {
+	params := url.Values{}
+	params.Add("_pragma", "foreign_keys(1)")
+	params.Add("_pragma", "busy_timeout(5000)")
+	if dbPath != ":memory:" {
+		params.Add("_pragma", "journal_mode(WAL)")
+	}
+	u := url.URL{
+		Scheme:   "file",
+		Opaque:   dbPath,
+		RawQuery: params.Encode(),
+	}
+	return u.String()
+}
+
+func (s *Store) initSchema(ctx context.Context) error {
+	var version int
+	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		return fmt.Errorf("read schema version: %w", err)
+	}
+
+	if version == currentSchemaVersion {
+		return nil
+	}
+	if version > currentSchemaVersion {
+		return fmt.Errorf("database schema version %d is newer than supported version %d", version, currentSchemaVersion)
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin schema init tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, schemaV1SQL); err != nil {
+		return fmt.Errorf("apply v1 schema: %w", err)
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	if _, err := tx.ExecContext(ctx, `
+		INSERT OR IGNORE INTO instance_config (id, cookbook_title, timezone, updated_at)
+		VALUES (1, 'Recipe Lab', 'Pacific/Auckland', ?)
+	`, now); err != nil {
+		return fmt.Errorf("seed instance_config: %w", err)
+	}
+
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", currentSchemaVersion)); err != nil {
+		return fmt.Errorf("set schema version: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit schema init tx: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) DB() *sql.DB {
+	return s.db
+}
+
+func (s *Store) Ping(ctx context.Context) error {
+	return s.db.PingContext(ctx)
+}
+
+func (s *Store) Close() error {
+	return s.db.Close()
+}

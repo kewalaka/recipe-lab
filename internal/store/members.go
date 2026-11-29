@@ -1,0 +1,110 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+)
+
+var ErrNotFound = errors.New("not found")
+
+type HouseholdMember struct {
+	Email           string `json:"email"`
+	DisplayName     string `json:"display_name"`
+	WakeLockDefault bool   `json:"wake_lock_default"`
+	CreatedAt       string `json:"created_at"`
+	UpdatedAt       string `json:"updated_at"`
+}
+
+func ParseAllowedEmails(raw string) []string {
+	return normalizeEmails(strings.Split(raw, ","))
+}
+
+func normalizeEmails(rawEmails []string) []string {
+	seen := make(map[string]struct{}, len(rawEmails))
+	out := make([]string, 0, len(rawEmails))
+	for _, raw := range rawEmails {
+		email := strings.ToLower(strings.TrimSpace(raw))
+		if email == "" {
+			continue
+		}
+		if _, exists := seen[email]; exists {
+			continue
+		}
+		seen[email] = struct{}{}
+		out = append(out, email)
+	}
+	return out
+}
+
+func defaultDisplayName(email string) string {
+	local, _, _ := strings.Cut(email, "@")
+	if local == "" {
+		return email
+	}
+	return strings.ToUpper(local[:1]) + local[1:]
+}
+
+func (s *Store) SyncHouseholdMembers(ctx context.Context, rawEmails []string) error {
+	emails := normalizeEmails(rawEmails)
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin sync household members tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	for _, email := range emails {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT OR IGNORE INTO household_members (email, display_name, wake_lock_default, created_at, updated_at)
+			VALUES (?, ?, 1, ?, ?)
+		`, email, defaultDisplayName(email), now, now); err != nil {
+			return fmt.Errorf("insert household member %q: %w", email, err)
+		}
+	}
+
+	if len(emails) == 0 {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM household_members`); err != nil {
+			return fmt.Errorf("clear household members: %w", err)
+		}
+	} else {
+		placeholders := make([]string, len(emails))
+		args := make([]any, len(emails))
+		for i, email := range emails {
+			placeholders[i] = "?"
+			args[i] = email
+		}
+		query := fmt.Sprintf("DELETE FROM household_members WHERE email NOT IN (%s)", strings.Join(placeholders, ","))
+		if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+			return fmt.Errorf("prune household members: %w", err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit sync household members tx: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) GetHouseholdMember(ctx context.Context, email string) (HouseholdMember, error) {
+	normalized := strings.ToLower(strings.TrimSpace(email))
+	var m HouseholdMember
+	var wakeLock int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT email, display_name, wake_lock_default, created_at, updated_at
+		FROM household_members
+		WHERE email = ?
+	`, normalized).Scan(&m.Email, &m.DisplayName, &wakeLock, &m.CreatedAt, &m.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return HouseholdMember{}, ErrNotFound
+	}
+	if err != nil {
+		return HouseholdMember{}, fmt.Errorf("get household member: %w", err)
+	}
+	m.WakeLockDefault = wakeLock != 0
+	return m, nil
+}
