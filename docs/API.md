@@ -6,7 +6,8 @@ All JSON API endpoints live under `/api/*` and return `{ "error": "..." }` on er
 
 ### Edge Origin Verification (`X-Origin-Verify`)
 
-- In `APP_ENV=prod`, the server refuses to start when `ORIGIN_VERIFY_SECRET` is unset.
+- `APP_ENV` must be explicitly set to `prod` or `dev`; any unset or unrecognized value fails startup.
+- In `APP_ENV=prod`, the server refuses to start unless `ORIGIN_VERIFY_SECRET`, `SESSION_SECRET`, and an `https://` `PUBLIC_BASE_URL` are configured.
 - Whenever `ORIGIN_VERIFY_SECRET` is configured, every request except `GET /healthz` must include a matching `X-Origin-Verify` header (compared in constant time) or receives `403 { "error": "forbidden" }`.
 
 ### Auth Resolution Order (`/api/*`)

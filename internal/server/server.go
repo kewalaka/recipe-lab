@@ -5,9 +5,11 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"path"
 	"strings"
 	"time"
@@ -36,8 +38,20 @@ type Config struct {
 }
 
 func (c Config) Validate() error {
-	if c.AppEnv == "prod" && strings.TrimSpace(c.OriginVerifySecret) == "" {
-		return errors.New("ORIGIN_VERIFY_SECRET is required when APP_ENV=prod")
+	if c.AppEnv != "prod" && c.AppEnv != "dev" {
+		return fmt.Errorf("APP_ENV must be \"prod\" or \"dev\", got %q", c.AppEnv)
+	}
+	if c.AppEnv == "prod" {
+		if strings.TrimSpace(c.OriginVerifySecret) == "" {
+			return errors.New("ORIGIN_VERIFY_SECRET is required when APP_ENV=prod")
+		}
+		if strings.TrimSpace(c.SessionSecret) == "" {
+			return errors.New("SESSION_SECRET is required when APP_ENV=prod")
+		}
+		u, err := url.Parse(strings.TrimSpace(c.PublicBaseURL))
+		if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" {
+			return errors.New("PUBLIC_BASE_URL must be an https:// URL when APP_ENV=prod")
+		}
 	}
 	if c.OIDC != nil && strings.TrimSpace(c.SessionSecret) == "" {
 		return errors.New("SESSION_SECRET is required when Google OIDC is configured")

@@ -34,7 +34,12 @@ func TestHealthzAndAPIAuthGating(t *testing.T) {
 	s := newTestStore(t, "stu@example.com")
 
 	t.Run("healthz returns 200 unauthenticated", func(t *testing.T) {
-		srv, err := server.New(s, server.Config{AppEnv: "prod", OriginVerifySecret: "test-origin-secret"}, nil)
+		srv, err := server.New(s, server.Config{
+			AppEnv:             "prod",
+			PublicBaseURL:      "https://recipelab.eat",
+			OriginVerifySecret: "test-origin-secret",
+			SessionSecret:      "session-signing-secret-32-bytes!",
+		}, nil)
 		if err != nil {
 			t.Fatalf("server.New: %v", err)
 		}
@@ -50,7 +55,9 @@ func TestHealthzAndAPIAuthGating(t *testing.T) {
 	t.Run("api returns 401 in prod even when DEV_USER_EMAIL is set", func(t *testing.T) {
 		srv, err := server.New(s, server.Config{
 			AppEnv:             "prod",
+			PublicBaseURL:      "https://recipelab.eat",
 			OriginVerifySecret: "test-origin-secret",
+			SessionSecret:      "session-signing-secret-32-bytes!",
 			DevUserEmail:       "stu@example.com",
 		}, nil)
 		if err != nil {

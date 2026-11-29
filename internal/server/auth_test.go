@@ -21,9 +21,22 @@ import (
 func TestOriginVerifyAndProdStartupGuard(t *testing.T) {
 	s := newTestStore(t, "stu@example.com")
 
+	t.Run("refuses to start when APP_ENV is empty or unrecognized", func(t *testing.T) {
+		for _, env := range []string{"", "production", "Prod", "staging"} {
+			_, err := server.New(s, server.Config{
+				AppEnv: env,
+			}, nil)
+			if err == nil {
+				t.Fatalf("expected error for APP_ENV=%q", env)
+			}
+		}
+	})
+
 	t.Run("refuses to start in prod when ORIGIN_VERIFY_SECRET is unset", func(t *testing.T) {
 		_, err := server.New(s, server.Config{
-			AppEnv: "prod",
+			AppEnv:        "prod",
+			PublicBaseURL: "https://recipelab.eat",
+			SessionSecret: "session-signing-secret-32-bytes!",
 		}, nil)
 		if err == nil {
 			t.Fatal("expected error when starting in prod without ORIGIN_VERIFY_SECRET")
@@ -33,10 +46,37 @@ func TestOriginVerifyAndProdStartupGuard(t *testing.T) {
 	t.Run("refuses to start in prod when ORIGIN_VERIFY_SECRET is whitespace", func(t *testing.T) {
 		_, err := server.New(s, server.Config{
 			AppEnv:             "prod",
+			PublicBaseURL:      "https://recipelab.eat",
+			SessionSecret:      "session-signing-secret-32-bytes!",
 			OriginVerifySecret: "   ",
 		}, nil)
 		if err == nil {
 			t.Fatal("expected error when starting in prod with blank ORIGIN_VERIFY_SECRET")
+		}
+	})
+
+	t.Run("refuses to start in prod without https PUBLIC_BASE_URL", func(t *testing.T) {
+		for _, baseURL := range []string{"", "   ", "http://recipelab.eat", "http://localhost:8080", "https://"} {
+			_, err := server.New(s, server.Config{
+				AppEnv:             "prod",
+				PublicBaseURL:      baseURL,
+				OriginVerifySecret: "edge-secret-123",
+				SessionSecret:      "session-signing-secret-32-bytes!",
+			}, nil)
+			if err == nil {
+				t.Fatalf("expected error in prod for PUBLIC_BASE_URL=%q", baseURL)
+			}
+		}
+	})
+
+	t.Run("refuses to start in prod without SESSION_SECRET", func(t *testing.T) {
+		_, err := server.New(s, server.Config{
+			AppEnv:             "prod",
+			PublicBaseURL:      "https://recipelab.eat",
+			OriginVerifySecret: "edge-secret-123",
+		}, nil)
+		if err == nil {
+			t.Fatal("expected error when starting in prod without SESSION_SECRET")
 		}
 	})
 
@@ -65,7 +105,9 @@ func TestOriginVerifyAndProdStartupGuard(t *testing.T) {
 		}
 		srv, err := server.New(s, server.Config{
 			AppEnv:             "prod",
+			PublicBaseURL:      "https://recipelab.eat",
 			OriginVerifySecret: "edge-secret-123",
+			SessionSecret:      "session-signing-secret-32-bytes!",
 		}, webFS)
 		if err != nil {
 			t.Fatalf("server.New: %v", err)
@@ -133,7 +175,9 @@ func TestBearerAuthAndFailClosed(t *testing.T) {
 
 		srv, err := server.New(s, server.Config{
 			AppEnv:             "prod",
+			PublicBaseURL:      "https://recipelab.eat",
 			OriginVerifySecret: "edge-secret",
+			SessionSecret:      "session-signing-secret-32-bytes!",
 			AgentAPIToken:      "super-secret-agent-token",
 			AgentUserEmail:     "agent@example.com",
 			Logger:             logger,

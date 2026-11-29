@@ -258,6 +258,7 @@ step "Under Test users, add every household Google email that will sign in."
 step "Leave Publishing status set to 'Testing'."
 pause "Press Enter once the consent screen and test users are saved"
 ask ALLOWED_EMAILS "Comma-separated household emails (ALLOWED_EMAILS):"
+write_env APP_ENV "dev"
 write_env ALLOWED_EMAILS "$ALLOWED_EMAILS"
 
 # ── Stage 2: Google OAuth 2.0 Client ID ──────────────────────────────────

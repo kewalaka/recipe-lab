@@ -17,7 +17,7 @@ import (
 )
 
 func main() {
-	appEnv := envOrDefault("APP_ENV", "dev")
+	appEnv := os.Getenv("APP_ENV")
 	var logger *slog.Logger
 	if appEnv == "prod" {
 		logger = slog.New(slog.NewJSONHandler(os.Stdout, nil))
@@ -26,7 +26,10 @@ func main() {
 	}
 
 	port := envOrDefault("PORT", "8080")
-	publicBaseURL := envOrDefault("PUBLIC_BASE_URL", "http://localhost:"+port)
+	publicBaseURL := os.Getenv("PUBLIC_BASE_URL")
+	if appEnv == "dev" && strings.TrimSpace(publicBaseURL) == "" {
+		publicBaseURL = "http://localhost:" + port
+	}
 	dbPath := envOrDefault("DB_PATH", "./recipelab.db")
 	allowedEmails := store.ParseAllowedEmails(os.Getenv("ALLOWED_EMAILS"))
 	devUserEmail := os.Getenv("DEV_USER_EMAIL")
@@ -36,6 +39,21 @@ func main() {
 	agentUserEmail := os.Getenv("AGENT_USER_EMAIL")
 	googleClientID := strings.TrimSpace(os.Getenv("GOOGLE_CLIENT_ID"))
 	googleClientSecret := strings.TrimSpace(os.Getenv("GOOGLE_CLIENT_SECRET"))
+
+	cfg := server.Config{
+		AppEnv:             appEnv,
+		PublicBaseURL:      publicBaseURL,
+		DevUserEmail:       devUserEmail,
+		OriginVerifySecret: originVerifySecret,
+		SessionSecret:      sessionSecret,
+		AgentAPIToken:      agentAPIToken,
+		AgentUserEmail:     agentUserEmail,
+		Logger:             logger,
+	}
+	if err := cfg.Validate(); err != nil {
+		logger.Error("invalid server configuration", "error", err)
+		os.Exit(1)
+	}
 
 	st, err := store.Open(dbPath)
 	if err != nil {
@@ -59,7 +77,6 @@ func main() {
 		os.Exit(1)
 	}
 
-	var oidcAuth server.OIDCAuthenticator
 	if googleClientID != "" || googleClientSecret != "" {
 		if googleClientID == "" || googleClientSecret == "" {
 			logger.Error("both GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET must be set when configuring Google OIDC")
@@ -67,25 +84,16 @@ func main() {
 		}
 		oidcCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		redirectURL := strings.TrimRight(publicBaseURL, "/") + "/api/auth/callback"
-		oidcAuth, err = server.NewGoogleOIDCAuthenticator(oidcCtx, googleClientID, googleClientSecret, redirectURL)
+		oidcAuth, err := server.NewGoogleOIDCAuthenticator(oidcCtx, googleClientID, googleClientSecret, redirectURL)
 		cancel()
 		if err != nil {
 			logger.Error("failed to initialize google oidc authenticator", "error", err)
 			os.Exit(1)
 		}
+		cfg.OIDC = oidcAuth
 	}
 
-	handler, err := server.New(st, server.Config{
-		AppEnv:             appEnv,
-		PublicBaseURL:      publicBaseURL,
-		DevUserEmail:       devUserEmail,
-		OriginVerifySecret: originVerifySecret,
-		SessionSecret:      sessionSecret,
-		AgentAPIToken:      agentAPIToken,
-		AgentUserEmail:     agentUserEmail,
-		OIDC:               oidcAuth,
-		Logger:             logger,
-	}, webFS)
+	handler, err := server.New(st, cfg, webFS)
 	if err != nil {
 		logger.Error("invalid server configuration", "error", err)
 		os.Exit(1)
