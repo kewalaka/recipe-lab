@@ -7,7 +7,42 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode"
 )
+
+// buildFTSQuery turns a freeform user search string into a safe FTS5 MATCH expression
+// with prefix matching on the final token. Returns "" when no searchable tokens exist.
+func buildFTSQuery(raw string) string {
+	var tokens []string
+	var cur strings.Builder
+	flush := func() {
+		if cur.Len() > 0 {
+			tokens = append(tokens, cur.String())
+			cur.Reset()
+		}
+	}
+	for _, r := range raw {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			cur.WriteRune(r)
+		} else {
+			flush()
+		}
+	}
+	flush()
+
+	if len(tokens) == 0 {
+		return ""
+	}
+	parts := make([]string, len(tokens))
+	for i, tok := range tokens {
+		if i == len(tokens)-1 {
+			parts[i] = `"` + tok + `"*`
+		} else {
+			parts[i] = `"` + tok + `"`
+		}
+	}
+	return strings.Join(parts, " ")
+}
 
 // ReindexRecipeTx rebuilds the recipes_fts row for recipeID inside an existing transaction.
 // Archived versions are excluded from search indexing.

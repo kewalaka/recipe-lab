@@ -22,9 +22,57 @@ Returns `200 OK` when SQLite is reachable, or `503 Service Unavailable` otherwis
 
 ## Recipes
 
+### `GET /api/recipes`
+
+Lists **Recipes** in the **Library** with optional status filtering, multi-tag AND filtering, sorting, and weighted SQLite FTS5 prefix search.
+
+**Query parameters**
+
+- `status` (optional, default `all`):
+  - `all`: all non-**Retired** **Recipes** (`is_retired = 0`).
+  - `favourites`: non-**Retired** **Recipes** with `is_favourite = true`.
+  - `untried`: non-**Retired** **Recipes** with `is_tried = false`.
+  - `tried`: non-**Retired** **Recipes** with `is_tried = true`.
+  - `retired`: **Retired** **Recipes** (`is_retired = 1`).
+- `tag` (optional, repeatable or comma-separated): flat lowercase tag filter. Multiple tags are combined with **AND** logic (e.g. `?tag=italian&tag=pasta`).
+- `sort` (optional):
+  - `recently_added` (default when `q` is empty): newest `created_at` first with `A–Z` title tie-breaker.
+  - `az`: alphabetical by title (`A–Z`).
+  - When `q` is non-empty and `sort` is omitted, results are ordered by weighted FTS5 BM25 ranking (`title: 10.0`, `tags: 6.0`, non-archived `ingredients: 4.0`, `sources: 3.0`, non-archived `notes: 2.0`, **Meal Entry** `cook_notes: 1.5`).
+- `q` (optional): live search query with prefix matching on the final token across title, tags, non-archived ingredients, **Sources**, non-archived notes, and **Meal Entry** cook notes. Excludes **Retired** **Recipes** unless `status=retired`, and always excludes **History** (`archived` **Recipe Versions**).
+
+**Response (`200 OK`)**
+
+```json
+{
+  "recipes": [
+    {
+      "id": "uuid",
+      "title": "Sourdough Focaccia",
+      "description": "Overnight high-hydration tray bake",
+      "hero_image_key": null,
+      "is_favourite": false,
+      "is_retired": false,
+      "is_tried": false,
+      "in_cook_next": false,
+      "created_by": "stu@example.com",
+      "created_at": "2026-01-01T00:00:00Z",
+      "updated_at": "2026-01-01T00:00:00Z",
+      "tags": ["baking", "italian"],
+      "servings": 8,
+      "servings_unit": "slices",
+      "prep_time_min": 30,
+      "cook_time_min": 25
+    }
+  ]
+}
+```
+
+**Errors**: `400` on invalid `status` or `sort`, `401` when unauthenticated.
+
 ### `POST /api/recipes`
 
-Creates a new **Recipe** (starting **Untried**, `is_tried: false`) with its **Active** **Recipe Version** and optional **Sources**, and transactionally indexes it in `recipes_fts`.
+Creates a new **Recipe** (starting **Untried**, `is_tried: false`) with its **Active** **Recipe Version**, optional **Sources**, and optional `tags` (normalized to trimmed lowercase single-word or hyphenated tokens, case-insensitively deduplicated), and transactionally indexes it in `recipes_fts`.
 
 **Request body (`application/json`)**
 
@@ -135,3 +183,45 @@ Returns a **Recipe** by ID with its **Active** **Recipe Version**, **Sources**, 
 **Response (`200 OK`)**: Same JSON shape as `POST /api/recipes`.
 
 **Errors**: `401` when unauthenticated, `404 { "error": "recipe not found" }` if not found.
+
+### `PATCH /api/recipes/{id}`
+
+Partially updates **Recipe** status flags (`is_favourite`, `is_retired`, `is_tried`) and/or replaces its `tags`. Tags are normalized to lowercase/trimmed (single-word or hyphenated, deduplicated), unused tags (0 recipes) are pruned automatically inside the write transaction, and `recipes_fts` is updated transactionally.
+
+**Request body (`application/json`)**
+
+```json
+{
+  "tags": ["italian", "weeknight"],
+  "is_favourite": true
+}
+```
+
+**Response (`200 OK`)**: Full updated **Recipe** JSON (same shape as `GET /api/recipes/{id}`).
+
+**Errors**: `400` on invalid JSON, `401` when unauthenticated, `404 { "error": "recipe not found" }` if not found.
+
+## Tags
+
+### `GET /api/tags`
+
+Returns all active tags (those attached to at least one **Recipe**, sorted by recipe count descending then `A–Z`) along with the 30-tag flat lowercase starter vocabulary.
+
+**Response (`200 OK`)**
+
+```json
+{
+  "tags": [
+    { "name": "weeknight", "count": 4 },
+    { "name": "italian", "count": 2 }
+  ],
+  "starter_vocabulary": [
+    "breakfast", "lunch", "dinner", "side", "dessert", "baking", "snack", "sauce",
+    "italian", "asian", "indian", "mexican", "mediterranean", "middle-eastern", "british",
+    "chicken", "beef", "pork", "lamb", "seafood", "vegetarian", "vegan", "pasta", "noodles", "rice",
+    "weeknight", "quick", "slow-cook", "one-pot", "bbq"
+  ]
+}
+```
+
+**Errors**: `401` when unauthenticated.

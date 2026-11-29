@@ -89,7 +89,41 @@ type CreateRecipeInput struct {
 	Steps        []Step
 	Notes        string
 	Sources      []RecipeSourceInput
+	Tags         []string
 	CreatedBy    string
+}
+
+type UpdateRecipeInput struct {
+	IsFavourite *bool
+	IsRetired   *bool
+	IsTried     *bool
+	Tags        *[]string
+}
+
+type RecipeSummary struct {
+	ID           string   `json:"id"`
+	Title        string   `json:"title"`
+	Description  string   `json:"description"`
+	HeroImageKey *string  `json:"hero_image_key"`
+	IsFavourite  bool     `json:"is_favourite"`
+	IsRetired    bool     `json:"is_retired"`
+	IsTried      bool     `json:"is_tried"`
+	InCookNext   bool     `json:"in_cook_next"`
+	CreatedBy    string   `json:"created_by"`
+	CreatedAt    string   `json:"created_at"`
+	UpdatedAt    string   `json:"updated_at"`
+	Tags         []string `json:"tags"`
+	Servings     float64  `json:"servings"`
+	ServingsUnit string   `json:"servings_unit"`
+	PrepTimeMin  *int     `json:"prep_time_min"`
+	CookTimeMin  *int     `json:"cook_time_min"`
+}
+
+type ListRecipesFilter struct {
+	Status string
+	Tags   []string
+	Sort   string
+	Query  string
 }
 
 func (s *Store) CreateRecipe(ctx context.Context, in CreateRecipeInput) (Recipe, error) {
@@ -179,6 +213,11 @@ func (s *Store) CreateRecipe(ctx context.Context, in CreateRecipeInput) (Recipe,
 		})
 	}
 
+	tags, err := setRecipeTagsTx(ctx, tx, recipeID, in.Tags)
+	if err != nil {
+		return Recipe{}, err
+	}
+
 	if err := s.ReindexRecipeTx(ctx, tx, recipeID); err != nil {
 		return Recipe{}, fmt.Errorf("reindex recipe: %w", err)
 	}
@@ -198,7 +237,7 @@ func (s *Store) CreateRecipe(ctx context.Context, in CreateRecipeInput) (Recipe,
 		CreatedBy:   in.CreatedBy,
 		CreatedAt:   now,
 		UpdatedAt:   now,
-		Tags:        []string{},
+		Tags:        tags,
 		Sources:     sources,
 		ActiveVersion: RecipeVersion{
 			ID:           versionID,
@@ -316,28 +355,237 @@ func (s *Store) GetRecipe(ctx context.Context, id string) (Recipe, error) {
 		return Recipe{}, fmt.Errorf("iterate recipe sources: %w", err)
 	}
 
-	r.Tags = []string{}
-	tRows, err := s.db.QueryContext(ctx, `
-		SELECT t.name
-		FROM tags t
-		JOIN recipe_tags rt ON rt.tag_id = t.id
-		WHERE rt.recipe_id = ?
-		ORDER BY t.name
-	`, id)
+	tagsByRecipe, err := s.tagsForRecipes(ctx, []string{id})
 	if err != nil {
-		return Recipe{}, fmt.Errorf("get recipe tags: %w", err)
+		return Recipe{}, err
 	}
-	defer func() { _ = tRows.Close() }()
-	for tRows.Next() {
-		var name string
-		if err := tRows.Scan(&name); err != nil {
-			return Recipe{}, fmt.Errorf("scan recipe tag: %w", err)
-		}
-		r.Tags = append(r.Tags, name)
-	}
-	if err := tRows.Err(); err != nil {
-		return Recipe{}, fmt.Errorf("iterate recipe tags: %w", err)
+	if ts, ok := tagsByRecipe[id]; ok {
+		r.Tags = ts
+	} else {
+		r.Tags = []string{}
 	}
 
 	return r, nil
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func (s *Store) UpdateRecipe(ctx context.Context, id string, in UpdateRecipeInput) (Recipe, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Recipe{}, fmt.Errorf("begin update recipe tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var fav, retired, tried int
+	err = tx.QueryRowContext(ctx, `
+		SELECT is_favourite, is_retired, is_tried
+		FROM recipes
+		WHERE id = ?
+	`, id).Scan(&fav, &retired, &tried)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Recipe{}, ErrNotFound
+	}
+	if err != nil {
+		return Recipe{}, fmt.Errorf("select recipe for update: %w", err)
+	}
+
+	if in.IsFavourite != nil {
+		fav = boolToInt(*in.IsFavourite)
+	}
+	if in.IsRetired != nil {
+		retired = boolToInt(*in.IsRetired)
+	}
+	if in.IsTried != nil {
+		tried = boolToInt(*in.IsTried)
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE recipes
+		SET is_favourite = ?, is_retired = ?, is_tried = ?, updated_at = ?
+		WHERE id = ?
+	`, fav, retired, tried, now, id); err != nil {
+		return Recipe{}, fmt.Errorf("update recipe: %w", err)
+	}
+
+	if in.Tags != nil {
+		if _, err := setRecipeTagsTx(ctx, tx, id, *in.Tags); err != nil {
+			return Recipe{}, err
+		}
+	}
+
+	if err := s.ReindexRecipeTx(ctx, tx, id); err != nil {
+		return Recipe{}, fmt.Errorf("reindex recipe: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return Recipe{}, fmt.Errorf("commit update recipe tx: %w", err)
+	}
+
+	return s.GetRecipe(ctx, id)
+}
+
+func (s *Store) ListRecipes(ctx context.Context, filter ListRecipesFilter) ([]RecipeSummary, error) {
+	where := []string{}
+	args := []any{}
+
+	switch filter.Status {
+	case "", "all":
+		where = append(where, "r.is_retired = 0")
+	case "favourites":
+		where = append(where, "r.is_retired = 0 AND r.is_favourite = 1")
+	case "untried":
+		where = append(where, "r.is_retired = 0 AND r.is_tried = 0")
+	case "tried":
+		where = append(where, "r.is_retired = 0 AND r.is_tried = 1")
+	case "retired":
+		where = append(where, "r.is_retired = 1")
+	default:
+		return nil, fmt.Errorf("%w: status must be one of all, favourites, untried, tried, retired", ErrInvalidInput)
+	}
+
+	for _, tag := range NormalizeTags(filter.Tags) {
+		where = append(where, `EXISTS (
+			SELECT 1 FROM recipe_tags rt
+			JOIN tags tg ON tg.id = rt.tag_id
+			WHERE rt.recipe_id = r.id AND tg.name = ?
+		)`)
+		args = append(args, tag)
+	}
+
+	ftsQuery := buildFTSQuery(filter.Query)
+	ftsJoin := ""
+	if ftsQuery != "" {
+		ftsJoin = "JOIN recipes_fts ON recipes_fts.recipe_id = r.id"
+		where = append(where, "recipes_fts MATCH ?")
+		args = append(args, ftsQuery)
+	}
+
+	var orderBy string
+	switch filter.Sort {
+	case "":
+		if ftsQuery != "" {
+			orderBy = "bm25(recipes_fts, 0.0, 10.0, 6.0, 4.0, 3.0, 2.0, 1.5) ASC, LOWER(r.title) ASC, r.id ASC"
+		} else {
+			orderBy = "r.created_at DESC, LOWER(r.title) ASC, r.id ASC"
+		}
+	case "recently_added":
+		orderBy = "r.created_at DESC, LOWER(r.title) ASC, r.id ASC"
+	case "az":
+		orderBy = "LOWER(r.title) ASC, r.created_at DESC, r.id ASC"
+	default:
+		return nil, fmt.Errorf("%w: sort must be one of recently_added, az", ErrInvalidInput)
+	}
+
+	query := `
+		SELECT r.id, r.title, r.description, r.hero_image_key,
+		       r.is_favourite, r.is_retired, r.is_tried, r.in_cook_next,
+		       r.created_by, r.created_at, r.updated_at,
+		       v.servings, v.servings_unit, v.prep_time_min, v.cook_time_min
+		FROM recipes r
+		JOIN recipe_versions v ON v.recipe_id = r.id AND v.role = 'active'
+		` + ftsJoin + `
+		WHERE ` + strings.Join(where, " AND ") + `
+		ORDER BY ` + orderBy
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list recipes: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	recipes := []RecipeSummary{}
+	ids := []string{}
+	for rows.Next() {
+		var r RecipeSummary
+		var heroKey sql.NullString
+		var fav, retired, tried, cookNext int
+		var prepTime, cookTime sql.NullInt64
+
+		if err := rows.Scan(
+			&r.ID, &r.Title, &r.Description, &heroKey,
+			&fav, &retired, &tried, &cookNext,
+			&r.CreatedBy, &r.CreatedAt, &r.UpdatedAt,
+			&r.Servings, &r.ServingsUnit, &prepTime, &cookTime,
+		); err != nil {
+			return nil, fmt.Errorf("scan recipe summary: %w", err)
+		}
+		if heroKey.Valid {
+			v := heroKey.String
+			r.HeroImageKey = &v
+		}
+		r.IsFavourite = fav != 0
+		r.IsRetired = retired != 0
+		r.IsTried = tried != 0
+		r.InCookNext = cookNext != 0
+		if prepTime.Valid {
+			v := int(prepTime.Int64)
+			r.PrepTimeMin = &v
+		}
+		if cookTime.Valid {
+			v := int(cookTime.Int64)
+			r.CookTimeMin = &v
+		}
+		r.Tags = []string{}
+		recipes = append(recipes, r)
+		ids = append(ids, r.ID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate recipe summaries: %w", err)
+	}
+
+	if len(ids) == 0 {
+		return recipes, nil
+	}
+
+	tagsByRecipe, err := s.tagsForRecipes(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	for i := range recipes {
+		if ts, ok := tagsByRecipe[recipes[i].ID]; ok {
+			recipes[i].Tags = ts
+		}
+	}
+	return recipes, nil
+}
+
+func (s *Store) tagsForRecipes(ctx context.Context, recipeIDs []string) (map[string][]string, error) {
+	placeholders := make([]string, len(recipeIDs))
+	args := make([]any, len(recipeIDs))
+	for i, id := range recipeIDs {
+		placeholders[i] = "?"
+		args[i] = id
+	}
+
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT rt.recipe_id, t.name
+		FROM recipe_tags rt
+		JOIN tags t ON t.id = rt.tag_id
+		WHERE rt.recipe_id IN (`+strings.Join(placeholders, ",")+`)
+		ORDER BY t.name ASC
+	`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("load tags for recipes: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make(map[string][]string, len(recipeIDs))
+	for rows.Next() {
+		var recipeID, name string
+		if err := rows.Scan(&recipeID, &name); err != nil {
+			return nil, fmt.Errorf("scan recipe tag row: %w", err)
+		}
+		out[recipeID] = append(out[recipeID], name)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate recipe tag rows: %w", err)
+	}
+	return out, nil
 }
