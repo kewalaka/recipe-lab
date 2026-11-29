@@ -7,7 +7,9 @@ export default {
     const incoming = new URL(request.url);
     const origin = new URL(env.ACA_ORIGIN);
 
-    const target = new URL(incoming.pathname + incoming.search, origin);
+    const target = new URL(origin.href);
+    target.pathname = incoming.pathname;
+    target.search = incoming.search;
 
     const headers = new Headers(request.headers);
     headers.set("Host", origin.host);

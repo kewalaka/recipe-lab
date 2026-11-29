@@ -51,21 +51,7 @@ if [[ -z "${AGENT_API_TOKEN:-}" ]]; then
   exit 1
 fi
 
-echo "==> 4. Running production Litestream restore drill..."
-DRILL_TITLE="Litestream Prod Drill $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-CREATED_JSON=$(curl -sf -X POST "${PUBLIC_BASE_URL}/api/recipes" \
-  -H "Authorization: Bearer ${AGENT_API_TOKEN}" \
-  -H "Content-Type: application/json" \
-  -d "{\"title\":\"${DRILL_TITLE}\",\"servings\":2}")
-
-RECIPE_ID=$(printf '%s' "$CREATED_JSON" | sed -n 's/^{"id":"\([^"]*\)".*/\1/p')
-if [[ -z "$RECIPE_ID" ]]; then
-  echo "FAIL: could not extract recipe id from response: ${CREATED_JSON}" >&2
-  exit 1
-fi
-echo "    Created Recipe ${RECIPE_ID} (${DRILL_TITLE})"
-
-echo "==> 5. Restarting active ACA Express revision immediately (triggers SIGTERM WAL flush + cold start)..."
+echo "==> 4. Discovering active ACA Express revision & running replica(s) before write..."
 ACTIVE_REV=$(az_docker containerapp revision list \
   --name "$ACA_APP_NAME" \
   --resource-group "$AZURE_RESOURCE_GROUP" \
@@ -76,47 +62,72 @@ if [[ -z "$ACTIVE_REV" ]]; then
   exit 1
 fi
 
-OLD_REPLICAS=$(az_docker containerapp replica list \
+if ! OLD_REPLICAS=$(az_docker containerapp replica list \
   --name "$ACA_APP_NAME" \
   --resource-group "$AZURE_RESOURCE_GROUP" \
   --revision "$ACTIVE_REV" \
   --query "[].name" \
-  -o tsv || true)
+  -o tsv); then
+  echo "FAIL: could not list running replicas for revision ${ACTIVE_REV}" >&2
+  exit 1
+fi
+if [[ -z "$OLD_REPLICAS" ]]; then
+  echo "FAIL: no active replica found for revision ${ACTIVE_REV} after /healthz warm-up" >&2
+  exit 1
+fi
+echo "    Active revision: ${ACTIVE_REV} (replica baseline captured)"
+
+echo "==> 5. Creating Recipe via bearer token and immediately restarting revision (SIGTERM WAL flush)..."
+DRILL_TITLE="Litestream Prod Drill $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+CREATED_JSON=$(curl -sf -X POST "${PUBLIC_BASE_URL}/api/recipes" \
+  -H "Authorization: Bearer ${AGENT_API_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d "{\"title\":\"${DRILL_TITLE}\",\"servings\":2}")
+WRITE_TS=$(date +%s)
+
+RECIPE_ID=$(printf '%s' "$CREATED_JSON" | sed -n 's/^{"id":"\([^"]*\)".*/\1/p')
+if [[ -z "$RECIPE_ID" ]]; then
+  echo "FAIL: could not extract recipe id from response: ${CREATED_JSON}" >&2
+  exit 1
+fi
 
 az_docker containerapp revision restart \
   --name "$ACA_APP_NAME" \
   --resource-group "$AZURE_RESOURCE_GROUP" \
   --revision "$ACTIVE_REV" \
   -o none
-echo "    Restarted revision ${ACTIVE_REV}; waiting for old replica(s) to terminate..."
+RESTART_TS=$(date +%s)
+echo "    Created Recipe ${RECIPE_ID} (${DRILL_TITLE}) and requested restart in $((RESTART_TS - WRITE_TS))s; waiting for old replica(s) to terminate..."
 
-if [[ -n "$OLD_REPLICAS" ]]; then
-  REPLICA_GONE=false
-  for _ in $(seq 1 30); do
-    CUR_REPLICAS=$(az_docker containerapp replica list \
-      --name "$ACA_APP_NAME" \
-      --resource-group "$AZURE_RESOURCE_GROUP" \
-      --revision "$ACTIVE_REV" \
-      --query "[].name" \
-      -o tsv || true)
-    STILL_RUNNING=false
-    while IFS= read -r old_rep; do
-      [[ -z "$old_rep" ]] && continue
-      if printf '%s\n' "$CUR_REPLICAS" | grep -Fxq "$old_rep"; then
-        STILL_RUNNING=true
-        break
-      fi
-    done <<< "$OLD_REPLICAS"
-    if [[ "$STILL_RUNNING" == false ]]; then
-      REPLICA_GONE=true
+REPLICA_GONE=false
+for _ in $(seq 1 30); do
+  if ! CUR_REPLICAS=$(az_docker containerapp replica list \
+    --name "$ACA_APP_NAME" \
+    --resource-group "$AZURE_RESOURCE_GROUP" \
+    --revision "$ACTIVE_REV" \
+    --query "[].name" \
+    -o tsv); then
+    echo "    WARN: replica list query failed; retrying..." >&2
+    sleep 2
+    continue
+  fi
+  STILL_RUNNING=false
+  while IFS= read -r old_rep; do
+    [[ -z "$old_rep" ]] && continue
+    if printf '%s\n' "$CUR_REPLICAS" | grep -Fxq "$old_rep"; then
+      STILL_RUNNING=true
       break
     fi
-    sleep 2
-  done
-  if [[ "$REPLICA_GONE" != true ]]; then
-    echo "FAIL: pre-restart replica(s) did not terminate within 60s" >&2
-    exit 1
+  done <<< "$OLD_REPLICAS"
+  if [[ "$STILL_RUNNING" == false ]]; then
+    REPLICA_GONE=true
+    break
   fi
+  sleep 2
+done
+if [[ "$REPLICA_GONE" != true ]]; then
+  echo "FAIL: pre-restart replica(s) did not terminate within 60s" >&2
+  exit 1
 fi
 
 echo "    Old replica terminated; triggering cold start and waiting for /healthz..."

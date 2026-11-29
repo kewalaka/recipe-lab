@@ -226,8 +226,11 @@ load_saved() {
            ORIGIN_VERIFY_SECRET SESSION_SECRET GOOGLE_CLIENT_ID \
            GOOGLE_CLIENT_SECRET AGENT_API_TOKEN ALLOWED_EMAILS AGENT_USER_EMAIL; do
     v=$(_existing "$k" || true)
-    [[ -n "$v" ]] && printf -v "$k" '%s' "$v"
+    if [[ -n "$v" ]]; then
+      printf -v "$k" '%s' "$v"
+    fi
   done
+  return 0
 }
 
 should_run() {
@@ -289,7 +292,7 @@ if should_run 2; then
   if confirm "Deploy infra/main.bicep to $AZURE_RESOURCE_GROUP now?"; then
     EXISTING_IMAGE=$(az_docker containerapp show \
       --resource-group "$AZURE_RESOURCE_GROUP" \
-      --name "${ACA_APP_NAME:-ca-recipelab-prod}" \
+      --name "${ACA_APP_NAME:-ca-recipelab}" \
       --query "properties.template.containers[0].image" \
       -o tsv 2>/dev/null || true)
 
@@ -310,7 +313,7 @@ if should_run 2; then
       az_docker deployment group show \
         -g "$AZURE_RESOURCE_GROUP" \
         -n recipelab-infra \
-        --query "[properties.outputs.acaAppName.value, properties.outputs.acaOrigin.value, properties.outputs.managedIdentityClientId.value, properties.outputs.storageAccountName.value, properties.outputs.foundryEndpoint.value]" \
+        --query "[[properties.outputs.acaAppName.value, properties.outputs.acaOrigin.value, properties.outputs.managedIdentityClientId.value, properties.outputs.storageAccountName.value, properties.outputs.foundryEndpoint.value]]" \
         -o tsv
     )
 
@@ -483,7 +486,7 @@ if should_run 6; then
         -e "ACA_ORIGIN=${ACA_ORIGIN}" \
         node:22-alpine sh -c '
           set -e
-          npx --yes wrangler@4 login --browser=false
+          npx --yes wrangler@4 login --browser=false --callback-host=0.0.0.0
           npx --yes wrangler@4 deploy --var "ACA_ORIGIN:${ACA_ORIGIN}"
           printf "%s" "$ORIGIN_VERIFY_SECRET" | npx --yes wrangler@4 secret put ORIGIN_VERIFY_SECRET
         '

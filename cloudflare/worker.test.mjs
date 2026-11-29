@@ -107,4 +107,28 @@ describe("Cloudflare Worker reverse proxy", () => {
       fetchMock.mock.restore();
     }
   });
+
+  it("does not allow protocol-relative paths to override the upstream origin", async () => {
+    let capturedUrl;
+    const fetchMock = mock.method(globalThis, "fetch", async (url) => {
+      capturedUrl = url;
+      return new Response("ok", { status: 200 });
+    });
+
+    try {
+      const req = new Request("https://recipelab.eat//evil.example/collect?token=leak", {
+        method: "GET",
+      });
+
+      const res = await worker.fetch(req, ENV);
+
+      assert.equal(res.status, 200);
+      const parsed = new URL(capturedUrl);
+      assert.equal(parsed.origin, ENV.ACA_ORIGIN);
+      assert.equal(parsed.pathname, "//evil.example/collect");
+      assert.equal(parsed.search, "?token=leak");
+    } finally {
+      fetchMock.mock.restore();
+    }
+  });
 });
