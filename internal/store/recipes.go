@@ -650,40 +650,71 @@ func (s *Store) UpdateRecipeVersion(ctx context.Context, recipeID, versionID str
 	return v, nil
 }
 
-func (s *Store) SetRecipeHeroImage(ctx context.Context, recipeID string, key *string) (*string, Recipe, error) {
+func (s *Store) SetRecipeHeroImage(ctx context.Context, recipeID string, key *string) (*string, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, Recipe{}, fmt.Errorf("begin set hero image tx: %w", err)
+		return nil, fmt.Errorf("begin set hero image tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
 	var prev sql.NullString
 	err = tx.QueryRowContext(ctx, `SELECT hero_image_key FROM recipes WHERE id = ?`, recipeID).Scan(&prev)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, Recipe{}, ErrNotFound
+		return nil, ErrNotFound
 	}
 	if err != nil {
-		return nil, Recipe{}, fmt.Errorf("select hero_image_key: %w", err)
+		return nil, fmt.Errorf("select hero_image_key: %w", err)
 	}
 
 	now := time.Now().UTC().Format(time.RFC3339)
 	if _, err := tx.ExecContext(ctx, `UPDATE recipes SET hero_image_key = ?, updated_at = ? WHERE id = ?`, key, now, recipeID); err != nil {
-		return nil, Recipe{}, fmt.Errorf("update hero_image_key: %w", err)
-	}
-
-	if err := tx.Commit(); err != nil {
-		return nil, Recipe{}, fmt.Errorf("commit set hero image tx: %w", err)
+		return nil, fmt.Errorf("update hero_image_key: %w", err)
 	}
 
 	var prevKey *string
-	if prev.Valid {
+	if prev.Valid && prev.String != "" {
 		v := prev.String
 		prevKey = &v
+		if key == nil || *key != v {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT OR IGNORE INTO pending_media_deletions (key, created_at) VALUES (?, ?)
+			`, v, now); err != nil {
+				return nil, fmt.Errorf("record pending media deletion: %w", err)
+			}
+		}
 	}
 
-	updated, err := s.GetRecipe(ctx, recipeID)
-	if err != nil {
-		return prevKey, Recipe{}, err
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit set hero image tx: %w", err)
 	}
-	return prevKey, updated, nil
+
+	return prevKey, nil
+}
+
+func (s *Store) ListPendingMediaDeletions(ctx context.Context) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT key FROM pending_media_deletions ORDER BY created_at ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("list pending media deletions: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var keys []string
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			return nil, fmt.Errorf("scan pending media deletion: %w", err)
+		}
+		keys = append(keys, key)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate pending media deletions: %w", err)
+	}
+	return keys, nil
+}
+
+func (s *Store) CompletePendingMediaDeletion(ctx context.Context, key string) error {
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM pending_media_deletions WHERE key = ?`, key); err != nil {
+		return fmt.Errorf("complete pending media deletion: %w", err)
+	}
+	return nil
 }

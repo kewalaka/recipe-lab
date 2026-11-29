@@ -45,7 +45,7 @@ interface SourceDraft {
 
 interface RecipeDetailProps {
   recipe: Recipe;
-  onRecipeChange: (updated: Recipe) => void;
+  onRecipeChange: (updater: (prev: Recipe) => Recipe) => void;
 }
 
 export function RecipeDetail({ recipe, onRecipeChange }: RecipeDetailProps) {
@@ -126,7 +126,11 @@ export function RecipeDetail({ recipe, onRecipeChange }: RecipeDetailProps) {
     setActionError(null);
     try {
       const updated = await updateRecipe(recipe.id, { [field]: nextValue });
-      onRecipeChange(updated);
+      onRecipeChange((prev) => ({
+        ...prev,
+        [field]: updated[field],
+        updated_at: updated.updated_at,
+      }));
     } catch (err: unknown) {
       setActionError(err instanceof Error ? err.message : 'Could not update status');
     } finally {
@@ -142,7 +146,11 @@ export function RecipeDetail({ recipe, onRecipeChange }: RecipeDetailProps) {
     setActionError(null);
     try {
       const updated = await uploadRecipeImage(recipe.id, file);
-      onRecipeChange(updated);
+      onRecipeChange((prev) => ({
+        ...prev,
+        hero_image_key: updated.hero_image_key,
+        updated_at: updated.updated_at,
+      }));
     } catch (err: unknown) {
       setActionError(err instanceof Error ? err.message : 'Could not upload photo');
     } finally {
@@ -155,7 +163,7 @@ export function RecipeDetail({ recipe, onRecipeChange }: RecipeDetailProps) {
     setActionError(null);
     try {
       await deleteRecipeImage(recipe.id);
-      onRecipeChange({ ...recipe, hero_image_key: null });
+      onRecipeChange((prev) => ({ ...prev, hero_image_key: null }));
     } catch (err: unknown) {
       setActionError(err instanceof Error ? err.message : 'Could not remove photo');
     } finally {
@@ -211,6 +219,16 @@ export function RecipeDetail({ recipe, onRecipeChange }: RecipeDetailProps) {
         sources: cleanSources,
       });
 
+      // Publish saved metadata immediately so a version PATCH failure never leaves stale metadata.
+      onRecipeChange((prev) => ({
+        ...prev,
+        title: updatedRecipe.title,
+        description: updatedRecipe.description,
+        tags: updatedRecipe.tags,
+        sources: updatedRecipe.sources,
+        updated_at: updatedRecipe.updated_at,
+      }));
+
       const updatedVersion = await updateRecipeVersion(
         recipe.id,
         recipe.active_version.id,
@@ -225,10 +243,10 @@ export function RecipeDetail({ recipe, onRecipeChange }: RecipeDetailProps) {
         }
       );
 
-      onRecipeChange({
-        ...updatedRecipe,
+      onRecipeChange((prev) => ({
+        ...prev,
         active_version: updatedVersion,
-      });
+      }));
       setEditing(false);
     } catch (err: unknown) {
       setActionError(err instanceof Error ? err.message : 'Could not save changes');

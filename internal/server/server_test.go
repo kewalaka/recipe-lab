@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -12,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/fstest"
 
@@ -606,6 +608,136 @@ func TestRecipeHeroImageUploadResizeServeReplaceDeleteAndErrors(t *testing.T) {
 	srv.ServeHTTP(afterDelGetRec, afterDelGetReq)
 	if afterDelGetRec.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 after image delete, got %d", afterDelGetRec.Code)
+	}
+}
+
+type flakyDeleteMediaStore struct {
+	inner      media.Store
+	failDelete bool
+}
+
+func (f *flakyDeleteMediaStore) Put(ctx context.Context, key string, data []byte) error {
+	return f.inner.Put(ctx, key, data)
+}
+
+func (f *flakyDeleteMediaStore) Get(ctx context.Context, key string) ([]byte, error) {
+	return f.inner.Get(ctx, key)
+}
+
+func (f *flakyDeleteMediaStore) Delete(ctx context.Context, key string) error {
+	if f.failDelete {
+		return errors.New("simulated transient delete failure")
+	}
+	return f.inner.Delete(ctx, key)
+}
+
+type failGetAfterHeroCommitStore struct {
+	*store.Store
+	failAfterSet bool
+	failNextGet  bool
+}
+
+func (f *failGetAfterHeroCommitStore) SetRecipeHeroImage(ctx context.Context, recipeID string, key *string) (*string, error) {
+	prev, err := f.Store.SetRecipeHeroImage(ctx, recipeID, key)
+	if err == nil && f.failAfterSet {
+		f.failAfterSet = false
+		f.failNextGet = true
+	}
+	return prev, err
+}
+
+func (f *failGetAfterHeroCommitStore) GetRecipe(ctx context.Context, id string) (store.Recipe, error) {
+	if f.failNextGet {
+		f.failNextGet = false
+		return store.Recipe{}, errors.New("simulated post-commit read failure")
+	}
+	return f.Store.GetRecipe(ctx, id)
+}
+
+func TestHeroImageFailedDeleteReconcilesDurablyAndPostCommitReadKeepsBlob(t *testing.T) {
+	st := newTestStore(t, "stu@example.com")
+	localMedia, err := media.NewLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("new local media store: %v", err)
+	}
+	flakyMedia := &flakyDeleteMediaStore{inner: localMedia, failDelete: true}
+	wrappedStore := &failGetAfterHeroCommitStore{Store: st}
+
+	srv := server.New(wrappedStore, server.Config{
+		AppEnv:       "dev",
+		DevUserEmail: "stu@example.com",
+		Media:        flakyMedia,
+	}, nil)
+
+	// Create recipe.
+	createReq := httptest.NewRequest(http.MethodPost, "/api/recipes", strings.NewReader(`{
+		"title": "Tomato Soup",
+		"ingredients": [{"item": "tomatoes"}],
+		"steps": [{"text": "Simmer"}]
+	}`))
+	createRec := httptest.NewRecorder()
+	srv.ServeHTTP(createRec, createReq)
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201, got %d: %s", createRec.Code, createRec.Body.String())
+	}
+	var created store.Recipe
+	if err := json.Unmarshal(createRec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode recipe: %v", err)
+	}
+
+	// Simulate post-commit GetRecipe failure on upload: handler returns 500,
+	// but the committed blob MUST remain intact and servable.
+	wrappedStore.failAfterSet = true
+	pngBytes := makePNGBytes(t, 400, 300, color.RGBA{R: 200, G: 50, B: 40, A: 255})
+	upReq := newImageUploadRequest(t, "/api/recipes/"+created.ID+"/image", "image", "soup.png", pngBytes)
+	upRec := httptest.NewRecorder()
+	srv.ServeHTTP(upRec, upReq)
+	if upRec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on post-commit read failure, got %d", upRec.Code)
+	}
+
+	reloaded, err := st.GetRecipe(context.Background(), created.ID)
+	if err != nil {
+		t.Fatalf("reload recipe: %v", err)
+	}
+	if reloaded.HeroImageKey == nil || *reloaded.HeroImageKey == "" {
+		t.Fatal("expected hero_image_key to remain committed")
+	}
+	firstKey := *reloaded.HeroImageKey
+	if _, err := localMedia.Get(context.Background(), firstKey); err != nil {
+		t.Fatalf("expected committed blob %q to remain stored, got %v", firstKey, err)
+	}
+
+	// Delete image while storage deletion is failing: DB clears hero_image_key and
+	// durably records pending_media_deletions for retry.
+	delReq := httptest.NewRequest(http.MethodDelete, "/api/recipes/"+created.ID+"/image", nil)
+	delRec := httptest.NewRecorder()
+	srv.ServeHTTP(delRec, delReq)
+	if delRec.Code != http.StatusNoContent {
+		t.Fatalf("expected 204 on delete, got %d", delRec.Code)
+	}
+
+	pending, err := st.ListPendingMediaDeletions(context.Background())
+	if err != nil {
+		t.Fatalf("list pending deletions: %v", err)
+	}
+	if len(pending) != 1 || pending[0] != firstKey {
+		t.Fatalf("expected pending deletion [%q], got %v", firstKey, pending)
+	}
+
+	// Once storage recovers, reconciliation deletes the blob and clears the pending row.
+	flakyMedia.failDelete = false
+	srv.ReconcilePendingMediaDeletions(context.Background())
+
+	if _, err := localMedia.Get(context.Background(), firstKey); !errors.Is(err, media.ErrNotFound) {
+		t.Fatalf("expected blob %q to be deleted after reconciliation, got %v", firstKey, err)
+	}
+	pending, err = st.ListPendingMediaDeletions(context.Background())
+	if err != nil {
+		t.Fatalf("list pending deletions after reconcile: %v", err)
+	}
+	if len(pending) != 0 {
+		t.Fatalf("expected 0 pending deletions after reconcile, got %v", pending)
 	}
 }
 

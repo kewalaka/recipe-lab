@@ -76,7 +76,7 @@ func (a *AzureBlobStore) Get(ctx context.Context, key string) ([]byte, error) {
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	data, err := io.ReadAll(io.LimitReader(resp.Body, MaxUploadBytes+1))
+	data, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, fmt.Errorf("read azure blob %q: %w", key, err)
 	}

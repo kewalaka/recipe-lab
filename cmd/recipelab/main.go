@@ -3,10 +3,12 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -47,22 +49,16 @@ func main() {
 		os.Exit(1)
 	}
 
-	var mediaStore media.Store
-	if azureAccount := os.Getenv("AZURE_STORAGE_ACCOUNT"); azureAccount != "" {
-		azureContainer := envOrDefault("AZURE_IMAGES_CONTAINER", "images")
-		azureClientID := os.Getenv("AZURE_CLIENT_ID")
-		mediaStore, err = media.NewAzureBlobStore(azureAccount, azureContainer, azureClientID)
-		if err != nil {
-			logger.Error("failed to initialize azure blob image store", "error", err)
-			os.Exit(1)
-		}
-	} else {
-		localDir := envOrDefault("LOCAL_IMAGES_DIR", "./data/images")
-		mediaStore, err = media.NewLocalStore(localDir)
-		if err != nil {
-			logger.Error("failed to initialize local image store", "error", err)
-			os.Exit(1)
-		}
+	mediaStore, err := initMediaStore(
+		appEnv,
+		os.Getenv("AZURE_STORAGE_ACCOUNT"),
+		envOrDefault("AZURE_IMAGES_CONTAINER", "images"),
+		os.Getenv("AZURE_CLIENT_ID"),
+		envOrDefault("LOCAL_IMAGES_DIR", "./data/images"),
+	)
+	if err != nil {
+		logger.Error("failed to initialize image store", "error", err)
+		os.Exit(1)
 	}
 
 	handler := server.New(st, server.Config{
@@ -70,6 +66,7 @@ func main() {
 		DevUserEmail: devUserEmail,
 		Media:        mediaStore,
 	}, webFS)
+	handler.ReconcilePendingMediaDeletions(context.Background())
 
 	httpServer := &http.Server{
 		Addr:              ":" + port,
@@ -95,6 +92,16 @@ func main() {
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {
 		logger.Error("graceful shutdown failed", "error", err)
 	}
+}
+
+func initMediaStore(appEnv, azureAccount, azureContainer, azureClientID, localDir string) (media.Store, error) {
+	if strings.TrimSpace(azureAccount) != "" {
+		return media.NewAzureBlobStore(azureAccount, azureContainer, azureClientID)
+	}
+	if strings.EqualFold(strings.TrimSpace(appEnv), "prod") {
+		return nil, fmt.Errorf("AZURE_STORAGE_ACCOUNT is required when APP_ENV=prod")
+	}
+	return media.NewLocalStore(localDir)
 }
 
 func envOrDefault(key, fallback string) string {

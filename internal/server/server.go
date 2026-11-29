@@ -19,7 +19,9 @@ type Store interface {
 	GetRecipe(ctx context.Context, id string) (store.Recipe, error)
 	UpdateRecipe(ctx context.Context, id string, in store.UpdateRecipeInput) (store.Recipe, error)
 	UpdateRecipeVersion(ctx context.Context, recipeID, versionID string, in store.UpdateRecipeVersionInput) (store.RecipeVersion, error)
-	SetRecipeHeroImage(ctx context.Context, recipeID string, key *string) (*string, store.Recipe, error)
+	SetRecipeHeroImage(ctx context.Context, recipeID string, key *string) (*string, error)
+	ListPendingMediaDeletions(ctx context.Context) ([]string, error)
+	CompletePendingMediaDeletion(ctx context.Context, key string) error
 }
 
 type Config struct {

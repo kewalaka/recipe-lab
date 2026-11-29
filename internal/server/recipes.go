@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -280,9 +281,9 @@ func (s *Server) handleUploadRecipeImage(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	prevKey, updated, err := s.store.SetRecipeHeroImage(r.Context(), recipeID, &key)
-	if err != nil {
-		_ = s.cfg.Media.Delete(r.Context(), key)
+	if _, err := s.store.SetRecipeHeroImage(r.Context(), recipeID, &key); err != nil {
+		// Persistence did not commit, so it is safe to delete the newly uploaded blob.
+		_ = s.cfg.Media.Delete(context.Background(), key)
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "recipe not found")
 			return
@@ -291,8 +292,12 @@ func (s *Server) handleUploadRecipeImage(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	if prevKey != nil && *prevKey != "" && *prevKey != key {
-		_ = s.cfg.Media.Delete(r.Context(), *prevKey)
+	s.ReconcilePendingMediaDeletions(r.Context())
+
+	updated, err := s.store.GetRecipe(r.Context(), recipeID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load updated recipe")
+		return
 	}
 
 	writeJSON(w, http.StatusOK, updated)
@@ -336,17 +341,32 @@ func (s *Server) handleGetRecipeImage(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteRecipeImage(w http.ResponseWriter, r *http.Request) {
 	recipeID := r.PathValue("id")
-	prevKey, _, err := s.store.SetRecipeHeroImage(r.Context(), recipeID, nil)
-	if errors.Is(err, store.ErrNotFound) {
-		writeError(w, http.StatusNotFound, "recipe not found")
-		return
-	}
-	if err != nil {
+	if _, err := s.store.SetRecipeHeroImage(r.Context(), recipeID, nil); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "recipe not found")
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "failed to remove recipe image")
 		return
 	}
-	if prevKey != nil && *prevKey != "" && s.cfg.Media != nil {
-		_ = s.cfg.Media.Delete(r.Context(), *prevKey)
-	}
+	s.ReconcilePendingMediaDeletions(r.Context())
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// ReconcilePendingMediaDeletions retries deleting any previously replaced or
+// removed media keys recorded in SQLite, clearing each row once storage deletion succeeds.
+func (s *Server) ReconcilePendingMediaDeletions(ctx context.Context) {
+	if s.cfg.Media == nil {
+		return
+	}
+	keys, err := s.store.ListPendingMediaDeletions(ctx)
+	if err != nil {
+		return
+	}
+	for _, key := range keys {
+		if err := s.cfg.Media.Delete(ctx, key); err != nil {
+			continue
+		}
+		_ = s.store.CompletePendingMediaDeletion(ctx, key)
+	}
 }

@@ -652,7 +652,10 @@ export function App() {
             )}
 
             {!loadingRecipe && recipe && (
-              <RecipeDetail recipe={recipe} onRecipeChange={setRecipe} />
+              <RecipeDetail
+                recipe={recipe}
+                onRecipeChange={(updater) => setRecipe((prev) => (prev ? updater(prev) : prev))}
+              />
             )}
           </section>
         )}
