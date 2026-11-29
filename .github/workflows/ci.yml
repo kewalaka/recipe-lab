@@ -29,6 +29,9 @@ jobs:
           npm ci
           npm run build
 
+      - name: Run Cloudflare Worker tests
+        run: node --test cloudflare/worker.test.mjs
+
       - name: Run Go tests
         env:
           CGO_ENABLED: "0"
