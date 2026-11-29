@@ -1,0 +1,102 @@
+package server
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+
+	"github.com/kewalaka/recipe-lab/internal/store"
+)
+
+type createRecipeRequest struct {
+	Title        string                    `json:"title"`
+	Description  string                    `json:"description"`
+	Servings     float64                   `json:"servings"`
+	ServingsUnit string                    `json:"servings_unit"`
+	PrepTimeMin  *int                      `json:"prep_time_min"`
+	CookTimeMin  *int                      `json:"cook_time_min"`
+	Ingredients  []store.Ingredient        `json:"ingredients"`
+	Steps        []store.Step              `json:"steps"`
+	Notes        string                    `json:"notes"`
+	Sources      []store.RecipeSourceInput `json:"sources"`
+}
+
+func validSourceKind(kind string) bool {
+	switch kind {
+	case "url", "wayback", "book", "person":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Server) handleCreateRecipe(w http.ResponseWriter, r *http.Request) {
+	var req createRecipeRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+
+	if strings.TrimSpace(req.Title) == "" {
+		writeError(w, http.StatusBadRequest, "title is required")
+		return
+	}
+	if req.Servings < 0 {
+		writeError(w, http.StatusBadRequest, "servings must not be negative")
+		return
+	}
+	if req.PrepTimeMin != nil && *req.PrepTimeMin < 0 {
+		writeError(w, http.StatusBadRequest, "prep_time_min must not be negative")
+		return
+	}
+	if req.CookTimeMin != nil && *req.CookTimeMin < 0 {
+		writeError(w, http.StatusBadRequest, "cook_time_min must not be negative")
+		return
+	}
+	for _, src := range req.Sources {
+		if !validSourceKind(strings.TrimSpace(src.Kind)) {
+			writeError(w, http.StatusBadRequest, "source kind must be one of url, wayback, book, person")
+			return
+		}
+		if strings.TrimSpace(src.Label) == "" {
+			writeError(w, http.StatusBadRequest, "source label is required")
+			return
+		}
+	}
+
+	user := authenticatedUser(r.Context())
+	recipe, err := s.store.CreateRecipe(r.Context(), store.CreateRecipeInput{
+		Title:        req.Title,
+		Description:  req.Description,
+		Servings:     req.Servings,
+		ServingsUnit: req.ServingsUnit,
+		PrepTimeMin:  req.PrepTimeMin,
+		CookTimeMin:  req.CookTimeMin,
+		Ingredients:  req.Ingredients,
+		Steps:        req.Steps,
+		Notes:        req.Notes,
+		Sources:      req.Sources,
+		CreatedBy:    user.Email,
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to create recipe")
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, recipe)
+}
+
+func (s *Server) handleGetRecipe(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	recipe, err := s.store.GetRecipe(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "recipe not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load recipe")
+		return
+	}
+	writeJSON(w, http.StatusOK, recipe)
+}

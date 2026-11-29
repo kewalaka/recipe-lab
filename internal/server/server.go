@@ -1,58 +1,118 @@
 package server
 
 import (
+	"context"
+	"encoding/json"
+	"io/fs"
 	"net/http"
+	"path"
+	"strings"
 
-	"github.com/go-chi/chi/v5"
-	"github.com/go-chi/chi/v5/middleware"
-	"github.com/go-chi/cors"
-	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/stumace/recipelab2/internal/service"
-	"github.com/stumace/recipelab2/internal/store"
+	"github.com/kewalaka/recipe-lab/internal/store"
 )
 
-type Server struct {
-	DB          *pgxpool.Pool
-	Router      *chi.Mux
-	RecipeStore *store.RecipeStore
-	Scraper     *service.ScraperService
+type Config struct {
+	AppEnv       string
+	DevUserEmail string
 }
 
-func NewServer(db *pgxpool.Pool) *Server {
-	r := chi.NewRouter()
-	r.Use(middleware.Logger)
-	r.Use(middleware.Recoverer)
-	r.Use(cors.Handler(cors.Options{
-		AllowedOrigins: []string{"*"}, // Dev only
-		AllowedMethods: []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
-		AllowedHeaders: []string{"Accept", "Authorization", "Content-Type"},
-	}))
+type Server struct {
+	store  *store.Store
+	cfg    Config
+	mux    *http.ServeMux
+	webFS  fs.FS
+}
 
+type contextKey string
+
+const userContextKey contextKey = "authenticated_user"
+
+func New(st *store.Store, cfg Config, webFS fs.FS) *Server {
 	s := &Server{
-		DB:          db,
-		Router:      r,
-		RecipeStore: store.NewRecipeStore(db),
-		Scraper:     service.NewScraperService(),
+		store: st,
+		cfg:   cfg,
+		mux:   http.NewServeMux(),
+		webFS: webFS,
 	}
-
-	s.routes()
+	s.registerRoutes()
 	return s
 }
 
-func (s *Server) routes() {
-	s.Router.Get("/health", func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte("OK"))
-	})
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.mux.ServeHTTP(w, r)
+}
 
-	// API routes
-	s.Router.Route("/api", func(r chi.Router) {
-		recipeHandler := &RecipeHandler{Store: s.RecipeStore}
-		importHandler := &ImportHandler{Scraper: s.Scraper}
+func (s *Server) registerRoutes() {
+	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 
-		r.Get("/recipes", recipeHandler.List)
-		r.Post("/recipes", recipeHandler.Create)
-		r.Get("/recipes/{id}", recipeHandler.Get)
-		r.Post("/recipes/{id}/fork", recipeHandler.Fork)
-		r.Post("/import", importHandler.Import)
+	apiMux := http.NewServeMux()
+	apiMux.HandleFunc("POST /api/recipes", s.handleCreateRecipe)
+	apiMux.HandleFunc("GET /api/recipes/{id}", s.handleGetRecipe)
+
+	s.mux.Handle("/api/", s.requireAuth(apiMux))
+
+	if s.webFS != nil {
+		s.mux.Handle("/", s.handleSPA())
+	}
+}
+
+func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	if err := s.store.Ping(r.Context()); err != nil {
+		writeError(w, http.StatusServiceUnavailable, "database unavailable")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *Server) requireAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.cfg.AppEnv == "dev" && strings.TrimSpace(s.cfg.DevUserEmail) != "" {
+			member, err := s.store.GetHouseholdMember(r.Context(), s.cfg.DevUserEmail)
+			if err == nil {
+				ctx := context.WithValue(r.Context(), userContextKey, member)
+				next.ServeHTTP(w, r.WithContext(ctx))
+				return
+			}
+		}
+		writeError(w, http.StatusUnauthorized, "unauthorized")
 	})
+}
+
+func authenticatedUser(ctx context.Context) store.HouseholdMember {
+	m, _ := ctx.Value(userContextKey).(store.HouseholdMember)
+	return m
+}
+
+func (s *Server) handleSPA() http.Handler {
+	fileServer := http.FileServer(http.FS(s.webFS))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cleanPath := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
+		if cleanPath == "" || cleanPath == "." {
+			cleanPath = "index.html"
+		}
+		if f, err := s.webFS.Open(cleanPath); err == nil {
+			_ = f.Close()
+			fileServer.ServeHTTP(w, r)
+			return
+		}
+		// Fallback to index.html for client-side SPA routes.
+		data, err := fs.ReadFile(s.webFS, "index.html")
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(data)
+	})
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
 }

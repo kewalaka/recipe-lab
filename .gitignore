@@ -1,0 +1,10 @@
+.DS_Store
+/recipelab
+*.db
+*.db-shm
+*.db-wal
+frontend/node_modules/
+frontend/dist/*
+!frontend/dist/.gitkeep
+frontend/playwright-report/
+frontend/test-results/
