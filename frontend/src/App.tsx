@@ -628,11 +628,14 @@ export function App() {
                       tags={recipe.tags}
                       saving={savingTags}
                       onChangeTags={async (nextTags) => {
+                        const targetId = recipe.id;
                         setSavingTags(true);
                         setTagError(null);
                         try {
-                          const updated = await updateRecipe(recipe.id, { tags: nextTags });
-                          setRecipe(updated);
+                          const updated = await updateRecipe(targetId, { tags: nextTags });
+                          setRecipe((current) =>
+                            current && current.id === targetId ? updated : current
+                          );
                         } catch (err: unknown) {
                           setTagError(
                             err instanceof Error ? err.message : 'Could not update tags'

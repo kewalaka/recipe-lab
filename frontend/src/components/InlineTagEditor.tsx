@@ -75,6 +75,7 @@ export function InlineTagEditor({ tags, saving, onChangeTags }: InlineTagEditorP
   }, [existingTags, starterVocab, tags, input]);
 
   const addTag = async (raw: string) => {
+    if (saving) return;
     const norm = normalizeTagInput(raw);
     if (!norm || tags.includes(norm)) {
       setInput('');
@@ -86,6 +87,7 @@ export function InlineTagEditor({ tags, saving, onChangeTags }: InlineTagEditorP
   };
 
   const removeTag = async (name: string) => {
+    if (saving) return;
     await onChangeTags(tags.filter((t) => t !== name));
   };
 
@@ -156,8 +158,9 @@ export function InlineTagEditor({ tags, saving, onChangeTags }: InlineTagEditorP
                 type="button"
                 role="option"
                 aria-selected={false}
+                disabled={saving}
                 onClick={() => void addTag(normalizedInput)}
-                className="w-full text-left rounded-lg px-2.5 py-1.5 text-xs text-stone-800 hover:bg-stone-100 cursor-pointer"
+                className="w-full text-left rounded-lg px-2.5 py-1.5 text-xs text-stone-800 hover:bg-stone-100 disabled:opacity-50 cursor-pointer"
               >
                 Add <span className="font-semibold">#{normalizedInput}</span>
               </button>
@@ -168,8 +171,9 @@ export function InlineTagEditor({ tags, saving, onChangeTags }: InlineTagEditorP
                 type="button"
                 role="option"
                 aria-selected={false}
+                disabled={saving}
                 onClick={() => void addTag(s.name)}
-                className="w-full flex items-center justify-between rounded-lg px-2.5 py-1.5 text-xs text-stone-700 hover:bg-stone-100 cursor-pointer"
+                className="w-full flex items-center justify-between rounded-lg px-2.5 py-1.5 text-xs text-stone-700 hover:bg-stone-100 disabled:opacity-50 cursor-pointer"
               >
                 <span>{s.name}</span>
                 {s.count != null && (

@@ -4,7 +4,8 @@ test('Library status pills, AND tag filtering, live search, and inline tag editi
   page,
   request,
 }) => {
-  // Seed recipes via API so Library browsing, status pills, tags, and FTS5 search are deterministic.
+  // Seed recipes with unique titles per attempt so Playwright retries on the same DB stay deterministic.
+  const suffix = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
   const createRecipe = async (body: Record<string, unknown>) => {
     const res = await request.post('/api/recipes', { data: body });
     expect(res.ok()).toBeTruthy();
@@ -12,17 +13,17 @@ test('Library status pills, AND tag filtering, live search, and inline tag editi
   };
 
   const pasta = await createRecipe({
-    title: 'Garlic Butter Spaghetti',
+    title: `Garlic Butter Spaghetti ${suffix}`,
     ingredients: [{ item: 'spaghetti' }, { item: 'parmesan' }],
     tags: ['italian', 'weeknight'],
   });
   const curry = await createRecipe({
-    title: 'Chickpea Tikka Masala',
+    title: `Chickpea Tikka Masala ${suffix}`,
     ingredients: [{ item: 'garam masala' }],
     tags: ['indian', 'weeknight'],
   });
   const retired = await createRecipe({
-    title: 'Retired Tomato Aspic',
+    title: `Retired Tomato Aspic ${suffix}`,
     tags: ['retro'],
   });
 
@@ -37,22 +38,22 @@ test('Library status pills, AND tag filtering, live search, and inline tag editi
   await page.goto('/');
 
   // Default "All" view shows active recipes and excludes Retired.
-  await expect(page.getByRole('heading', { name: 'Garlic Butter Spaghetti' })).toBeVisible();
-  await expect(page.getByRole('heading', { name: 'Chickpea Tikka Masala' })).toBeVisible();
-  await expect(page.getByRole('heading', { name: 'Retired Tomato Aspic' })).toBeHidden();
+  await expect(page.getByRole('heading', { name: pasta.title })).toBeVisible();
+  await expect(page.getByRole('heading', { name: curry.title })).toBeVisible();
+  await expect(page.getByRole('heading', { name: retired.title })).toBeHidden();
 
   // Status pills: Favourites, Untried, Retired, then back to All.
   await page.getByRole('button', { name: 'Favourites' }).click();
-  await expect(page.getByRole('heading', { name: 'Garlic Butter Spaghetti' })).toBeVisible();
-  await expect(page.getByRole('heading', { name: 'Chickpea Tikka Masala' })).toBeHidden();
+  await expect(page.getByRole('heading', { name: pasta.title })).toBeVisible();
+  await expect(page.getByRole('heading', { name: curry.title })).toBeHidden();
 
   await page.getByRole('button', { name: 'Untried' }).click();
-  await expect(page.getByRole('heading', { name: 'Chickpea Tikka Masala' })).toBeVisible();
-  await expect(page.getByRole('heading', { name: 'Garlic Butter Spaghetti' })).toBeHidden();
+  await expect(page.getByRole('heading', { name: curry.title })).toBeVisible();
+  await expect(page.getByRole('heading', { name: pasta.title })).toBeHidden();
 
   await page.getByRole('button', { name: 'Retired' }).click();
-  await expect(page.getByRole('heading', { name: 'Retired Tomato Aspic' })).toBeVisible();
-  await expect(page.getByRole('heading', { name: 'Garlic Butter Spaghetti' })).toBeHidden();
+  await expect(page.getByRole('heading', { name: retired.title })).toBeVisible();
+  await expect(page.getByRole('heading', { name: pasta.title })).toBeHidden();
 
   await page.getByRole('button', { name: 'All' }).click();
 
@@ -66,22 +67,22 @@ test('Library status pills, AND tag filtering, live search, and inline tag editi
   await popover.getByRole('button', { name: /italian/ }).click();
   await page.keyboard.press('Escape');
 
-  // AND filter (weeknight + italian) narrows to Garlic Butter Spaghetti.
-  await expect(page.getByRole('heading', { name: 'Garlic Butter Spaghetti' })).toBeVisible();
-  await expect(page.getByRole('heading', { name: 'Chickpea Tikka Masala' })).toBeHidden();
+  // AND filter (weeknight + italian) narrows to pasta.
+  await expect(page.getByRole('heading', { name: pasta.title })).toBeVisible();
+  await expect(page.getByRole('heading', { name: curry.title })).toBeHidden();
 
   // Dismiss "italian" pill -> both weeknight recipes appear.
   await page.getByRole('button', { name: 'Remove tag filter italian' }).click();
-  await expect(page.getByRole('heading', { name: 'Chickpea Tikka Masala' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: curry.title })).toBeVisible();
   await page.getByRole('button', { name: 'Remove tag filter weeknight' }).click();
 
   // Live debounced search by ingredient prefix ("garam").
   await page.getByLabel('Search recipes').fill('garam');
-  await expect(page.getByRole('heading', { name: 'Chickpea Tikka Masala' })).toBeVisible();
-  await expect(page.getByRole('heading', { name: 'Garlic Butter Spaghetti' })).toBeHidden();
+  await expect(page.getByRole('heading', { name: curry.title })).toBeVisible();
+  await expect(page.getByRole('heading', { name: pasta.title })).toBeHidden();
 
   // Open Recipe Detail and add a starter-vocabulary tag inline via autocomplete.
-  await page.getByRole('heading', { name: 'Chickpea Tikka Masala' }).click();
+  await page.getByRole('heading', { name: curry.title }).click();
   await expect(page).toHaveURL(new RegExp(`/recipes/${curry.id}$`));
 
   const addTagInput = page.getByLabel('Add tag');

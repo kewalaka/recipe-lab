@@ -225,6 +225,7 @@ export function LibraryView({ onSelectRecipe, onNewRecipe }: LibraryViewProps) {
                         <button
                           key={tc.name}
                           type="button"
+                          aria-pressed={active}
                           onClick={() => toggleTag(tc.name)}
                           className={`w-full flex items-center justify-between rounded-lg px-2.5 py-1.5 text-sm transition-colors cursor-pointer ${
                             active
