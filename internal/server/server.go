@@ -8,6 +8,7 @@ import (
 	"path"
 	"strings"
 
+	"github.com/kewalaka/recipe-lab/internal/media"
 	"github.com/kewalaka/recipe-lab/internal/store"
 )
 
@@ -16,11 +17,15 @@ type Store interface {
 	GetHouseholdMember(ctx context.Context, email string) (store.HouseholdMember, error)
 	CreateRecipe(ctx context.Context, in store.CreateRecipeInput) (store.Recipe, error)
 	GetRecipe(ctx context.Context, id string) (store.Recipe, error)
+	UpdateRecipe(ctx context.Context, id string, in store.UpdateRecipeInput) (store.Recipe, error)
+	UpdateRecipeVersion(ctx context.Context, recipeID, versionID string, in store.UpdateRecipeVersionInput) (store.RecipeVersion, error)
+	SetRecipeHeroImage(ctx context.Context, recipeID string, key *string) (*string, store.Recipe, error)
 }
 
 type Config struct {
 	AppEnv       string
 	DevUserEmail string
+	Media        media.Store
 }
 
 type Server struct {
@@ -55,6 +60,11 @@ func (s *Server) registerRoutes() {
 	apiMux := http.NewServeMux()
 	apiMux.HandleFunc("POST /api/recipes", s.handleCreateRecipe)
 	apiMux.HandleFunc("GET /api/recipes/{id}", s.handleGetRecipe)
+	apiMux.HandleFunc("PATCH /api/recipes/{id}", s.handlePatchRecipe)
+	apiMux.HandleFunc("PATCH /api/recipes/{id}/versions/{vid}", s.handlePatchRecipeVersion)
+	apiMux.HandleFunc("POST /api/recipes/{id}/image", s.handleUploadRecipeImage)
+	apiMux.HandleFunc("GET /api/recipes/{id}/image", s.handleGetRecipeImage)
+	apiMux.HandleFunc("DELETE /api/recipes/{id}/image", s.handleDeleteRecipeImage)
 
 	s.mux.Handle("/api/", s.requireAuth(apiMux))
 

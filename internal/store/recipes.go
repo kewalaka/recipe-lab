@@ -341,3 +341,349 @@ func (s *Store) GetRecipe(ctx context.Context, id string) (Recipe, error) {
 
 	return r, nil
 }
+
+type UpdateRecipeInput struct {
+	Title       *string
+	Description *string
+	IsFavourite *bool
+	IsRetired   *bool
+	IsTried     *bool
+	InCookNext  *bool
+	Tags        *[]string
+	Sources     *[]RecipeSourceInput
+}
+
+func normalizeTags(raw []string) []string {
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, t := range raw {
+		fields := strings.Fields(strings.ToLower(strings.TrimSpace(t)))
+		if len(fields) == 0 {
+			continue
+		}
+		norm := strings.Join(fields, "-")
+		if _, ok := seen[norm]; ok {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	return out
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func (s *Store) UpdateRecipe(ctx context.Context, id string, in UpdateRecipeInput) (Recipe, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Recipe{}, fmt.Errorf("begin update recipe tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var title, description string
+	var fav, retired, tried, cookNext int
+	err = tx.QueryRowContext(ctx, `
+		SELECT title, description, is_favourite, is_retired, is_tried, in_cook_next
+		FROM recipes
+		WHERE id = ?
+	`, id).Scan(&title, &description, &fav, &retired, &tried, &cookNext)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Recipe{}, ErrNotFound
+	}
+	if err != nil {
+		return Recipe{}, fmt.Errorf("select recipe for update: %w", err)
+	}
+
+	if in.Title != nil {
+		trimmed := strings.TrimSpace(*in.Title)
+		if trimmed == "" {
+			return Recipe{}, fmt.Errorf("title is required")
+		}
+		title = trimmed
+	}
+	if in.Description != nil {
+		description = strings.TrimSpace(*in.Description)
+	}
+	if in.IsFavourite != nil {
+		fav = boolToInt(*in.IsFavourite)
+	}
+	if in.IsRetired != nil {
+		retired = boolToInt(*in.IsRetired)
+	}
+	if in.IsTried != nil {
+		tried = boolToInt(*in.IsTried)
+	}
+	if in.InCookNext != nil {
+		cookNext = boolToInt(*in.InCookNext)
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE recipes
+		SET title = ?, description = ?, is_favourite = ?, is_retired = ?, is_tried = ?, in_cook_next = ?, updated_at = ?
+		WHERE id = ?
+	`, title, description, fav, retired, tried, cookNext, now, id); err != nil {
+		return Recipe{}, fmt.Errorf("update recipe: %w", err)
+	}
+
+	if in.Tags != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM recipe_tags WHERE recipe_id = ?`, id); err != nil {
+			return Recipe{}, fmt.Errorf("clear recipe tags: %w", err)
+		}
+		for _, tagName := range normalizeTags(*in.Tags) {
+			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO tags (name) VALUES (?)`, tagName); err != nil {
+				return Recipe{}, fmt.Errorf("insert tag: %w", err)
+			}
+			var tagID int64
+			if err := tx.QueryRowContext(ctx, `SELECT id FROM tags WHERE name = ?`, tagName).Scan(&tagID); err != nil {
+				return Recipe{}, fmt.Errorf("select tag id: %w", err)
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO recipe_tags (recipe_id, tag_id) VALUES (?, ?)`, id, tagID); err != nil {
+				return Recipe{}, fmt.Errorf("insert recipe tag: %w", err)
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM tags WHERE id NOT IN (SELECT DISTINCT tag_id FROM recipe_tags)`); err != nil {
+			return Recipe{}, fmt.Errorf("prune unused tags: %w", err)
+		}
+	}
+
+	if in.Sources != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM recipe_sources WHERE recipe_id = ?`, id); err != nil {
+			return Recipe{}, fmt.Errorf("clear recipe sources: %w", err)
+		}
+		for i, src := range *in.Sources {
+			srcID := uuid.NewString()
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO recipe_sources (id, recipe_id, kind, label, url, canonical_url, sort_order)
+				VALUES (?, ?, ?, ?, ?, ?, ?)
+			`, srcID, id, strings.TrimSpace(src.Kind), strings.TrimSpace(src.Label), strings.TrimSpace(src.URL), strings.TrimSpace(src.CanonicalURL), i); err != nil {
+				return Recipe{}, fmt.Errorf("insert recipe source: %w", err)
+			}
+		}
+	}
+
+	if err := s.ReindexRecipeTx(ctx, tx, id); err != nil {
+		return Recipe{}, fmt.Errorf("reindex recipe: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return Recipe{}, fmt.Errorf("commit update recipe tx: %w", err)
+	}
+
+	return s.GetRecipe(ctx, id)
+}
+
+var ErrImmutableVersion = errors.New("archived version is immutable")
+
+type OptionalInt struct {
+	Set   bool
+	Value *int
+}
+
+func (o *OptionalInt) UnmarshalJSON(data []byte) error {
+	o.Set = true
+	if strings.TrimSpace(string(data)) == "null" {
+		o.Value = nil
+		return nil
+	}
+	var v int
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	o.Value = &v
+	return nil
+}
+
+type UpdateRecipeVersionInput struct {
+	Name         *string
+	Servings     *float64
+	ServingsUnit *string
+	PrepTimeMin  OptionalInt
+	CookTimeMin  OptionalInt
+	Ingredients  *[]Ingredient
+	Steps        *[]Step
+	Notes        *string
+	WhatChanged  *string
+}
+
+func (s *Store) UpdateRecipeVersion(ctx context.Context, recipeID, versionID string, in UpdateRecipeVersionInput) (RecipeVersion, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return RecipeVersion{}, fmt.Errorf("begin update version tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var v RecipeVersion
+	var prepTime, cookTime sql.NullInt64
+	var parentID sql.NullString
+	var ingJSON, stepJSON string
+
+	err = tx.QueryRowContext(ctx, `
+		SELECT id, recipe_id, role, name, servings, servings_unit, prep_time_min, cook_time_min,
+		       ingredients_json, steps_json, notes, what_changed, parent_version_id,
+		       created_by, created_at, updated_at
+		FROM recipe_versions
+		WHERE id = ? AND recipe_id = ?
+	`, versionID, recipeID).Scan(
+		&v.ID, &v.RecipeID, &v.Role, &v.Name, &v.Servings, &v.ServingsUnit,
+		&prepTime, &cookTime, &ingJSON, &stepJSON, &v.Notes, &v.WhatChanged, &parentID,
+		&v.CreatedBy, &v.CreatedAt, &v.UpdatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return RecipeVersion{}, ErrNotFound
+	}
+	if err != nil {
+		return RecipeVersion{}, fmt.Errorf("select recipe version: %w", err)
+	}
+	if v.Role == "archived" {
+		return RecipeVersion{}, ErrImmutableVersion
+	}
+
+	if prepTime.Valid {
+		val := int(prepTime.Int64)
+		v.PrepTimeMin = &val
+	}
+	if cookTime.Valid {
+		val := int(cookTime.Int64)
+		v.CookTimeMin = &val
+	}
+	if parentID.Valid {
+		val := parentID.String
+		v.ParentVersionID = &val
+	}
+	if err := json.Unmarshal([]byte(ingJSON), &v.Ingredients); err != nil {
+		return RecipeVersion{}, fmt.Errorf("unmarshal ingredients: %w", err)
+	}
+	if v.Ingredients == nil {
+		v.Ingredients = []Ingredient{}
+	}
+	if err := json.Unmarshal([]byte(stepJSON), &v.Steps); err != nil {
+		return RecipeVersion{}, fmt.Errorf("unmarshal steps: %w", err)
+	}
+	if v.Steps == nil {
+		v.Steps = []Step{}
+	}
+
+	if in.Name != nil {
+		v.Name = strings.TrimSpace(*in.Name)
+	}
+	if in.Servings != nil {
+		if *in.Servings < 0 {
+			return RecipeVersion{}, fmt.Errorf("servings must not be negative")
+		}
+		if *in.Servings == 0 {
+			v.Servings = 4
+		} else {
+			v.Servings = *in.Servings
+		}
+	}
+	if in.ServingsUnit != nil {
+		v.ServingsUnit = strings.TrimSpace(*in.ServingsUnit)
+	}
+	if in.PrepTimeMin.Set {
+		v.PrepTimeMin = in.PrepTimeMin.Value
+	}
+	if in.CookTimeMin.Set {
+		v.CookTimeMin = in.CookTimeMin.Value
+	}
+	if in.Ingredients != nil {
+		v.Ingredients = *in.Ingredients
+		if v.Ingredients == nil {
+			v.Ingredients = []Ingredient{}
+		}
+	}
+	if in.Steps != nil {
+		v.Steps = *in.Steps
+		if v.Steps == nil {
+			v.Steps = []Step{}
+		}
+	}
+	if in.Notes != nil {
+		v.Notes = strings.TrimSpace(*in.Notes)
+	}
+	if in.WhatChanged != nil {
+		v.WhatChanged = strings.TrimSpace(*in.WhatChanged)
+	}
+
+	newIngBytes, err := json.Marshal(v.Ingredients)
+	if err != nil {
+		return RecipeVersion{}, fmt.Errorf("marshal ingredients: %w", err)
+	}
+	newStepBytes, err := json.Marshal(v.Steps)
+	if err != nil {
+		return RecipeVersion{}, fmt.Errorf("marshal steps: %w", err)
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	v.UpdatedAt = now
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE recipe_versions
+		SET name = ?, servings = ?, servings_unit = ?, prep_time_min = ?, cook_time_min = ?,
+		    ingredients_json = ?, steps_json = ?, notes = ?, what_changed = ?, updated_at = ?
+		WHERE id = ? AND recipe_id = ?
+	`,
+		v.Name, v.Servings, v.ServingsUnit, v.PrepTimeMin, v.CookTimeMin,
+		string(newIngBytes), string(newStepBytes), v.Notes, v.WhatChanged, now,
+		versionID, recipeID,
+	); err != nil {
+		return RecipeVersion{}, fmt.Errorf("update recipe version: %w", err)
+	}
+
+	if _, err := tx.ExecContext(ctx, `UPDATE recipes SET updated_at = ? WHERE id = ?`, now, recipeID); err != nil {
+		return RecipeVersion{}, fmt.Errorf("touch recipe updated_at: %w", err)
+	}
+
+	if err := s.ReindexRecipeTx(ctx, tx, recipeID); err != nil {
+		return RecipeVersion{}, fmt.Errorf("reindex recipe: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return RecipeVersion{}, fmt.Errorf("commit update version tx: %w", err)
+	}
+
+	return v, nil
+}
+
+func (s *Store) SetRecipeHeroImage(ctx context.Context, recipeID string, key *string) (*string, Recipe, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, Recipe{}, fmt.Errorf("begin set hero image tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var prev sql.NullString
+	err = tx.QueryRowContext(ctx, `SELECT hero_image_key FROM recipes WHERE id = ?`, recipeID).Scan(&prev)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, Recipe{}, ErrNotFound
+	}
+	if err != nil {
+		return nil, Recipe{}, fmt.Errorf("select hero_image_key: %w", err)
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	if _, err := tx.ExecContext(ctx, `UPDATE recipes SET hero_image_key = ?, updated_at = ? WHERE id = ?`, key, now, recipeID); err != nil {
+		return nil, Recipe{}, fmt.Errorf("update hero_image_key: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, Recipe{}, fmt.Errorf("commit set hero image tx: %w", err)
+	}
+
+	var prevKey *string
+	if prev.Valid {
+		v := prev.String
+		prevKey = &v
+	}
+
+	updated, err := s.GetRecipe(ctx, recipeID)
+	if err != nil {
+		return prevKey, Recipe{}, err
+	}
+	return prevKey, updated, nil
+}

@@ -4,12 +4,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"image/png"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"testing"
 	"testing/fstest"
 
+	"github.com/kewalaka/recipe-lab/internal/media"
 	"github.com/kewalaka/recipe-lab/internal/server"
 	"github.com/kewalaka/recipe-lab/internal/store"
 )
@@ -190,6 +196,416 @@ func TestCreateAndGetRecipeHTTP(t *testing.T) {
 	srv.ServeHTTP(spaRec, spaReq)
 	if spaRec.Code != http.StatusOK || !bytes.Contains(spaRec.Body.Bytes(), []byte("Recipe Lab SPA")) {
 		t.Fatalf("expected SPA index.html fallback, got %d: %s", spaRec.Code, spaRec.Body.String())
+	}
+}
+
+func TestPatchRecipeMetadataTagsSourcesTogglesAndFTS(t *testing.T) {
+	s := newTestStore(t, "stu@example.com")
+	srv := server.New(s, server.Config{
+		AppEnv:       "dev",
+		DevUserEmail: "stu@example.com",
+	}, nil)
+
+	// Create initial recipe.
+	createReq := httptest.NewRequest(http.MethodPost, "/api/recipes", bytes.NewBufferString(`{
+		"title": "Simple Pasta",
+		"description": "Original description",
+		"sources": [{"kind": "book", "label": "Silver Spoon"}]
+	}`))
+	createRec := httptest.NewRecorder()
+	srv.ServeHTTP(createRec, createReq)
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("create failed: %d %s", createRec.Code, createRec.Body.String())
+	}
+	var created store.Recipe
+	if err := json.Unmarshal(createRec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode created: %v", err)
+	}
+
+	// Partial PATCH: toggle statuses without clobbering title/description/sources.
+	toggleReq := httptest.NewRequest(http.MethodPatch, "/api/recipes/"+created.ID, bytes.NewBufferString(`{
+		"is_favourite": true,
+		"is_tried": true,
+		"in_cook_next": true
+	}`))
+	toggleRec := httptest.NewRecorder()
+	srv.ServeHTTP(toggleRec, toggleReq)
+	if toggleRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on toggle patch, got %d: %s", toggleRec.Code, toggleRec.Body.String())
+	}
+	var toggled store.Recipe
+	if err := json.Unmarshal(toggleRec.Body.Bytes(), &toggled); err != nil {
+		t.Fatalf("decode toggled: %v", err)
+	}
+	if !toggled.IsFavourite || !toggled.IsTried || !toggled.InCookNext || toggled.IsRetired {
+		t.Fatalf("unexpected toggles: fav=%v tried=%v cookNext=%v retired=%v",
+			toggled.IsFavourite, toggled.IsTried, toggled.InCookNext, toggled.IsRetired)
+	}
+	if toggled.Title != "Simple Pasta" || len(toggled.Sources) != 1 {
+		t.Fatalf("partial patch clobbered existing fields: %+v", toggled)
+	}
+
+	// Full metadata + tags + sources + retire patch.
+	updateReq := httptest.NewRequest(http.MethodPatch, "/api/recipes/"+created.ID, bytes.NewBufferString(`{
+		"title": "Garlicky Cacio e Pepe",
+		"description": "Updated Roman classic",
+		"tags": [" Italian ", "Weeknight", "italian", "quick"],
+		"is_retired": true,
+		"sources": [
+			{"kind": "url", "label": "Serious Eats", "url": "https://example.com/cacio"},
+			{"kind": "person", "label": "Nonna"}
+		]
+	}`))
+	updateRec := httptest.NewRecorder()
+	srv.ServeHTTP(updateRec, updateReq)
+	if updateRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on metadata patch, got %d: %s", updateRec.Code, updateRec.Body.String())
+	}
+	var updated store.Recipe
+	if err := json.Unmarshal(updateRec.Body.Bytes(), &updated); err != nil {
+		t.Fatalf("decode updated: %v", err)
+	}
+	if updated.Title != "Garlicky Cacio e Pepe" || updated.Description != "Updated Roman classic" || !updated.IsRetired {
+		t.Fatalf("unexpected updated metadata: %+v", updated)
+	}
+	if len(updated.Tags) != 3 || updated.Tags[0] != "italian" || updated.Tags[1] != "quick" || updated.Tags[2] != "weeknight" {
+		t.Fatalf("expected normalized sorted unique tags, got %v", updated.Tags)
+	}
+	if len(updated.Sources) != 2 || updated.Sources[0].Label != "Serious Eats" || updated.Sources[1].Label != "Nonna" {
+		t.Fatalf("unexpected updated sources: %+v", updated.Sources)
+	}
+
+	// Verify FTS5 reindexed new title, tag, and source, and dropped old title.
+	var count int
+	if err := s.DB().QueryRowContext(context.Background(), `SELECT COUNT(*) FROM recipes_fts WHERE recipes_fts MATCH 'cacio'`).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("expected FTS match for updated title, count=%d err=%v", count, err)
+	}
+	if err := s.DB().QueryRowContext(context.Background(), `SELECT COUNT(*) FROM recipes_fts WHERE recipes_fts MATCH 'weeknight'`).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("expected FTS match for updated tag, count=%d err=%v", count, err)
+	}
+	if err := s.DB().QueryRowContext(context.Background(), `SELECT COUNT(*) FROM recipes_fts WHERE recipes_fts MATCH 'nonna'`).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("expected FTS match for updated source, count=%d err=%v", count, err)
+	}
+
+	// Remove tag "quick" and verify unused tag is pruned from tags table.
+	pruneReq := httptest.NewRequest(http.MethodPatch, "/api/recipes/"+created.ID, bytes.NewBufferString(`{
+		"tags": ["italian"]
+	}`))
+	pruneRec := httptest.NewRecorder()
+	srv.ServeHTTP(pruneRec, pruneReq)
+	if pruneRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on tag prune patch, got %d: %s", pruneRec.Code, pruneRec.Body.String())
+	}
+	var unusedCount int
+	if err := s.DB().QueryRowContext(context.Background(), `SELECT COUNT(*) FROM tags WHERE name IN ('quick', 'weeknight')`).Scan(&unusedCount); err != nil || unusedCount != 0 {
+		t.Fatalf("expected unused tags pruned, count=%d err=%v", unusedCount, err)
+	}
+
+	// Validation: empty title returns 400, unknown recipe returns 404.
+	badTitleReq := httptest.NewRequest(http.MethodPatch, "/api/recipes/"+created.ID, bytes.NewBufferString(`{"title":"  "}`))
+	badTitleRec := httptest.NewRecorder()
+	srv.ServeHTTP(badTitleRec, badTitleReq)
+	if badTitleRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for blank title, got %d", badTitleRec.Code)
+	}
+
+	missingReq := httptest.NewRequest(http.MethodPatch, "/api/recipes/does-not-exist", bytes.NewBufferString(`{"is_favourite":true}`))
+	missingRec := httptest.NewRecorder()
+	srv.ServeHTTP(missingRec, missingReq)
+	if missingRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown recipe, got %d", missingRec.Code)
+	}
+}
+
+func TestPatchRecipeVersionInPlaceWithoutHistoryAndFTS(t *testing.T) {
+	s := newTestStore(t, "stu@example.com")
+	srv := server.New(s, server.Config{
+		AppEnv:       "dev",
+		DevUserEmail: "stu@example.com",
+	}, nil)
+
+	createReq := httptest.NewRequest(http.MethodPost, "/api/recipes", bytes.NewBufferString(`{
+		"title": "Tomato Soup",
+		"servings": 4,
+		"prep_time_min": 10,
+		"cook_time_min": 30,
+		"ingredients": [{"qty": 400, "unit": "g", "item": "tomatoes"}],
+		"steps": [{"text": "Simmer tomatoes."}],
+		"notes": "Original note"
+	}`))
+	createRec := httptest.NewRecorder()
+	srv.ServeHTTP(createRec, createReq)
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("create failed: %d %s", createRec.Code, createRec.Body.String())
+	}
+	var created store.Recipe
+	if err := json.Unmarshal(createRec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode created: %v", err)
+	}
+
+	// Edit Active version in place, including clearing prep_time_min to null.
+	patchBody := `{
+		"servings": 6,
+		"servings_unit": "bowls",
+		"prep_time_min": null,
+		"cook_time_min": 45,
+		"ingredients": [
+			{"qty": 800, "unit": "g", "item": "roasted plum tomatoes"},
+			{"qty": 1, "unit": "tbsp", "item": "basil pesto"}
+		],
+		"steps": [
+			{"text": "Roast tomatoes at 200C."},
+			{"text": "Blend smooth and swirl in pesto."}
+		],
+		"notes": "Extra velvety with cream."
+	}`
+	patchReq := httptest.NewRequest(http.MethodPatch, "/api/recipes/"+created.ID+"/versions/"+created.ActiveVersion.ID, bytes.NewBufferString(patchBody))
+	patchRec := httptest.NewRecorder()
+	srv.ServeHTTP(patchRec, patchReq)
+	if patchRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on version patch, got %d: %s", patchRec.Code, patchRec.Body.String())
+	}
+
+	var updatedVersion store.RecipeVersion
+	if err := json.Unmarshal(patchRec.Body.Bytes(), &updatedVersion); err != nil {
+		t.Fatalf("decode updated version: %v", err)
+	}
+	if updatedVersion.ID != created.ActiveVersion.ID || updatedVersion.Role != "active" {
+		t.Fatalf("expected same active version ID %q, got %+v", created.ActiveVersion.ID, updatedVersion)
+	}
+	if updatedVersion.Servings != 6 || updatedVersion.ServingsUnit != "bowls" {
+		t.Fatalf("unexpected servings: %v %q", updatedVersion.Servings, updatedVersion.ServingsUnit)
+	}
+	if updatedVersion.PrepTimeMin != nil {
+		t.Fatalf("expected prep_time_min cleared to nil, got %v", *updatedVersion.PrepTimeMin)
+	}
+	if updatedVersion.CookTimeMin == nil || *updatedVersion.CookTimeMin != 45 {
+		t.Fatalf("expected cook_time_min 45, got %v", updatedVersion.CookTimeMin)
+	}
+	if len(updatedVersion.Ingredients) != 2 || len(updatedVersion.Steps) != 2 || updatedVersion.Notes != "Extra velvety with cream." {
+		t.Fatalf("unexpected updated version content: %+v", updatedVersion)
+	}
+
+	// Verify no History (archived) versions were created.
+	var totalVersions int
+	if err := s.DB().QueryRowContext(context.Background(), `SELECT COUNT(*) FROM recipe_versions WHERE recipe_id = ?`, created.ID).Scan(&totalVersions); err != nil {
+		t.Fatalf("count versions: %v", err)
+	}
+	if totalVersions != 1 {
+		t.Fatalf("expected exactly 1 version (no history created), got %d", totalVersions)
+	}
+
+	// Verify FTS5 reindexed new ingredient and note.
+	var matchCount int
+	if err := s.DB().QueryRowContext(context.Background(), `SELECT COUNT(*) FROM recipes_fts WHERE recipes_fts MATCH 'pesto'`).Scan(&matchCount); err != nil || matchCount != 1 {
+		t.Fatalf("expected FTS match for updated ingredient 'pesto', count=%d err=%v", matchCount, err)
+	}
+	if err := s.DB().QueryRowContext(context.Background(), `SELECT COUNT(*) FROM recipes_fts WHERE recipes_fts MATCH 'velvety'`).Scan(&matchCount); err != nil || matchCount != 1 {
+		t.Fatalf("expected FTS match for updated note 'velvety', count=%d err=%v", matchCount, err)
+	}
+
+	// Archived versions are immutable (409 Conflict).
+	_, err := s.DB().ExecContext(context.Background(), `
+		INSERT INTO recipe_versions (
+			id, recipe_id, role, ingredients_json, steps_json, created_by, created_at, updated_at
+		) VALUES ('arch-1', ?, 'archived', '[]', '[]', 'stu@example.com', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')
+	`, created.ID)
+	if err != nil {
+		t.Fatalf("insert archived version: %v", err)
+	}
+	archReq := httptest.NewRequest(http.MethodPatch, "/api/recipes/"+created.ID+"/versions/arch-1", bytes.NewBufferString(`{"notes":"nope"}`))
+	archRec := httptest.NewRecorder()
+	srv.ServeHTTP(archRec, archReq)
+	if archRec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for editing archived version, got %d: %s", archRec.Code, archRec.Body.String())
+	}
+
+	// Validation: negative servings -> 400, unknown version -> 404.
+	negReq := httptest.NewRequest(http.MethodPatch, "/api/recipes/"+created.ID+"/versions/"+created.ActiveVersion.ID, bytes.NewBufferString(`{"servings":-2}`))
+	negRec := httptest.NewRecorder()
+	srv.ServeHTTP(negRec, negReq)
+	if negRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for negative servings, got %d", negRec.Code)
+	}
+
+	missingVerReq := httptest.NewRequest(http.MethodPatch, "/api/recipes/"+created.ID+"/versions/nope", bytes.NewBufferString(`{"notes":"x"}`))
+	missingVerRec := httptest.NewRecorder()
+	srv.ServeHTTP(missingVerRec, missingVerReq)
+	if missingVerRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown version, got %d", missingVerRec.Code)
+	}
+}
+
+func makePNGBytes(t *testing.T, w, h int, c color.Color) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.Set(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("encode png: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func newImageUploadRequest(t *testing.T, targetURL, fieldName, filename string, data []byte) *http.Request {
+	t.Helper()
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	part, err := mw.CreateFormFile(fieldName, filename)
+	if err != nil {
+		t.Fatalf("CreateFormFile: %v", err)
+	}
+	if _, err := part.Write(data); err != nil {
+		t.Fatalf("write part: %v", err)
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatalf("close multipart: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodPost, targetURL, &body)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	return req
+}
+
+func TestRecipeHeroImageUploadResizeServeReplaceDeleteAndErrors(t *testing.T) {
+	s := newTestStore(t, "stu@example.com")
+	mediaStore, err := media.NewLocalStore(filepath.Join(t.TempDir(), "images"))
+	if err != nil {
+		t.Fatalf("NewLocalStore: %v", err)
+	}
+	srv := server.New(s, server.Config{
+		AppEnv:       "dev",
+		DevUserEmail: "stu@example.com",
+		Media:        mediaStore,
+	}, nil)
+
+	createReq := httptest.NewRequest(http.MethodPost, "/api/recipes", bytes.NewBufferString(`{"title":"Roast Chicken"}`))
+	createRec := httptest.NewRecorder()
+	srv.ServeHTTP(createRec, createReq)
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("create failed: %d %s", createRec.Code, createRec.Body.String())
+	}
+	var created store.Recipe
+	if err := json.Unmarshal(createRec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode created: %v", err)
+	}
+
+	// GET before upload returns 404.
+	noImgReq := httptest.NewRequest(http.MethodGet, "/api/recipes/"+created.ID+"/image", nil)
+	noImgRec := httptest.NewRecorder()
+	srv.ServeHTTP(noImgRec, noImgReq)
+	if noImgRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 when no hero image set, got %d", noImgRec.Code)
+	}
+
+	// Upload oversized-dimension PNG (2400x1200) -> resized to 1600x800 JPEG.
+	largePNG := makePNGBytes(t, 2400, 1200, color.RGBA{R: 220, G: 120, B: 40, A: 255})
+	upReq := newImageUploadRequest(t, "/api/recipes/"+created.ID+"/image", "image", "chicken.png", largePNG)
+	upRec := httptest.NewRecorder()
+	srv.ServeHTTP(upRec, upReq)
+	if upRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on image upload, got %d: %s", upRec.Code, upRec.Body.String())
+	}
+	var afterUpload store.Recipe
+	if err := json.Unmarshal(upRec.Body.Bytes(), &afterUpload); err != nil {
+		t.Fatalf("decode recipe after upload: %v", err)
+	}
+	if afterUpload.HeroImageKey == nil || *afterUpload.HeroImageKey == "" {
+		t.Fatalf("expected non-empty hero_image_key, got %v", afterUpload.HeroImageKey)
+	}
+	firstKey := *afterUpload.HeroImageKey
+
+	// Authenticated GET returns JPEG with Cache-Control header and 1600x800 dimensions.
+	getImgReq := httptest.NewRequest(http.MethodGet, "/api/recipes/"+created.ID+"/image", nil)
+	getImgRec := httptest.NewRecorder()
+	srv.ServeHTTP(getImgRec, getImgReq)
+	if getImgRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on image GET, got %d: %s", getImgRec.Code, getImgRec.Body.String())
+	}
+	if ct := getImgRec.Header().Get("Content-Type"); ct != "image/jpeg" {
+		t.Fatalf("expected Content-Type image/jpeg, got %q", ct)
+	}
+	if cc := getImgRec.Header().Get("Cache-Control"); cc != "private, max-age=86400" {
+		t.Fatalf("expected Cache-Control 'private, max-age=86400', got %q", cc)
+	}
+	decoded, err := jpeg.Decode(bytes.NewReader(getImgRec.Body.Bytes()))
+	if err != nil {
+		t.Fatalf("expected valid JPEG response: %v", err)
+	}
+	if decoded.Bounds().Dx() != 1600 || decoded.Bounds().Dy() != 800 {
+		t.Fatalf("expected resized 1600x800 JPEG, got %dx%d", decoded.Bounds().Dx(), decoded.Bounds().Dy())
+	}
+
+	// Unauthenticated GET returns 401.
+	unauthSrv := server.New(s, server.Config{
+		AppEnv: "prod",
+		Media:  mediaStore,
+	}, nil)
+	unauthReq := httptest.NewRequest(http.MethodGet, "/api/recipes/"+created.ID+"/image", nil)
+	unauthRec := httptest.NewRecorder()
+	unauthSrv.ServeHTTP(unauthRec, unauthReq)
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated image GET, got %d", unauthRec.Code)
+	}
+
+	// Replace with smaller PNG (800x600) -> not upscaled, new hero_image_key.
+	smallPNG := makePNGBytes(t, 800, 600, color.RGBA{R: 40, G: 160, B: 90, A: 255})
+	replaceReq := newImageUploadRequest(t, "/api/recipes/"+created.ID+"/image", "image", "chicken2.png", smallPNG)
+	replaceRec := httptest.NewRecorder()
+	srv.ServeHTTP(replaceRec, replaceReq)
+	if replaceRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on image replace, got %d: %s", replaceRec.Code, replaceRec.Body.String())
+	}
+	var afterReplace store.Recipe
+	if err := json.Unmarshal(replaceRec.Body.Bytes(), &afterReplace); err != nil {
+		t.Fatalf("decode recipe after replace: %v", err)
+	}
+	if afterReplace.HeroImageKey == nil || *afterReplace.HeroImageKey == firstKey {
+		t.Fatalf("expected new hero_image_key after replace, got %v (was %q)", afterReplace.HeroImageKey, firstKey)
+	}
+	getReplacedReq := httptest.NewRequest(http.MethodGet, "/api/recipes/"+created.ID+"/image", nil)
+	getReplacedRec := httptest.NewRecorder()
+	srv.ServeHTTP(getReplacedRec, getReplacedReq)
+	decoded2, err := jpeg.Decode(bytes.NewReader(getReplacedRec.Body.Bytes()))
+	if err != nil {
+		t.Fatalf("decode replaced JPEG: %v", err)
+	}
+	if decoded2.Bounds().Dx() != 800 || decoded2.Bounds().Dy() != 600 {
+		t.Fatalf("expected non-upscaled 800x600 JPEG, got %dx%d", decoded2.Bounds().Dx(), decoded2.Bounds().Dy())
+	}
+
+	// Corrupt image upload returns 400.
+	corruptReq := newImageUploadRequest(t, "/api/recipes/"+created.ID+"/image", "image", "bad.jpg", []byte("not-a-valid-image"))
+	corruptRec := httptest.NewRecorder()
+	srv.ServeHTTP(corruptRec, corruptReq)
+	if corruptRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on corrupt upload, got %d: %s", corruptRec.Code, corruptRec.Body.String())
+	}
+
+	// Oversized (>10 MB) upload returns 413.
+	oversized := bytes.Repeat([]byte("A"), media.MaxUploadBytes+1024)
+	overReq := newImageUploadRequest(t, "/api/recipes/"+created.ID+"/image", "image", "huge.jpg", oversized)
+	overRec := httptest.NewRecorder()
+	srv.ServeHTTP(overRec, overReq)
+	if overRec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 on oversized upload, got %d: %s", overRec.Code, overRec.Body.String())
+	}
+
+	// DELETE removes the hero image and clears hero_image_key.
+	delReq := httptest.NewRequest(http.MethodDelete, "/api/recipes/"+created.ID+"/image", nil)
+	delRec := httptest.NewRecorder()
+	srv.ServeHTTP(delRec, delReq)
+	if delRec.Code != http.StatusNoContent {
+		t.Fatalf("expected 204 on image delete, got %d: %s", delRec.Code, delRec.Body.String())
+	}
+	afterDelGetReq := httptest.NewRequest(http.MethodGet, "/api/recipes/"+created.ID+"/image", nil)
+	afterDelGetRec := httptest.NewRecorder()
+	srv.ServeHTTP(afterDelGetRec, afterDelGetReq)
+	if afterDelGetRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 after image delete, got %d", afterDelGetRec.Code)
 	}
 }
 

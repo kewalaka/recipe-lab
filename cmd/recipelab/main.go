@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/kewalaka/recipe-lab/frontend"
+	"github.com/kewalaka/recipe-lab/internal/media"
 	"github.com/kewalaka/recipe-lab/internal/server"
 	"github.com/kewalaka/recipe-lab/internal/store"
 )
@@ -46,9 +47,28 @@ func main() {
 		os.Exit(1)
 	}
 
+	var mediaStore media.Store
+	if azureAccount := os.Getenv("AZURE_STORAGE_ACCOUNT"); azureAccount != "" {
+		azureContainer := envOrDefault("AZURE_IMAGES_CONTAINER", "images")
+		azureClientID := os.Getenv("AZURE_CLIENT_ID")
+		mediaStore, err = media.NewAzureBlobStore(azureAccount, azureContainer, azureClientID)
+		if err != nil {
+			logger.Error("failed to initialize azure blob image store", "error", err)
+			os.Exit(1)
+		}
+	} else {
+		localDir := envOrDefault("LOCAL_IMAGES_DIR", "./data/images")
+		mediaStore, err = media.NewLocalStore(localDir)
+		if err != nil {
+			logger.Error("failed to initialize local image store", "error", err)
+			os.Exit(1)
+		}
+	}
+
 	handler := server.New(st, server.Config{
 		AppEnv:       appEnv,
 		DevUserEmail: devUserEmail,
+		Media:        mediaStore,
 	}, webFS)
 
 	httpServer := &http.Server{
