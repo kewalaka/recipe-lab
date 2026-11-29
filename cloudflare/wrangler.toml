@@ -1,0 +1,13 @@
+name = "recipe-lab-proxy"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+routes = [
+  { pattern = "recipelab.eat/*", zone_name = "recipelab.eat" }
+]
+
+# Non-secret origin FQDN; override or set via `wrangler secret put` / `--var ACA_ORIGIN=https://<fqdn>`
+# ORIGIN_VERIFY_SECRET must always be set as a Cloudflare Worker secret:
+#   wrangler secret put ORIGIN_VERIFY_SECRET
+[vars]
+ACA_ORIGIN = ""
