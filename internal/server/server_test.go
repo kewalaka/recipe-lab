@@ -34,7 +34,15 @@ func TestHealthzAndAPIAuthGating(t *testing.T) {
 	s := newTestStore(t, "stu@example.com")
 
 	t.Run("healthz returns 200 unauthenticated", func(t *testing.T) {
-		srv := server.New(s, server.Config{AppEnv: "prod"}, nil)
+		srv, err := server.New(s, server.Config{
+			AppEnv:             "prod",
+			PublicBaseURL:      "https://recipelab.eat",
+			OriginVerifySecret: "test-origin-secret",
+			SessionSecret:      "session-signing-secret-32-bytes!",
+		}, nil)
+		if err != nil {
+			t.Fatalf("server.New: %v", err)
+		}
 		req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
@@ -45,11 +53,18 @@ func TestHealthzAndAPIAuthGating(t *testing.T) {
 	})
 
 	t.Run("api returns 401 in prod even when DEV_USER_EMAIL is set", func(t *testing.T) {
-		srv := server.New(s, server.Config{
-			AppEnv:       "prod",
-			DevUserEmail: "stu@example.com",
+		srv, err := server.New(s, server.Config{
+			AppEnv:             "prod",
+			PublicBaseURL:      "https://recipelab.eat",
+			OriginVerifySecret: "test-origin-secret",
+			SessionSecret:      "session-signing-secret-32-bytes!",
+			DevUserEmail:       "stu@example.com",
 		}, nil)
+		if err != nil {
+			t.Fatalf("server.New: %v", err)
+		}
 		req := httptest.NewRequest(http.MethodGet, "/api/recipes/does-not-exist", nil)
+		req.Header.Set("X-Origin-Verify", "test-origin-secret")
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
 
@@ -66,7 +81,10 @@ func TestHealthzAndAPIAuthGating(t *testing.T) {
 	})
 
 	t.Run("api returns 401 in dev when DEV_USER_EMAIL is unset", func(t *testing.T) {
-		srv := server.New(s, server.Config{AppEnv: "dev"}, nil)
+		srv, err := server.New(s, server.Config{AppEnv: "dev"}, nil)
+		if err != nil {
+			t.Fatalf("server.New: %v", err)
+		}
 		req := httptest.NewRequest(http.MethodGet, "/api/recipes/does-not-exist", nil)
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
@@ -77,10 +95,13 @@ func TestHealthzAndAPIAuthGating(t *testing.T) {
 	})
 
 	t.Run("api authenticates in dev when DEV_USER_EMAIL is set", func(t *testing.T) {
-		srv := server.New(s, server.Config{
+		srv, err := server.New(s, server.Config{
 			AppEnv:       "dev",
 			DevUserEmail: "stu@example.com",
 		}, nil)
+		if err != nil {
+			t.Fatalf("server.New: %v", err)
+		}
 		req := httptest.NewRequest(http.MethodGet, "/api/recipes/does-not-exist", nil)
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
@@ -96,10 +117,13 @@ func TestCreateAndGetRecipeHTTP(t *testing.T) {
 	webFS := fstest.MapFS{
 		"index.html": {Data: []byte("<!doctype html><html><body>Recipe Lab SPA</body></html>")},
 	}
-	srv := server.New(s, server.Config{
+	srv, err := server.New(s, server.Config{
 		AppEnv:       "dev",
 		DevUserEmail: "stu@example.com",
 	}, webFS)
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
 
 	// Validation: missing title returns 400.
 	badReq := httptest.NewRequest(http.MethodPost, "/api/recipes", bytes.NewBufferString(`{"title":"   "}`))
@@ -195,10 +219,13 @@ func TestCreateAndGetRecipeHTTP(t *testing.T) {
 
 func TestTagsNormalizationStarterVocabAndAutoPruning(t *testing.T) {
 	s := newTestStore(t, "stu@example.com")
-	srv := server.New(s, server.Config{
+	srv, err := server.New(s, server.Config{
 		AppEnv:       "dev",
 		DevUserEmail: "stu@example.com",
 	}, nil)
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
 
 	// Create recipe with mixed-case, whitespace, and duplicate tags.
 	createReq := httptest.NewRequest(http.MethodPost, "/api/recipes", bytes.NewBufferString(`{
@@ -304,10 +331,13 @@ func TestTagsNormalizationStarterVocabAndAutoPruning(t *testing.T) {
 
 func TestListRecipesStatusTagsAndSorting(t *testing.T) {
 	s := newTestStore(t, "stu@example.com")
-	srv := server.New(s, server.Config{
+	srv, err := server.New(s, server.Config{
 		AppEnv:       "dev",
 		DevUserEmail: "stu@example.com",
 	}, nil)
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
 
 	create := func(payload string) store.Recipe {
 		t.Helper()
@@ -345,7 +375,7 @@ func TestListRecipesStatusTagsAndSorting(t *testing.T) {
 	// Give Ziti and Aglio identical newer timestamps to verify A-Z tie-breaker in recently_added;
 	// Curry gets an older timestamp.
 	ctx := context.Background()
-	_, err := s.DB().ExecContext(ctx, `UPDATE recipes SET created_at = '2026-03-02T10:00:00Z' WHERE id IN (?, ?)`, rZiti.ID, rAglio.ID)
+	_, err = s.DB().ExecContext(ctx, `UPDATE recipes SET created_at = '2026-03-02T10:00:00Z' WHERE id IN (?, ?)`, rZiti.ID, rAglio.ID)
 	if err != nil {
 		t.Fatalf("set timestamps: %v", err)
 	}
@@ -429,10 +459,13 @@ func TestListRecipesStatusTagsAndSorting(t *testing.T) {
 
 func TestWeightedFTS5SearchPrefixAndExclusions(t *testing.T) {
 	s := newTestStore(t, "stu@example.com")
-	srv := server.New(s, server.Config{
+	srv, err := server.New(s, server.Config{
 		AppEnv:       "dev",
 		DevUserEmail: "stu@example.com",
 	}, nil)
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
 
 	create := func(payload string) store.Recipe {
 		t.Helper()
@@ -466,7 +499,7 @@ func TestWeightedFTS5SearchPrefixAndExclusions(t *testing.T) {
 
 	// Add a Meal Entry with cook notes for rCookNotes and an archived version for rArchivedOnly, then reindex.
 	ctx := context.Background()
-	_, err := s.DB().ExecContext(ctx, `
+	_, err = s.DB().ExecContext(ctx, `
 		INSERT INTO meal_entries (id, meal_date, recipe_id, version_id, status, notes, cooked_by, created_by, created_at, updated_at)
 		VALUES ('m-cook', '2026-03-01', ?, ?, 'cooked', 'Loved adding cardamom to the batter', 'stu@example.com', 'stu@example.com', '2026-03-01T00:00:00Z', '2026-03-01T00:00:00Z')
 	`, rCookNotes.ID, rCookNotes.ActiveVersion.ID)

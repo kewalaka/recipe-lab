@@ -125,7 +125,10 @@ async function parseError(res: Response): Promise<string> {
 export async function createRecipe(payload: CreateRecipePayload): Promise<Recipe> {
   const res = await fetch('/api/recipes', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'fetch',
+    },
     body: JSON.stringify(payload),
   });
   if (!res.ok) {
@@ -175,7 +178,10 @@ export async function listRecipes(params: {
 export async function updateRecipe(id: string, patch: PatchRecipePayload): Promise<Recipe> {
   const res = await fetch(`/api/recipes/${encodeURIComponent(id)}`, {
     method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'fetch',
+    },
     body: JSON.stringify(patch),
   });
   if (!res.ok) {
