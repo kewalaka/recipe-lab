@@ -24,6 +24,18 @@ type createRecipeRequest struct {
 	Steps        []store.Step              `json:"steps"`
 	Notes        string                    `json:"notes"`
 	Sources      []store.RecipeSourceInput `json:"sources"`
+	Tags         []string                  `json:"tags"`
+}
+
+type patchRecipeRequest struct {
+	Title       *string                    `json:"title"`
+	Description *string                    `json:"description"`
+	IsFavourite *bool                      `json:"is_favourite"`
+	IsRetired   *bool                      `json:"is_retired"`
+	IsTried     *bool                      `json:"is_tried"`
+	InCookNext  *bool                      `json:"in_cook_next"`
+	Tags        *[]string                  `json:"tags"`
+	Sources     *[]store.RecipeSourceInput `json:"sources"`
 }
 
 func validSourceKind(kind string) bool {
@@ -81,6 +93,7 @@ func (s *Server) handleCreateRecipe(w http.ResponseWriter, r *http.Request) {
 		Steps:        req.Steps,
 		Notes:        req.Notes,
 		Sources:      req.Sources,
+		Tags:         req.Tags,
 		CreatedBy:    user.Email,
 	})
 	if err != nil {
@@ -89,6 +102,35 @@ func (s *Server) handleCreateRecipe(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusCreated, recipe)
+}
+
+func (s *Server) handleListRecipes(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+
+	var rawTags []string
+	for _, v := range q["tag"] {
+		for _, part := range strings.Split(v, ",") {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				rawTags = append(rawTags, trimmed)
+			}
+		}
+	}
+
+	recipes, err := s.store.ListRecipes(r.Context(), store.ListRecipesFilter{
+		Status: strings.TrimSpace(q.Get("status")),
+		Tags:   rawTags,
+		Sort:   strings.TrimSpace(q.Get("sort")),
+		Query:  strings.TrimSpace(q.Get("q")),
+	})
+	if errors.Is(err, store.ErrInvalidInput) {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to list recipes")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"recipes": recipes})
 }
 
 func (s *Server) handleGetRecipe(w http.ResponseWriter, r *http.Request) {
@@ -103,17 +145,6 @@ func (s *Server) handleGetRecipe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, recipe)
-}
-
-type patchRecipeRequest struct {
-	Title       *string                    `json:"title"`
-	Description *string                    `json:"description"`
-	IsFavourite *bool                      `json:"is_favourite"`
-	IsRetired   *bool                      `json:"is_retired"`
-	IsTried     *bool                      `json:"is_tried"`
-	InCookNext  *bool                      `json:"in_cook_next"`
-	Tags        *[]string                  `json:"tags"`
-	Sources     *[]store.RecipeSourceInput `json:"sources"`
 }
 
 func (s *Server) handlePatchRecipe(w http.ResponseWriter, r *http.Request) {
@@ -153,6 +184,10 @@ func (s *Server) handlePatchRecipe(w http.ResponseWriter, r *http.Request) {
 	})
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "recipe not found")
+		return
+	}
+	if errors.Is(err, store.ErrInvalidInput) {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if err != nil {
@@ -260,6 +295,13 @@ func (s *Server) handleUploadRecipeImage(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	defer func() { _ = file.Close() }()
+
+	select {
+	case s.imageSem <- struct{}{}:
+		defer func() { <-s.imageSem }()
+	case <-r.Context().Done():
+		return
+	}
 
 	jpegBytes, err := media.ProcessHeroImage(file)
 	if errors.Is(err, media.ErrTooLarge) {
@@ -369,4 +411,16 @@ func (s *Server) ReconcilePendingMediaDeletions(ctx context.Context) {
 		}
 		_ = s.store.CompletePendingMediaDeletion(ctx, key)
 	}
+}
+
+func (s *Server) handleListTags(w http.ResponseWriter, r *http.Request) {
+	tags, err := s.store.ListTags(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to list tags")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"tags":               tags,
+		"starter_vocabulary": store.StarterVocabulary,
+	})
 }

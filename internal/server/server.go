@@ -17,11 +17,13 @@ type Store interface {
 	GetHouseholdMember(ctx context.Context, email string) (store.HouseholdMember, error)
 	CreateRecipe(ctx context.Context, in store.CreateRecipeInput) (store.Recipe, error)
 	GetRecipe(ctx context.Context, id string) (store.Recipe, error)
+	ListRecipes(ctx context.Context, filter store.ListRecipesFilter) ([]store.RecipeSummary, error)
 	UpdateRecipe(ctx context.Context, id string, in store.UpdateRecipeInput) (store.Recipe, error)
 	UpdateRecipeVersion(ctx context.Context, recipeID, versionID string, in store.UpdateRecipeVersionInput) (store.RecipeVersion, error)
 	SetRecipeHeroImage(ctx context.Context, recipeID string, key *string) (*string, error)
 	ListPendingMediaDeletions(ctx context.Context) ([]string, error)
 	CompletePendingMediaDeletion(ctx context.Context, key string) error
+	ListTags(ctx context.Context) ([]store.TagCount, error)
 }
 
 type Config struct {
@@ -31,10 +33,11 @@ type Config struct {
 }
 
 type Server struct {
-	store  Store
-	cfg    Config
-	mux    *http.ServeMux
-	webFS  fs.FS
+	store    Store
+	cfg      Config
+	mux      *http.ServeMux
+	webFS    fs.FS
+	imageSem chan struct{}
 }
 
 type contextKey string
@@ -43,10 +46,11 @@ const userContextKey contextKey = "authenticated_user"
 
 func New(st Store, cfg Config, webFS fs.FS) *Server {
 	s := &Server{
-		store: st,
-		cfg:   cfg,
-		mux:   http.NewServeMux(),
-		webFS: webFS,
+		store:    st,
+		cfg:      cfg,
+		mux:      http.NewServeMux(),
+		webFS:    webFS,
+		imageSem: make(chan struct{}, 2),
 	}
 	s.registerRoutes()
 	return s
@@ -60,6 +64,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 
 	apiMux := http.NewServeMux()
+	apiMux.HandleFunc("GET /api/recipes", s.handleListRecipes)
 	apiMux.HandleFunc("POST /api/recipes", s.handleCreateRecipe)
 	apiMux.HandleFunc("GET /api/recipes/{id}", s.handleGetRecipe)
 	apiMux.HandleFunc("PATCH /api/recipes/{id}", s.handlePatchRecipe)
@@ -67,6 +72,7 @@ func (s *Server) registerRoutes() {
 	apiMux.HandleFunc("POST /api/recipes/{id}/image", s.handleUploadRecipeImage)
 	apiMux.HandleFunc("GET /api/recipes/{id}/image", s.handleGetRecipeImage)
 	apiMux.HandleFunc("DELETE /api/recipes/{id}/image", s.handleDeleteRecipeImage)
+	apiMux.HandleFunc("GET /api/tags", s.handleListTags)
 
 	s.mux.Handle("/api/", s.requireAuth(apiMux))
 

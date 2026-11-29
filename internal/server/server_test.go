@@ -741,3 +741,373 @@ func TestHeroImageFailedDeleteReconcilesDurablyAndPostCommitReadKeepsBlob(t *tes
 	}
 }
 
+func TestTagsNormalizationStarterVocabAndAutoPruning(t *testing.T) {
+	s := newTestStore(t, "stu@example.com")
+	srv := server.New(s, server.Config{
+		AppEnv:       "dev",
+		DevUserEmail: "stu@example.com",
+	}, nil)
+
+	// Create recipe with mixed-case, whitespace, and duplicate tags.
+	createReq := httptest.NewRequest(http.MethodPost, "/api/recipes", bytes.NewBufferString(`{
+		"title": "Slow Cooker Ragù",
+		"tags": ["  Italian ", "ITALIAN", "Slow Cook", "weeknight", "   "]
+	}`))
+	createRec := httptest.NewRecorder()
+	srv.ServeHTTP(createRec, createReq)
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201, got %d: %s", createRec.Code, createRec.Body.String())
+	}
+	var created store.Recipe
+	if err := json.Unmarshal(createRec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode recipe: %v", err)
+	}
+	wantTags := []string{"italian", "slow-cook", "weeknight"}
+	if len(created.Tags) != len(wantTags) {
+		t.Fatalf("expected tags %v, got %v", wantTags, created.Tags)
+	}
+	for i := range wantTags {
+		if created.Tags[i] != wantTags[i] {
+			t.Fatalf("expected tags %v, got %v", wantTags, created.Tags)
+		}
+	}
+
+	// Create a second recipe sharing "italian" so count is 2.
+	createReq2 := httptest.NewRequest(http.MethodPost, "/api/recipes", bytes.NewBufferString(`{
+		"title": "Cacio e Pepe",
+		"tags": ["Italian", "pasta"]
+	}`))
+	createRec2 := httptest.NewRecorder()
+	srv.ServeHTTP(createRec2, createReq2)
+	if createRec2.Code != http.StatusCreated {
+		t.Fatalf("expected 201, got %d: %s", createRec2.Code, createRec2.Body.String())
+	}
+
+	// GET /api/tags returns active tags with counts sorted by count desc, name asc, plus 30 starter tags.
+	tagsReq := httptest.NewRequest(http.MethodGet, "/api/tags", nil)
+	tagsRec := httptest.NewRecorder()
+	srv.ServeHTTP(tagsRec, tagsReq)
+	if tagsRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 from GET /api/tags, got %d: %s", tagsRec.Code, tagsRec.Body.String())
+	}
+	var tagsResp struct {
+		Tags              []store.TagCount `json:"tags"`
+		StarterVocabulary []string         `json:"starter_vocabulary"`
+	}
+	if err := json.Unmarshal(tagsRec.Body.Bytes(), &tagsResp); err != nil {
+		t.Fatalf("decode tags response: %v", err)
+	}
+	if len(tagsResp.StarterVocabulary) != 30 {
+		t.Fatalf("expected 30 starter vocabulary tags, got %d", len(tagsResp.StarterVocabulary))
+	}
+	if len(tagsResp.Tags) != 4 || tagsResp.Tags[0].Name != "italian" || tagsResp.Tags[0].Count != 2 {
+		t.Fatalf("unexpected active tags: %+v", tagsResp.Tags)
+	}
+
+	// PATCH /api/recipes/{id} replaces tags and automatically prunes unused 0-recipe tags.
+	patchReq := httptest.NewRequest(http.MethodPatch, "/api/recipes/"+created.ID, bytes.NewBufferString(`{
+		"tags": ["Italian", "one-pot"]
+	}`))
+	patchRec := httptest.NewRecorder()
+	srv.ServeHTTP(patchRec, patchReq)
+	if patchRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 from PATCH /api/recipes/{id}, got %d: %s", patchRec.Code, patchRec.Body.String())
+	}
+	var patched store.Recipe
+	if err := json.Unmarshal(patchRec.Body.Bytes(), &patched); err != nil {
+		t.Fatalf("decode patched recipe: %v", err)
+	}
+	if len(patched.Tags) != 2 || patched.Tags[0] != "italian" || patched.Tags[1] != "one-pot" {
+		t.Fatalf("expected patched tags [italian one-pot], got %v", patched.Tags)
+	}
+
+	// Verify slow-cook and weeknight were pruned from GET /api/tags and the tags table.
+	tagsRec2 := httptest.NewRecorder()
+	srv.ServeHTTP(tagsRec2, httptest.NewRequest(http.MethodGet, "/api/tags", nil))
+	if tagsRec2.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", tagsRec2.Code)
+	}
+	var tagsResp2 struct {
+		Tags []store.TagCount `json:"tags"`
+	}
+	if err := json.Unmarshal(tagsRec2.Body.Bytes(), &tagsResp2); err != nil {
+		t.Fatalf("decode tags response 2: %v", err)
+	}
+	for _, tc := range tagsResp2.Tags {
+		if tc.Name == "slow-cook" || tc.Name == "weeknight" {
+			t.Fatalf("expected unused tag %q to be pruned, still present in %+v", tc.Name, tagsResp2.Tags)
+		}
+	}
+	var remainingUnused int
+	if err := s.DB().QueryRowContext(
+		context.Background(),
+		`SELECT COUNT(*) FROM tags WHERE name IN ('slow-cook', 'weeknight')`,
+	).Scan(&remainingUnused); err != nil {
+		t.Fatalf("query tags table for pruned rows: %v", err)
+	}
+	if remainingUnused != 0 {
+		t.Fatalf("expected 0 pruned tag rows in tags table, found %d", remainingUnused)
+	}
+}
+
+func TestListRecipesStatusTagsAndSorting(t *testing.T) {
+	s := newTestStore(t, "stu@example.com")
+	srv := server.New(s, server.Config{
+		AppEnv:       "dev",
+		DevUserEmail: "stu@example.com",
+	}, nil)
+
+	create := func(payload string) store.Recipe {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/recipes", bytes.NewBufferString(payload)))
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create recipe failed (%d): %s", rec.Code, rec.Body.String())
+		}
+		var r store.Recipe
+		if err := json.Unmarshal(rec.Body.Bytes(), &r); err != nil {
+			t.Fatalf("decode recipe: %v", err)
+		}
+		return r
+	}
+
+	patch := func(id, payload string) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPatch, "/api/recipes/"+id, bytes.NewBufferString(payload)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("patch recipe failed (%d): %s", rec.Code, rec.Body.String())
+		}
+	}
+
+	rZiti := create(`{"title":"Ziti Bake","tags":["italian","pasta","weeknight"]}`)
+	rAglio := create(`{"title":"Aglio e Olio","tags":["italian","pasta"]}`)
+	rCurry := create(`{"title":"Chana Masala","tags":["indian","weeknight"]}`)
+	rRetired := create(`{"title":"Old Soup","tags":["italian","pasta"]}`)
+
+	// Set flags: Aglio is tried+favourite, Curry is tried, Ziti stays untried, Old Soup is retired+favourite.
+	patch(rAglio.ID, `{"is_tried":true,"is_favourite":true}`)
+	patch(rCurry.ID, `{"is_tried":true}`)
+	patch(rRetired.ID, `{"is_retired":true,"is_favourite":true}`)
+
+	// Give Ziti and Aglio identical newer timestamps to verify A-Z tie-breaker in recently_added;
+	// Curry gets an older timestamp.
+	ctx := context.Background()
+	_, err := s.DB().ExecContext(ctx, `UPDATE recipes SET created_at = '2026-03-02T10:00:00Z' WHERE id IN (?, ?)`, rZiti.ID, rAglio.ID)
+	if err != nil {
+		t.Fatalf("set timestamps: %v", err)
+	}
+	_, err = s.DB().ExecContext(ctx, `UPDATE recipes SET created_at = '2026-03-01T10:00:00Z' WHERE id = ?`, rCurry.ID)
+	if err != nil {
+		t.Fatalf("set older timestamp: %v", err)
+	}
+
+	list := func(rawQuery string) []store.RecipeSummary {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/recipes"+rawQuery, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/recipes%s failed (%d): %s", rawQuery, rec.Code, rec.Body.String())
+		}
+		var resp struct {
+			Recipes []store.RecipeSummary `json:"recipes"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode list response: %v", err)
+		}
+		return resp.Recipes
+	}
+
+	titles := func(rs []store.RecipeSummary) []string {
+		out := make([]string, len(rs))
+		for i, r := range rs {
+			out[i] = r.Title
+		}
+		return out
+	}
+
+	// Default (status=all, sort=recently_added): excludes Retired, ties broken A-Z.
+	gotAll := titles(list(""))
+	wantAll := []string{"Aglio e Olio", "Ziti Bake", "Chana Masala"}
+	if len(gotAll) != len(wantAll) || gotAll[0] != wantAll[0] || gotAll[1] != wantAll[1] || gotAll[2] != wantAll[2] {
+		t.Fatalf("default list: want %v, got %v", wantAll, gotAll)
+	}
+
+	// sort=az: alphabetical excluding Retired.
+	gotAZ := titles(list("?sort=az"))
+	wantAZ := []string{"Aglio e Olio", "Chana Masala", "Ziti Bake"}
+	if len(gotAZ) != len(wantAZ) || gotAZ[0] != wantAZ[0] || gotAZ[1] != wantAZ[1] || gotAZ[2] != wantAZ[2] {
+		t.Fatalf("sort=az: want %v, got %v", wantAZ, gotAZ)
+	}
+
+	// Status filters.
+	if got := titles(list("?status=favourites")); len(got) != 1 || got[0] != "Aglio e Olio" {
+		t.Fatalf("status=favourites: want [Aglio e Olio], got %v", got)
+	}
+	if got := titles(list("?status=untried")); len(got) != 1 || got[0] != "Ziti Bake" {
+		t.Fatalf("status=untried: want [Ziti Bake], got %v", got)
+	}
+	if got := titles(list("?status=tried&sort=az")); len(got) != 2 || got[0] != "Aglio e Olio" || got[1] != "Chana Masala" {
+		t.Fatalf("status=tried: want [Aglio e Olio Chana Masala], got %v", got)
+	}
+	if got := titles(list("?status=retired")); len(got) != 1 || got[0] != "Old Soup" {
+		t.Fatalf("status=retired: want [Old Soup], got %v", got)
+	}
+
+	// Multi-tag AND filtering (excludes Retired by default).
+	if got := titles(list("?tag=italian&tag=pasta&sort=az")); len(got) != 2 || got[0] != "Aglio e Olio" || got[1] != "Ziti Bake" {
+		t.Fatalf("tag=italian&tag=pasta: want [Aglio e Olio Ziti Bake], got %v", got)
+	}
+	if got := titles(list("?tag=italian&tag=weeknight")); len(got) != 1 || got[0] != "Ziti Bake" {
+		t.Fatalf("tag=italian&tag=weeknight: want [Ziti Bake], got %v", got)
+	}
+
+	// Invalid status or sort returns 400.
+	badStatus := httptest.NewRecorder()
+	srv.ServeHTTP(badStatus, httptest.NewRequest(http.MethodGet, "/api/recipes?status=unknown", nil))
+	if badStatus.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid status, got %d", badStatus.Code)
+	}
+	badSort := httptest.NewRecorder()
+	srv.ServeHTTP(badSort, httptest.NewRequest(http.MethodGet, "/api/recipes?sort=random", nil))
+	if badSort.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid sort, got %d", badSort.Code)
+	}
+}
+
+func TestWeightedFTS5SearchPrefixAndExclusions(t *testing.T) {
+	s := newTestStore(t, "stu@example.com")
+	srv := server.New(s, server.Config{
+		AppEnv:       "dev",
+		DevUserEmail: "stu@example.com",
+	}, nil)
+
+	create := func(payload string) store.Recipe {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/recipes", bytes.NewBufferString(payload)))
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create recipe failed (%d): %s", rec.Code, rec.Body.String())
+		}
+		var r store.Recipe
+		if err := json.Unmarshal(rec.Body.Bytes(), &r); err != nil {
+			t.Fatalf("decode recipe: %v", err)
+		}
+		return r
+	}
+
+	rTitle := create(`{"title":"Cardamom Buns","tags":["baking"]}`)
+	rTag := create(`{"title":"Swedish Rolls","tags":["cardamom"]}`)
+	rIngredient := create(`{"title":"Spiced Cake","ingredients":[{"item":"ground cardamom"}]}`)
+	rSource := create(`{"title":"Morning Loaf","sources":[{"kind":"book","label":"Cardamom Kitchen"}]}`)
+	rNotes := create(`{"title":"Winter Porridge","notes":"Sprinkle cardamom on top"}`)
+	rCookNotes := create(`{"title":"Sunday Pancakes"}`)
+	rRetired := create(`{"title":"Retired Cardamom Tart"}`)
+	rArchivedOnly := create(`{"title":"Plain Toast"}`)
+
+	// Mark rRetired as retired.
+	retireRec := httptest.NewRecorder()
+	srv.ServeHTTP(retireRec, httptest.NewRequest(http.MethodPatch, "/api/recipes/"+rRetired.ID, bytes.NewBufferString(`{"is_retired":true}`)))
+	if retireRec.Code != http.StatusOK {
+		t.Fatalf("retire recipe failed: %d", retireRec.Code)
+	}
+
+	// Add a Meal Entry with cook notes for rCookNotes and an archived version for rArchivedOnly, then reindex.
+	ctx := context.Background()
+	_, err := s.DB().ExecContext(ctx, `
+		INSERT INTO meal_entries (id, meal_date, recipe_id, version_id, status, notes, cooked_by, created_by, created_at, updated_at)
+		VALUES ('m-cook', '2026-03-01', ?, ?, 'cooked', 'Loved adding cardamom to the batter', 'stu@example.com', 'stu@example.com', '2026-03-01T00:00:00Z', '2026-03-01T00:00:00Z')
+	`, rCookNotes.ID, rCookNotes.ActiveVersion.ID)
+	if err != nil {
+		t.Fatalf("insert meal entry: %v", err)
+	}
+	_, err = s.DB().ExecContext(ctx, `
+		INSERT INTO recipe_versions (id, recipe_id, role, ingredients_json, steps_json, notes, created_by, created_at, updated_at)
+		VALUES ('arch-1', ?, 'archived', '[{"item":"cardamom"}]', '[]', 'cardamom archived note', 'stu@example.com', '2026-03-01T00:00:00Z', '2026-03-01T00:00:00Z')
+	`, rArchivedOnly.ID)
+	if err != nil {
+		t.Fatalf("insert archived version: %v", err)
+	}
+	tx, err := s.DB().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin tx: %v", err)
+	}
+	for _, id := range []string{rCookNotes.ID, rArchivedOnly.ID} {
+		if err := s.ReindexRecipeTx(ctx, tx, id); err != nil {
+			_ = tx.Rollback()
+			t.Fatalf("ReindexRecipeTx(%s): %v", id, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit reindex: %v", err)
+	}
+
+	search := func(rawQuery string) []string {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/recipes"+rawQuery, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/recipes%s failed (%d): %s", rawQuery, rec.Code, rec.Body.String())
+		}
+		var resp struct {
+			Recipes []store.RecipeSummary `json:"recipes"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode search response: %v", err)
+		}
+		out := make([]string, len(resp.Recipes))
+		for i, r := range resp.Recipes {
+			out[i] = r.Title
+		}
+		return out
+	}
+
+	// Weighted ranking: title > tags > ingredients > sources > notes > cook_notes,
+	// excluding Retired and archived History.
+	gotRanked := search("?q=cardamom")
+	wantRanked := []string{
+		rTitle.Title,
+		rTag.Title,
+		rIngredient.Title,
+		rSource.Title,
+		rNotes.Title,
+		rCookNotes.Title,
+	}
+	if len(gotRanked) != len(wantRanked) {
+		t.Fatalf("weighted search count mismatch: want %v, got %v", wantRanked, gotRanked)
+	}
+	for i := range wantRanked {
+		if gotRanked[i] != wantRanked[i] {
+			t.Fatalf("weighted search rank mismatch at %d: want %v, got %v", i, wantRanked, gotRanked)
+		}
+	}
+
+	// Prefix matching on final token.
+	gotPrefix := search("?q=carda")
+	if len(gotPrefix) != 6 || gotPrefix[0] != rTitle.Title {
+		t.Fatalf("prefix search ?q=carda: want 6 results starting with %q, got %v", rTitle.Title, gotPrefix)
+	}
+
+	// Multi-token prefix matching.
+	gotMulti := search("?q=ground+carda")
+	if len(gotMulti) != 1 || gotMulti[0] != rIngredient.Title {
+		t.Fatalf("multi-token prefix ?q=ground+carda: want [%q], got %v", rIngredient.Title, gotMulti)
+	}
+
+	// Retired recipe is returned when status=retired is explicitly requested.
+	gotRetired := search("?q=carda&status=retired")
+	if len(gotRetired) != 1 || gotRetired[0] != rRetired.Title {
+		t.Fatalf("retired search: want [%q], got %v", rRetired.Title, gotRetired)
+	}
+
+	// Search combined with tag filter.
+	gotTagFiltered := search("?q=carda&tag=baking")
+	if len(gotTagFiltered) != 1 || gotTagFiltered[0] != rTitle.Title {
+		t.Fatalf("search + tag filter: want [%q], got %v", rTitle.Title, gotTagFiltered)
+	}
+
+	// Punctuation-only or FTS syntax characters do not error.
+	if got := search("?q=***"); len(got) != 7 {
+		t.Fatalf("punctuation-only query should behave as empty query (all non-retired = 7), got %d: %v", len(got), got)
+	}
+}

@@ -99,8 +99,8 @@ test('Recipe Detail supports in-place editing, status toggles, and hero photo up
   await page.getByRole('button', { name: 'Save changes' }).click();
 
   await expect(page.getByRole('heading', { name: 'Brown Butter Sage Gnocchi' })).toBeVisible();
-  await expect(page.getByText('#italian')).toBeVisible();
-  await expect(page.getByText('#weeknight')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Remove tag italian' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Remove tag weeknight' })).toBeVisible();
   await expect(page.getByText('Cook 12m')).toBeVisible();
   await expect(page.getByText('Finish with grated parmesan.')).toBeVisible();
   await expect(page.getByText('Updated Notebook')).toBeVisible();

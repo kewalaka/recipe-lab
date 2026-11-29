@@ -21,6 +21,7 @@ import {
   updateRecipeVersion,
   uploadRecipeImage,
 } from './api';
+import { InlineTagEditor } from './components/InlineTagEditor';
 
 interface IngredientDraft {
   group?: string;
@@ -45,12 +46,13 @@ interface SourceDraft {
 
 interface RecipeDetailProps {
   recipe: Recipe;
-  onRecipeChange: (updater: (prev: Recipe) => Recipe) => void;
+  onRecipeChange: (recipeId: string, updater: (prev: Recipe) => Recipe) => void;
 }
 
 export function RecipeDetail({ recipe, onRecipeChange }: RecipeDetailProps) {
   const [editing, setEditing] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [savingTags, setSavingTags] = useState(false);
   const [toggling, setToggling] = useState<string | null>(null);
   const [uploadingPhoto, setUploadingPhoto] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -122,11 +124,12 @@ export function RecipeDetail({ recipe, onRecipeChange }: RecipeDetailProps) {
     field: 'is_favourite' | 'is_tried' | 'in_cook_next' | 'is_retired',
     nextValue: boolean
   ) => {
+    const targetId = recipe.id;
     setToggling(field);
     setActionError(null);
     try {
-      const updated = await updateRecipe(recipe.id, { [field]: nextValue });
-      onRecipeChange((prev) => ({
+      const updated = await updateRecipe(targetId, { [field]: nextValue });
+      onRecipeChange(targetId, (prev) => ({
         ...prev,
         [field]: updated[field],
         updated_at: updated.updated_at,
@@ -142,11 +145,12 @@ export function RecipeDetail({ recipe, onRecipeChange }: RecipeDetailProps) {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    const targetId = recipe.id;
     setUploadingPhoto(true);
     setActionError(null);
     try {
-      const updated = await uploadRecipeImage(recipe.id, file);
-      onRecipeChange((prev) => ({
+      const updated = await uploadRecipeImage(targetId, file);
+      onRecipeChange(targetId, (prev) => ({
         ...prev,
         hero_image_key: updated.hero_image_key,
         updated_at: updated.updated_at,
@@ -159,11 +163,12 @@ export function RecipeDetail({ recipe, onRecipeChange }: RecipeDetailProps) {
   };
 
   const handleRemovePhoto = async () => {
+    const targetId = recipe.id;
     setUploadingPhoto(true);
     setActionError(null);
     try {
-      await deleteRecipeImage(recipe.id);
-      onRecipeChange((prev) => ({ ...prev, hero_image_key: null }));
+      await deleteRecipeImage(targetId);
+      onRecipeChange(targetId, (prev) => ({ ...prev, hero_image_key: null }));
     } catch (err: unknown) {
       setActionError(err instanceof Error ? err.message : 'Could not remove photo');
     } finally {
@@ -173,6 +178,8 @@ export function RecipeDetail({ recipe, onRecipeChange }: RecipeDetailProps) {
 
   const handleSaveEdit = async (e: FormEvent) => {
     e.preventDefault();
+    const targetId = recipe.id;
+    const targetVersionId = recipe.active_version.id;
     setSaving(true);
     setActionError(null);
     try {
@@ -212,7 +219,7 @@ export function RecipeDetail({ recipe, onRecipeChange }: RecipeDetailProps) {
           text: step.text.trim(),
         }));
 
-      const updatedRecipe = await updateRecipe(recipe.id, {
+      const updatedRecipe = await updateRecipe(targetId, {
         title: title.trim(),
         description: description.trim(),
         tags: parsedTags,
@@ -220,7 +227,7 @@ export function RecipeDetail({ recipe, onRecipeChange }: RecipeDetailProps) {
       });
 
       // Publish saved metadata immediately so a version PATCH failure never leaves stale metadata.
-      onRecipeChange((prev) => ({
+      onRecipeChange(targetId, (prev) => ({
         ...prev,
         title: updatedRecipe.title,
         description: updatedRecipe.description,
@@ -230,8 +237,8 @@ export function RecipeDetail({ recipe, onRecipeChange }: RecipeDetailProps) {
       }));
 
       const updatedVersion = await updateRecipeVersion(
-        recipe.id,
-        recipe.active_version.id,
+        targetId,
+        targetVersionId,
         {
           servings: parsedServings,
           servings_unit: servingsUnit.trim(),
@@ -243,7 +250,7 @@ export function RecipeDetail({ recipe, onRecipeChange }: RecipeDetailProps) {
         }
       );
 
-      onRecipeChange((prev) => ({
+      onRecipeChange(targetId, (prev) => ({
         ...prev,
         active_version: updatedVersion,
       }));
@@ -687,18 +694,31 @@ export function RecipeDetail({ recipe, onRecipeChange }: RecipeDetailProps) {
               {recipe.description && (
                 <p className="text-stone-600 text-sm">{recipe.description}</p>
               )}
-              {recipe.tags.length > 0 && (
-                <div className="flex flex-wrap gap-1.5 pt-1">
-                  {recipe.tags.map((tag) => (
-                    <span
-                      key={tag}
-                      className="text-xs px-2.5 py-0.5 rounded-full bg-stone-100 text-stone-700"
-                    >
-                      #{tag}
-                    </span>
-                  ))}
-                </div>
-              )}
+              <div className="pt-1">
+                <InlineTagEditor
+                  tags={recipe.tags}
+                  saving={savingTags}
+                  onChangeTags={async (nextTags) => {
+                    const targetId = recipe.id;
+                    setSavingTags(true);
+                    setActionError(null);
+                    try {
+                      const updated = await updateRecipe(targetId, { tags: nextTags });
+                      onRecipeChange(targetId, (prev) => ({
+                        ...prev,
+                        tags: updated.tags,
+                        updated_at: updated.updated_at,
+                      }));
+                    } catch (err: unknown) {
+                      setActionError(
+                        err instanceof Error ? err.message : 'Could not update tags'
+                      );
+                    } finally {
+                      setSavingTags(false);
+                    }
+                  }}
+                />
+              </div>
             </div>
 
             <button
