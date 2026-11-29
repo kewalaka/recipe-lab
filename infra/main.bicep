@@ -153,11 +153,12 @@ resource foundryRoleAssignment 'Microsoft.Authorization/roleAssignments@2022-04-
 }
 
 // ACA Express environment for fast scale-from-zero cold starts.
-resource environment 'Microsoft.App/managedEnvironments@2026-01-01' = {
+resource environment 'Microsoft.App/managedEnvironments@2026-07-01' = {
   name: environmentName
   location: location
-  kind: 'Express'
-  properties: {}
+  properties: {
+    environmentMode: 'Express'
+  }
 }
 
 // App-level secrets (ORIGIN_VERIFY_SECRET, SESSION_SECRET, Google OIDC, AGENT_API_TOKEN)
@@ -166,7 +167,7 @@ resource environment 'Microsoft.App/managedEnvironments@2026-01-01' = {
 // Note: ARM PUT replaces template.containers[0].env, so CI deploys via `az containerapp update --image`
 // (never Bicep). If you re-run this template on an existing app, pass its current containerImage and
 // re-run Stage 5 (`bash scripts/setup-production.sh --from 5`) to re-bind secretref env vars.
-resource containerApp 'Microsoft.App/containerApps@2026-01-01' = {
+resource containerApp 'Microsoft.App/containerApps@2026-07-01' = {
   name: containerAppName
   location: location
   identity: {
@@ -182,7 +183,7 @@ resource containerApp 'Microsoft.App/containerApps@2026-01-01' = {
       ingress: {
         external: true
         targetPort: 8080
-        transport: 'auto'
+        transport: 'http'
       }
     }
     template: {
