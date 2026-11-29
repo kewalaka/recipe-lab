@@ -2,11 +2,64 @@
 
 All JSON API endpoints live under `/api/*` and return `{ "error": "..." }` on error.
 
-## Authentication
+## Authentication & Edge Security
 
-- `GET /healthz` is unauthenticated.
-- `/api/*` requires authentication and returns `401 { "error": "unauthorized" }` when unauthenticated.
-- In local development (`APP_ENV=dev`), setting `DEV_USER_EMAIL` to an email present in `ALLOWED_EMAILS` authenticates requests as that household member.
+### Edge Origin Verification (`X-Origin-Verify`)
+
+- In `APP_ENV=prod`, the server refuses to start when `ORIGIN_VERIFY_SECRET` is unset.
+- Whenever `ORIGIN_VERIFY_SECRET` is configured, every request except `GET /healthz` must include a matching `X-Origin-Verify` header (compared in constant time) or receives `403 { "error": "forbidden" }`.
+
+### Auth Resolution Order (`/api/*`)
+
+`GET /healthz`, `GET /api/auth/login`, `GET /api/auth/callback`, and `POST /api/auth/logout` are handled outside the authenticated `/api/*` middleware. All other `/api/*` endpoints resolve identity in this order:
+
+1. **Static Bearer Token (Agent Access)**:
+   - Checked first whenever an `Authorization` header is present.
+   - Requires `AGENT_API_TOKEN` to be set, `Authorization: Bearer <token>` to match in constant time, and `AGENT_USER_EMAIL` to exist in `household_members`.
+   - **Fail closed**: any invalid `Authorization` header, unset token, or non-member `AGENT_USER_EMAIL` returns `401 { "error": "unauthorized" }` immediately without falling back to cookies or `DEV_USER_EMAIL`.
+   - Skips CSRF checks and tags structured logs with `auth_method: "bearer"`.
+2. **Google OIDC Rolling Session Cookie**:
+   - Signed `HttpOnly`, `SameSite=Lax` (`Secure` in `APP_ENV=prod`) cookie (`recipelab_session`) with a 30-day rolling expiry.
+   - Every authenticated request re-checks `household_members` so removing a member from `ALLOWED_EMAILS` revokes existing sessions immediately (`401`).
+   - State-changing requests (`POST`, `PUT`, `PATCH`, `DELETE`) enforce CSRF protection: either a matching `Origin` (or `Referer` when `Origin` is absent) against `PUBLIC_BASE_URL`, or a non-empty `X-Requested-With` header. Mismatches return `403 { "error": "csrf check failed" }`.
+   - Tags structured logs with `auth_method: "cookie"`.
+3. **Local Dev Bypass**:
+   - Only active when `APP_ENV=dev`, `DEV_USER_EMAIL` is set to an allowlisted household member, and neither `Authorization` nor a session cookie is sent.
+   - Tags structured logs with `auth_method: "dev"`.
+
+## Auth Endpoints
+
+### `GET /api/auth/login`
+
+Starts Google OIDC sign-in by setting a short-lived `recipelab_oauth_state` cookie and redirecting (`302 Found`) to Google's authorization endpoint. Returns `503` if Google OIDC is not configured.
+
+### `GET /api/auth/callback`
+
+Validates the OAuth `state` parameter against `recipelab_oauth_state`, exchanges `code` for an ID token, verifies `email_verified: true` and membership in `household_members`, sets the 30-day rolling `recipelab_session` cookie, and redirects (`302 Found`) to `/`.
+
+**Errors**: `400` on missing/mismatched `state` or missing `code`, `401` on OIDC exchange/verification failure, `403` on unverified email or non-member.
+
+### `POST /api/auth/logout`
+
+Clears the `recipelab_session` cookie and returns `204 No Content`. When a session cookie is present, enforces the same CSRF check (`Origin`/`Referer` match or `X-Requested-With`).
+
+### `GET /api/me`
+
+Returns the currently authenticated household member.
+
+**Response (`200 OK`)**
+
+```json
+{
+  "email": "stu@example.com",
+  "display_name": "Stu",
+  "wake_lock_default": true,
+  "created_at": "2026-01-01T00:00:00Z",
+  "updated_at": "2026-01-01T00:00:00Z"
+}
+```
+
+**Errors**: `401` when unauthenticated.
 
 ## Health
 

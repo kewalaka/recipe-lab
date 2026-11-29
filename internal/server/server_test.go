@@ -34,7 +34,10 @@ func TestHealthzAndAPIAuthGating(t *testing.T) {
 	s := newTestStore(t, "stu@example.com")
 
 	t.Run("healthz returns 200 unauthenticated", func(t *testing.T) {
-		srv := server.New(s, server.Config{AppEnv: "prod"}, nil)
+		srv, err := server.New(s, server.Config{AppEnv: "prod", OriginVerifySecret: "test-origin-secret"}, nil)
+		if err != nil {
+			t.Fatalf("server.New: %v", err)
+		}
 		req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
@@ -45,11 +48,16 @@ func TestHealthzAndAPIAuthGating(t *testing.T) {
 	})
 
 	t.Run("api returns 401 in prod even when DEV_USER_EMAIL is set", func(t *testing.T) {
-		srv := server.New(s, server.Config{
-			AppEnv:       "prod",
-			DevUserEmail: "stu@example.com",
+		srv, err := server.New(s, server.Config{
+			AppEnv:             "prod",
+			OriginVerifySecret: "test-origin-secret",
+			DevUserEmail:       "stu@example.com",
 		}, nil)
+		if err != nil {
+			t.Fatalf("server.New: %v", err)
+		}
 		req := httptest.NewRequest(http.MethodGet, "/api/recipes/does-not-exist", nil)
+		req.Header.Set("X-Origin-Verify", "test-origin-secret")
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
 
@@ -66,7 +74,10 @@ func TestHealthzAndAPIAuthGating(t *testing.T) {
 	})
 
 	t.Run("api returns 401 in dev when DEV_USER_EMAIL is unset", func(t *testing.T) {
-		srv := server.New(s, server.Config{AppEnv: "dev"}, nil)
+		srv, err := server.New(s, server.Config{AppEnv: "dev"}, nil)
+		if err != nil {
+			t.Fatalf("server.New: %v", err)
+		}
 		req := httptest.NewRequest(http.MethodGet, "/api/recipes/does-not-exist", nil)
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
@@ -77,10 +88,13 @@ func TestHealthzAndAPIAuthGating(t *testing.T) {
 	})
 
 	t.Run("api authenticates in dev when DEV_USER_EMAIL is set", func(t *testing.T) {
-		srv := server.New(s, server.Config{
+		srv, err := server.New(s, server.Config{
 			AppEnv:       "dev",
 			DevUserEmail: "stu@example.com",
 		}, nil)
+		if err != nil {
+			t.Fatalf("server.New: %v", err)
+		}
 		req := httptest.NewRequest(http.MethodGet, "/api/recipes/does-not-exist", nil)
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
@@ -96,10 +110,13 @@ func TestCreateAndGetRecipeHTTP(t *testing.T) {
 	webFS := fstest.MapFS{
 		"index.html": {Data: []byte("<!doctype html><html><body>Recipe Lab SPA</body></html>")},
 	}
-	srv := server.New(s, server.Config{
+	srv, err := server.New(s, server.Config{
 		AppEnv:       "dev",
 		DevUserEmail: "stu@example.com",
 	}, webFS)
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
 
 	// Validation: missing title returns 400.
 	badReq := httptest.NewRequest(http.MethodPost, "/api/recipes", bytes.NewBufferString(`{"title":"   "}`))

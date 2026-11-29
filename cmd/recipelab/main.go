@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -16,13 +17,25 @@ import (
 )
 
 func main() {
-	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
-
 	appEnv := envOrDefault("APP_ENV", "dev")
+	var logger *slog.Logger
+	if appEnv == "prod" {
+		logger = slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	} else {
+		logger = slog.New(slog.NewTextHandler(os.Stdout, nil))
+	}
+
 	port := envOrDefault("PORT", "8080")
+	publicBaseURL := envOrDefault("PUBLIC_BASE_URL", "http://localhost:"+port)
 	dbPath := envOrDefault("DB_PATH", "./recipelab.db")
 	allowedEmails := store.ParseAllowedEmails(os.Getenv("ALLOWED_EMAILS"))
 	devUserEmail := os.Getenv("DEV_USER_EMAIL")
+	originVerifySecret := os.Getenv("ORIGIN_VERIFY_SECRET")
+	sessionSecret := os.Getenv("SESSION_SECRET")
+	agentAPIToken := os.Getenv("AGENT_API_TOKEN")
+	agentUserEmail := os.Getenv("AGENT_USER_EMAIL")
+	googleClientID := strings.TrimSpace(os.Getenv("GOOGLE_CLIENT_ID"))
+	googleClientSecret := strings.TrimSpace(os.Getenv("GOOGLE_CLIENT_SECRET"))
 
 	st, err := store.Open(dbPath)
 	if err != nil {
@@ -46,10 +59,37 @@ func main() {
 		os.Exit(1)
 	}
 
-	handler := server.New(st, server.Config{
-		AppEnv:       appEnv,
-		DevUserEmail: devUserEmail,
+	var oidcAuth server.OIDCAuthenticator
+	if googleClientID != "" || googleClientSecret != "" {
+		if googleClientID == "" || googleClientSecret == "" {
+			logger.Error("both GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET must be set when configuring Google OIDC")
+			os.Exit(1)
+		}
+		oidcCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		redirectURL := strings.TrimRight(publicBaseURL, "/") + "/api/auth/callback"
+		oidcAuth, err = server.NewGoogleOIDCAuthenticator(oidcCtx, googleClientID, googleClientSecret, redirectURL)
+		cancel()
+		if err != nil {
+			logger.Error("failed to initialize google oidc authenticator", "error", err)
+			os.Exit(1)
+		}
+	}
+
+	handler, err := server.New(st, server.Config{
+		AppEnv:             appEnv,
+		PublicBaseURL:      publicBaseURL,
+		DevUserEmail:       devUserEmail,
+		OriginVerifySecret: originVerifySecret,
+		SessionSecret:      sessionSecret,
+		AgentAPIToken:      agentAPIToken,
+		AgentUserEmail:     agentUserEmail,
+		OIDC:               oidcAuth,
+		Logger:             logger,
 	}, webFS)
+	if err != nil {
+		logger.Error("invalid server configuration", "error", err)
+		os.Exit(1)
+	}
 
 	httpServer := &http.Server{
 		Addr:              ":" + port,
