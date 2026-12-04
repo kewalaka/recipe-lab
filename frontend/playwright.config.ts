@@ -5,6 +5,7 @@ import path from 'node:path';
 const port = process.env.E2E_PORT ?? '8089';
 const baseURL = process.env.E2E_BASE_URL ?? `http://127.0.0.1:${port}`;
 const dbPath = path.join(os.tmpdir(), `recipelab-e2e-${process.pid}.db`);
+const imagesDir = path.join(os.tmpdir(), `recipelab-e2e-images-${process.pid}`);
 
 export default defineConfig({
   testDir: './e2e',
@@ -26,6 +27,7 @@ export default defineConfig({
           APP_ENV: 'dev',
           PORT: port,
           DB_PATH: dbPath,
+          LOCAL_IMAGES_DIR: imagesDir,
           ALLOWED_EMAILS: 'stu@example.com',
           DEV_USER_EMAIL: 'stu@example.com',
         },

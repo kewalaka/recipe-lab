@@ -2,20 +2,17 @@ import { FormEvent, useEffect, useState } from 'react';
 import {
   ArrowLeft,
   Calendar,
-  Clock,
-  ExternalLink,
   FlaskConical,
   Plus,
   Settings,
   Trash2,
   User,
-  Users,
   UtensilsCrossed,
 } from 'lucide-react';
-import { createRecipe, getRecipe, Recipe, SourceKind, updateRecipe } from './api';
+import { createRecipe, getRecipe, Recipe, SourceKind } from './api';
 import { LibraryView } from './components/LibraryView';
-import { InlineTagEditor } from './components/InlineTagEditor';
 import { MealsAndIdeasView } from './components/MealsAndIdeasView';
+import { RecipeDetail } from './RecipeDetail';
 
 type Tab = 'meals' | 'library' | 'lab' | 'import' | 'new' | 'detail' | 'settings' | 'profile';
 
@@ -63,8 +60,6 @@ export function App() {
   ]);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
-  const [savingTags, setSavingTags] = useState(false);
-  const [tagError, setTagError] = useState<string | null>(null);
 
   useEffect(() => {
     const onPopState = () => {
@@ -608,187 +603,13 @@ export function App() {
             )}
 
             {!loadingRecipe && recipe && (
-              <article className="bg-white rounded-2xl p-6 sm:p-8 ring-1 ring-stone-200/80 space-y-6">
-                <div className="space-y-2">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-xs font-medium px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-900">
-                        {recipe.is_tried ? 'Tried' : 'Untried'}
-                      </span>
-                      <span className="text-xs font-medium px-2.5 py-0.5 rounded-full bg-stone-100 text-stone-700">
-                        Active
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      aria-pressed={recipe.in_cook_next}
-                      onClick={async () => {
-                        const targetId = recipe.id;
-                        const nextVal = !recipe.in_cook_next;
-                        try {
-                          const updated = await updateRecipe(targetId, {
-                            in_cook_next: nextVal,
-                          });
-                          setRecipe((cur) => (cur && cur.id === targetId ? updated : cur));
-                        } catch (err: unknown) {
-                          setTagError(
-                            err instanceof Error ? err.message : 'Could not update Cook Next'
-                          );
-                        }
-                      }}
-                      className={`text-xs font-medium px-3 py-1 rounded-full transition-colors cursor-pointer ${
-                        recipe.in_cook_next
-                          ? 'bg-stone-900 text-white'
-                          : 'bg-stone-100 text-stone-700 hover:bg-stone-200'
-                      }`}
-                    >
-                      {recipe.in_cook_next ? 'In Cook Next' : '+ Cook Next'}
-                    </button>
-                  </div>
-                  <h1 className="text-3xl font-semibold tracking-tight text-stone-900">
-                    {recipe.title}
-                  </h1>
-                  {recipe.description && (
-                    <p className="text-stone-600 text-sm">{recipe.description}</p>
-                  )}
-                  <div className="pt-1 space-y-1.5">
-                    <InlineTagEditor
-                      tags={recipe.tags}
-                      saving={savingTags}
-                      onChangeTags={async (nextTags) => {
-                        const targetId = recipe.id;
-                        setSavingTags(true);
-                        setTagError(null);
-                        try {
-                          const updated = await updateRecipe(targetId, { tags: nextTags });
-                          setRecipe((current) =>
-                            current && current.id === targetId ? updated : current
-                          );
-                        } catch (err: unknown) {
-                          setTagError(
-                            err instanceof Error ? err.message : 'Could not update tags'
-                          );
-                        } finally {
-                          setSavingTags(false);
-                        }
-                      }}
-                    />
-                    {tagError && (
-                      <p role="alert" className="text-xs text-red-700">
-                        {tagError}
-                      </p>
-                    )}
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap gap-4 text-sm text-stone-600 border-y border-stone-100 py-3">
-                  <span className="inline-flex items-center gap-1.5">
-                    <Users className="w-4 h-4 text-stone-400" />
-                    {recipe.active_version.servings}
-                    {recipe.active_version.servings_unit
-                      ? ` ${recipe.active_version.servings_unit}`
-                      : ' servings'}
-                  </span>
-                  {recipe.active_version.prep_time_min != null && (
-                    <span className="inline-flex items-center gap-1.5">
-                      <Clock className="w-4 h-4 text-stone-400" />
-                      Prep {recipe.active_version.prep_time_min}m
-                    </span>
-                  )}
-                  {recipe.active_version.cook_time_min != null && (
-                    <span className="inline-flex items-center gap-1.5">
-                      <Clock className="w-4 h-4 text-stone-400" />
-                      Cook {recipe.active_version.cook_time_min}m
-                    </span>
-                  )}
-                </div>
-
-                <div className="grid grid-cols-1 md:grid-cols-12 gap-8">
-                  <div className="md:col-span-5 space-y-3">
-                    <h2 className="text-sm font-semibold uppercase tracking-wide text-stone-500">
-                      Ingredients
-                    </h2>
-                    {recipe.active_version.ingredients.length === 0 ? (
-                      <p className="text-sm text-stone-400">No ingredients listed.</p>
-                    ) : (
-                      <ul className="space-y-2 text-sm">
-                        {recipe.active_version.ingredients.map((ing, idx) => (
-                          <li key={idx} className="flex gap-2">
-                            <span className="font-medium text-stone-900">
-                              {[ing.qty, ing.unit].filter(Boolean).join(' ')}
-                            </span>
-                            <span className="text-stone-700">
-                              {ing.item}
-                              {ing.note ? (
-                                <span className="text-stone-400"> ({ing.note})</span>
-                              ) : null}
-                            </span>
-                          </li>
-                        ))}
-                      </ul>
-                    )}
-                  </div>
-
-                  <div className="md:col-span-7 space-y-3">
-                    <h2 className="text-sm font-semibold uppercase tracking-wide text-stone-500">
-                      Steps
-                    </h2>
-                    {recipe.active_version.steps.length === 0 ? (
-                      <p className="text-sm text-stone-400">No steps listed.</p>
-                    ) : (
-                      <ol className="space-y-3 text-sm text-stone-800">
-                        {recipe.active_version.steps.map((step, idx) => (
-                          <li key={idx} className="flex gap-3">
-                            <span className="font-semibold text-stone-400 tabular-nums">
-                              {idx + 1}.
-                            </span>
-                            <span>{step.text}</span>
-                          </li>
-                        ))}
-                      </ol>
-                    )}
-                  </div>
-                </div>
-
-                {recipe.active_version.notes && (
-                  <div className="pt-4 border-t border-stone-100 space-y-1">
-                    <h2 className="text-sm font-semibold uppercase tracking-wide text-stone-500">
-                      Notes
-                    </h2>
-                    <p className="text-sm text-stone-700 whitespace-pre-wrap">
-                      {recipe.active_version.notes}
-                    </p>
-                  </div>
-                )}
-
-                {recipe.sources.length > 0 && (
-                  <div className="pt-4 border-t border-stone-100 space-y-2">
-                    <h2 className="text-sm font-semibold uppercase tracking-wide text-stone-500">
-                      Sources
-                    </h2>
-                    <ul className="space-y-1.5 text-sm">
-                      {recipe.sources.map((src) => (
-                        <li key={src.id} className="flex items-center gap-2 text-stone-700">
-                          <span className="text-xs uppercase text-stone-400">{src.kind}</span>
-                          {src.url ? (
-                            <a
-                              href={src.url}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="inline-flex items-center gap-1 underline decoration-stone-300 hover:decoration-stone-700"
-                            >
-                              {src.label}
-                              <ExternalLink className="w-3.5 h-3.5 text-stone-400" />
-                            </a>
-                          ) : (
-                            <span>{src.label}</span>
-                          )}
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-              </article>
+              <RecipeDetail
+                key={recipe.id}
+                recipe={recipe}
+                onRecipeChange={(targetId, updater) =>
+                  setRecipe((prev) => (prev && prev.id === targetId ? updater(prev) : prev))
+                }
+              />
             )}
           </section>
         )}

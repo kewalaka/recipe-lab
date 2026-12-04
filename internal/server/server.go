@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kewalaka/recipe-lab/internal/media"
 	"github.com/kewalaka/recipe-lab/internal/store"
 )
 
@@ -24,6 +25,10 @@ type Store interface {
 	GetRecipe(ctx context.Context, id string) (store.Recipe, error)
 	ListRecipes(ctx context.Context, filter store.ListRecipesFilter) ([]store.RecipeSummary, error)
 	UpdateRecipe(ctx context.Context, id string, in store.UpdateRecipeInput) (store.Recipe, error)
+	UpdateRecipeVersion(ctx context.Context, recipeID, versionID string, in store.UpdateRecipeVersionInput) (store.RecipeVersion, error)
+	SetRecipeHeroImage(ctx context.Context, recipeID string, key *string) (*string, error)
+	ListPendingMediaDeletions(ctx context.Context) ([]string, error)
+	CompletePendingMediaDeletion(ctx context.Context, key string) error
 	ListTags(ctx context.Context) ([]store.TagCount, error)
 	CreateMealEntry(ctx context.Context, in store.CreateMealEntryInput) (store.MealEntry, error)
 	UpdateMealEntry(ctx context.Context, id string, in store.UpdateMealEntryInput) (store.MealEntry, error)
@@ -41,6 +46,7 @@ type Config struct {
 	AgentAPIToken      string
 	AgentUserEmail     string
 	OIDC               OIDCAuthenticator
+	Media              media.Store
 	Logger             *slog.Logger
 	Now                func() time.Time
 }
@@ -68,12 +74,13 @@ func (c Config) Validate() error {
 }
 
 type Server struct {
-	store  Store
-	cfg    Config
-	logger *slog.Logger
-	now    func() time.Time
-	mux    *http.ServeMux
-	webFS  fs.FS
+	store    Store
+	cfg      Config
+	logger   *slog.Logger
+	now      func() time.Time
+	mux      *http.ServeMux
+	webFS    fs.FS
+	imageSem chan struct{}
 }
 
 type contextKey string
@@ -93,12 +100,13 @@ func New(st Store, cfg Config, webFS fs.FS) (*Server, error) {
 		nowFn = time.Now
 	}
 	s := &Server{
-		store:  st,
-		cfg:    cfg,
-		logger: logger,
-		now:    nowFn,
-		mux:    http.NewServeMux(),
-		webFS:  webFS,
+		store:    st,
+		cfg:      cfg,
+		logger:   logger,
+		now:      nowFn,
+		mux:      http.NewServeMux(),
+		webFS:    webFS,
+		imageSem: make(chan struct{}, 2),
 	}
 	s.registerRoutes()
 	return s, nil
@@ -127,6 +135,10 @@ func (s *Server) registerRoutes() {
 	apiMux.HandleFunc("POST /api/recipes", s.handleCreateRecipe)
 	apiMux.HandleFunc("GET /api/recipes/{id}", s.handleGetRecipe)
 	apiMux.HandleFunc("PATCH /api/recipes/{id}", s.handlePatchRecipe)
+	apiMux.HandleFunc("PATCH /api/recipes/{id}/versions/{vid}", s.handlePatchRecipeVersion)
+	apiMux.HandleFunc("POST /api/recipes/{id}/image", s.handleUploadRecipeImage)
+	apiMux.HandleFunc("GET /api/recipes/{id}/image", s.handleGetRecipeImage)
+	apiMux.HandleFunc("DELETE /api/recipes/{id}/image", s.handleDeleteRecipeImage)
 	apiMux.HandleFunc("GET /api/tags", s.handleListTags)
 	apiMux.HandleFunc("GET /api/meals", s.handleListMeals)
 	apiMux.HandleFunc("POST /api/meals", s.handleCreateMeal)
