@@ -146,6 +146,15 @@ func getAttr(n *html.Node, key string) string {
 	return ""
 }
 
+func hasAttr(n *html.Node, key string) bool {
+	for _, a := range n.Attr {
+		if strings.EqualFold(a.Key, key) {
+			return true
+		}
+	}
+	return false
+}
+
 func nodeTextContent(n *html.Node) string {
 	var buf strings.Builder
 	var walk func(*html.Node)
@@ -281,6 +290,8 @@ func resolveHTTPURL(baseURL, candidate string) string {
 }
 
 var skippedReadableElements = map[string]bool{
+	"head":     true,
+	"title":    true,
 	"script":   true,
 	"style":    true,
 	"noscript": true,
@@ -325,7 +336,56 @@ var blockReadableElements = map[string]bool{
 	"figcaption": true,
 }
 
-func extractReadableText(doc *html.Node) string {
+func isHiddenElement(n *html.Node) bool {
+	return hasAttr(n, "hidden") || strings.EqualFold(getAttr(n, "aria-hidden"), "true")
+}
+
+func selectReadableRoot(doc *html.Node) *html.Node {
+	var (
+		recipeMicrodata *html.Node
+		articleNode     *html.Node
+		mainNode        *html.Node
+		bodyNode        *html.Node
+	)
+	var find func(*html.Node)
+	find = func(n *html.Node) {
+		if n.Type == html.ElementNode {
+			if isHiddenElement(n) {
+				return
+			}
+			tag := strings.ToLower(n.Data)
+			if skippedReadableElements[tag] {
+				return
+			}
+			itemType := strings.ToLower(getAttr(n, "itemtype"))
+			if recipeMicrodata == nil && strings.Contains(itemType, "schema.org/recipe") {
+				recipeMicrodata = n
+			}
+			if articleNode == nil && tag == "article" {
+				articleNode = n
+			}
+			if mainNode == nil && (tag == "main" || strings.EqualFold(getAttr(n, "role"), "main")) {
+				mainNode = n
+			}
+			if bodyNode == nil && tag == "body" {
+				bodyNode = n
+			}
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			find(c)
+		}
+	}
+	find(doc)
+
+	for _, candidate := range []*html.Node{recipeMicrodata, articleNode, mainNode, bodyNode} {
+		if candidate != nil {
+			return candidate
+		}
+	}
+	return doc
+}
+
+func extractReadableTextFromNode(root *html.Node) string {
 	var buf bytes.Buffer
 
 	var walk func(*html.Node)
@@ -350,7 +410,7 @@ func extractReadableText(doc *html.Node) string {
 			if skippedReadableElements[tag] {
 				return
 			}
-			if getAttr(n, "hidden") != "" || strings.EqualFold(getAttr(n, "aria-hidden"), "true") {
+			if isHiddenElement(n) {
 				return
 			}
 			if tag == "br" || tag == "hr" {
@@ -376,9 +436,20 @@ func extractReadableText(doc *html.Node) string {
 			walk(c)
 		}
 	}
-	walk(doc)
+	walk(root)
 
 	return normalizeMultilineText(buf.String())
+}
+
+func extractReadableText(doc *html.Node) string {
+	root := selectReadableRoot(doc)
+	if text := extractReadableTextFromNode(root); text != "" {
+		return text
+	}
+	if root != doc {
+		return extractReadableTextFromNode(doc)
+	}
+	return ""
 }
 
 func collapseInlineWhitespace(s string) string {

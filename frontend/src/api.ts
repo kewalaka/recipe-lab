@@ -101,7 +101,7 @@ export interface CreateRecipePayload {
   ingredients: Ingredient[];
   steps: Step[];
   notes?: string;
-  sources: Array<{ kind: SourceKind; label: string; url: string }>;
+  sources: Array<{ kind: SourceKind; label: string; url: string; canonical_url?: string }>;
   tags?: string[];
   in_cook_next?: boolean;
 }
@@ -125,7 +125,7 @@ export interface ImportDraft {
   steps: Step[];
   notes: string;
   tags: string[];
-  sources: Array<{ kind: SourceKind; label: string; url: string }>;
+  sources: Array<{ kind: SourceKind; label: string; url: string; canonical_url?: string }>;
   candidate_image_url?: string;
 }
 

@@ -300,6 +300,14 @@ func FetchPage(ctx context.Context, client *http.Client, rawURL string) (*Fetche
 		client = NewSafeHTTPClient(nil)
 	}
 
+	timeout := client.Timeout
+	if timeout <= 0 {
+		timeout = DefaultHTTPTimeout
+	}
+	var cancel context.CancelFunc
+	ctx, cancel = context.WithTimeout(ctx, timeout)
+	defer cancel()
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidURL, err)

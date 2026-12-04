@@ -449,3 +449,51 @@ func TestFoundryExtractorNanoToMiniRetryAndManualRetry(t *testing.T) {
 		t.Fatalf("expected manual retry to call [gpt-5.4-mini] directly, got %v", requestedModels)
 	}
 }
+
+func TestDevExtractorUnitsAndHTMLContainerFiltering(t *testing.T) {
+	ctx := context.Background()
+	imp := importer.New(importer.ImporterOptions{})
+
+	resp, err := imp.Import(ctx, importer.Request{
+		Text: "Spiced Apple Cake\nIngredients:\n- 1 1/2 cups all-purpose flour\n- 8 fl oz milk\n- 1 stick unsalted butter\n- 2 sticks cinnamon\nMethod:\n1. Mix and bake at 350°F for 35 minutes.",
+	})
+	if err != nil {
+		t.Fatalf("Import failed: %v", err)
+	}
+	if len(resp.Draft.Ingredients) != 4 {
+		t.Fatalf("expected 4 ingredients, got %+v", resp.Draft.Ingredients)
+	}
+	// 1 1/2 cups all-purpose flour -> 190 g plain flour
+	if resp.Draft.Ingredients[0].Qty == nil || *resp.Draft.Ingredients[0].Qty != 190 || resp.Draft.Ingredients[0].Unit != "g" || resp.Draft.Ingredients[0].Item != "plain flour" {
+		t.Fatalf("expected 1 1/2 cups flour -> 190 g plain flour, got %+v", resp.Draft.Ingredients[0])
+	}
+	// 8 fl oz milk -> 235 ml milk
+	if resp.Draft.Ingredients[1].Qty == nil || *resp.Draft.Ingredients[1].Qty != 235 || resp.Draft.Ingredients[1].Unit != "ml" || resp.Draft.Ingredients[1].Item != "milk" {
+		t.Fatalf("expected 8 fl oz milk -> 235 ml milk, got %+v", resp.Draft.Ingredients[1])
+	}
+	// 1 stick unsalted butter -> 115 g unsalted butter
+	if resp.Draft.Ingredients[2].Qty == nil || *resp.Draft.Ingredients[2].Qty != 115 || resp.Draft.Ingredients[2].Unit != "g" {
+		t.Fatalf("expected 1 stick butter -> 115 g, got %+v", resp.Draft.Ingredients[2])
+	}
+	// 2 sticks cinnamon -> preserved as 2 stick cinnamon (not converted to grams)
+	if resp.Draft.Ingredients[3].Qty == nil || *resp.Draft.Ingredients[3].Qty != 2 || resp.Draft.Ingredients[3].Unit != "stick" || resp.Draft.Ingredients[3].Item != "cinnamon" {
+		t.Fatalf("expected 2 sticks cinnamon preserved as 2 stick cinnamon, got %+v", resp.Draft.Ingredients[3])
+	}
+
+	// Verify boolean hidden attribute and article container selection in ParseHTML
+	rawHTML := `<!doctype html><html><head><title>Boilerplate Header Title</title></head><body><div>Unrelated site banner text</div><article><h1>Real Recipe</h1><p hidden>Secret hidden note</p><p hidden="">Empty hidden note</p><p>Visible step text</p></article></body></html>`
+	parsed, err := importer.ParseHTML(strings.NewReader(rawHTML), "https://example.com/recipe")
+	if err != nil {
+		t.Fatalf("ParseHTML: %v", err)
+	}
+	if strings.Contains(parsed.ReadableText, "Unrelated site banner text") {
+		t.Fatalf("expected text outside <article> excluded, got %q", parsed.ReadableText)
+	}
+	if strings.Contains(parsed.ReadableText, "Secret hidden note") || strings.Contains(parsed.ReadableText, "Empty hidden note") {
+		t.Fatalf("expected boolean hidden elements excluded, got %q", parsed.ReadableText)
+	}
+	if !strings.Contains(parsed.ReadableText, "Visible step text") {
+		t.Fatalf("expected visible article text included, got %q", parsed.ReadableText)
+	}
+}
+

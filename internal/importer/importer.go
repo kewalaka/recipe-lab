@@ -113,6 +113,7 @@ func (imp *Importer) Import(ctx context.Context, req Request) (Response, error) 
 		rawSource         string
 		candidateImageURL string
 		finalURL          string
+		canonicalURL      string
 	)
 
 	if rawURL != "" {
@@ -121,6 +122,7 @@ func (imp *Importer) Import(ctx context.Context, req Request) (Response, error) 
 			return Response{}, err
 		}
 		finalURL = fetched.FinalURL
+		canonicalURL = fetched.CanonicalURL
 		parsed, err := ParseHTML(bytes.NewReader(fetched.Body), fetched.FinalURL)
 		if err != nil {
 			return Response{}, fmt.Errorf("%w: failed to parse HTML: %v", ErrFetchFailed, err)
@@ -187,7 +189,7 @@ func (imp *Importer) Import(ctx context.Context, req Request) (Response, error) 
 	}
 	extracted.Tags = filterStarterTags(extracted.Tags)
 
-	sources := buildDraftSources(finalURL, extracted.SourceLabel)
+	sources := buildDraftSources(finalURL, canonicalURL, extracted.SourceLabel)
 
 	return Response{
 		Status: "ok",
@@ -225,7 +227,7 @@ func buildRawSourceDisplay(sourceURL string, parsed ParsedHTML) string {
 	return strings.Join(parts, "\n\n")
 }
 
-func buildDraftSources(finalURL, sourceLabel string) []store.RecipeSourceInput {
+func buildDraftSources(finalURL, canonicalURL, sourceLabel string) []store.RecipeSourceInput {
 	label := strings.TrimSpace(sourceLabel)
 	if finalURL != "" {
 		if label == "" {
@@ -235,11 +237,15 @@ func buildDraftSources(finalURL, sourceLabel string) []store.RecipeSourceInput {
 				label = "Web Import"
 			}
 		}
+		if strings.TrimSpace(canonicalURL) == "" {
+			canonicalURL = CanonicalizeURL(finalURL)
+		}
 		return []store.RecipeSourceInput{
 			{
-				Kind:  "url",
-				Label: label,
-				URL:   finalURL,
+				Kind:         "url",
+				Label:        label,
+				URL:          finalURL,
+				CanonicalURL: canonicalURL,
 			},
 		}
 	}
@@ -513,7 +519,7 @@ func extractFromPlainText(text, fallbackTitle, sourceURL string) (ExtractionResu
 var (
 	leadingBulletRe = regexp.MustCompile(`^[-*•]\s+`)
 	leadingStepRe   = regexp.MustCompile(`^(?:(?i:step)\s*)?\d+[.)]\s+`)
-	ingredientQtyRe = regexp.MustCompile(`^(\d+(?:\.\d+)?|\d+\s+\d+/\d+|\d+/\d+)\s*([a-zA-Z]+)?\s+(.+)$`)
+	ingredientQtyRe = regexp.MustCompile(`^(\d+\s+\d+/\d+|\d+/\d+|\d+(?:\.\d+)?)\s*((?i:fl\.?\s*oz\.?|fluid\s+ounces?|fluid\s+oz\.?|[a-zA-Z]+))?\s+(.+)$`)
 	ovenTempFRe     = regexp.MustCompile(`\b(\d{3})\s*(?:°\s*F|degrees\s+Fahrenheit|degrees\s+F|\bF\b)`)
 )
 
@@ -638,14 +644,21 @@ func normalizeCulinaryTerms(s string) (string, bool) {
 	return out, changed
 }
 
+func normalizeRawUnitKey(u string) string {
+	s := strings.ToLower(strings.TrimSpace(u))
+	s = strings.ReplaceAll(s, ".", "")
+	return strings.Join(strings.Fields(s), " ")
+}
+
 func isKnownUnit(u string) bool {
-	switch strings.ToLower(strings.TrimSuffix(u, ".")) {
+	switch normalizeRawUnitKey(u) {
 	case "g", "gram", "grams", "kg", "kilogram", "kilograms",
 		"ml", "milliliter", "milliliters", "millilitre", "millilitres",
 		"l", "liter", "liters", "litre", "litres",
 		"tsp", "teaspoon", "teaspoons", "tbsp", "tablespoon", "tablespoons",
 		"cup", "cups", "oz", "ounce", "ounces", "lb", "lbs", "pound", "pounds",
-		"fl", "pt", "pint", "pints", "qt", "quart", "quarts",
+		"fl oz", "floz", "fluid oz", "fluid ounce", "fluid ounces",
+		"pt", "pint", "pints", "qt", "quart", "quarts",
 		"stick", "sticks", "clove", "cloves", "can", "cans", "tin", "tins",
 		"bunch", "bunches", "pinch", "slice", "slices", "piece", "pieces":
 		return true
@@ -655,7 +668,7 @@ func isKnownUnit(u string) bool {
 }
 
 func normalizeUnitName(u string) string {
-	switch strings.ToLower(strings.TrimSuffix(u, ".")) {
+	switch normalizeRawUnitKey(u) {
 	case "g", "gram", "grams":
 		return "g"
 	case "kg", "kilogram", "kilograms":
@@ -672,6 +685,8 @@ func normalizeUnitName(u string) string {
 		return "cup"
 	case "oz", "ounce", "ounces":
 		return "oz"
+	case "fl oz", "floz", "fluid oz", "fluid ounce", "fluid ounces":
+		return "fl oz"
 	case "lb", "lbs", "pound", "pounds":
 		return "lb"
 	case "stick", "sticks":
@@ -681,7 +696,7 @@ func normalizeUnitName(u string) string {
 	case "qt", "quart", "quarts":
 		return "quart"
 	default:
-		return strings.ToLower(u)
+		return strings.ToLower(strings.TrimSpace(u))
 	}
 }
 
@@ -690,11 +705,16 @@ func convertToMetric(qty float64, unit, item string) (float64, string, bool) {
 	switch unit {
 	case "oz":
 		return roundNearest(qty*28.35, 5), "g", true
+	case "fl oz":
+		return roundNearest(qty*29.5735, 5), "ml", true
 	case "lb":
 		grams := roundNearest(qty*453.6, 10)
 		return grams, "g", true
 	case "stick":
-		return roundNearest(qty*115, 5), "g", true
+		if strings.Contains(lowerItem, "butter") {
+			return roundNearest(qty*115, 5), "g", true
+		}
+		return qty, unit, false
 	case "pint":
 		return roundNearest(qty*473, 10), "ml", true
 	case "quart":

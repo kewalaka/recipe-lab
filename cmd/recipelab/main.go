@@ -129,11 +129,13 @@ func main() {
 			FastModel:  fastModel,
 			SmartModel: smartModel,
 		})
-	} else {
+	} else if cfg.AppEnv == "dev" {
 		cfg.Importer = importer.New(importer.ImporterOptions{
 			FastModel:  fastModel,
 			SmartModel: smartModel,
 		})
+	} else {
+		logger.Warn("AZURE_OPENAI_ENDPOINT is not configured; recipe import is disabled in production")
 	}
 
 	handler, err := server.New(st, cfg, webFS)

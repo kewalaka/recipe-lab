@@ -34,10 +34,16 @@ interface EditableIngredientRow {
   original_text: string;
 }
 
+interface EditableStepRow {
+  section: string;
+  text: string;
+}
+
 interface EditableSourceRow {
   kind: SourceKind;
   label: string;
   url: string;
+  canonical_url?: string;
 }
 
 export function QuickImportView({ onRecipeSaved, onManualEntry }: QuickImportViewProps) {
@@ -63,7 +69,7 @@ export function QuickImportView({ onRecipeSaved, onManualEntry }: QuickImportVie
   const [cookTimeMin, setCookTimeMin] = useState('');
   const [tags, setTags] = useState<string[]>([]);
   const [ingredients, setIngredients] = useState<EditableIngredientRow[]>([]);
-  const [steps, setSteps] = useState<string[]>([]);
+  const [steps, setSteps] = useState<EditableStepRow[]>([]);
   const [notes, setNotes] = useState('');
   const [sources, setSources] = useState<EditableSourceRow[]>([]);
   const [pinToCookNext, setPinToCookNext] = useState(false);
@@ -93,8 +99,11 @@ export function QuickImportView({ onRecipeSaved, onManualEntry }: QuickImportVie
     );
     setSteps(
       draft.steps && draft.steps.length > 0
-        ? draft.steps.map((s) => s.text)
-        : ['']
+        ? draft.steps.map((s) => ({
+            section: s.section || '',
+            text: s.text,
+          }))
+        : [{ section: '', text: '' }]
     );
     setNotes(draft.notes || '');
     setSources(
@@ -103,6 +112,7 @@ export function QuickImportView({ onRecipeSaved, onManualEntry }: QuickImportVie
             kind: src.kind,
             label: src.label,
             url: src.url,
+            canonical_url: src.canonical_url,
           }))
         : urlInput.trim()
           ? [{ kind: 'url', label: 'Web Import', url: urlInput.trim() }]
@@ -169,8 +179,11 @@ export function QuickImportView({ onRecipeSaved, onManualEntry }: QuickImportVie
         }));
 
       const cleanSteps = steps
-        .filter((text) => text.trim() !== '')
-        .map((text) => ({ text: text.trim() }));
+        .filter((step) => step.text.trim() !== '')
+        .map((step) => ({
+          ...(step.section.trim() ? { section: step.section.trim() } : {}),
+          text: step.text.trim(),
+        }));
 
       const cleanSources = sources
         .filter((s) => s.label.trim() !== '')
@@ -178,6 +191,7 @@ export function QuickImportView({ onRecipeSaved, onManualEntry }: QuickImportVie
           kind: s.kind,
           label: s.label.trim(),
           url: s.url.trim(),
+          ...(s.canonical_url ? { canonical_url: s.canonical_url } : {}),
         }));
 
       const created = await createRecipe({
@@ -555,36 +569,47 @@ export function QuickImportView({ onRecipeSaved, onManualEntry }: QuickImportVie
               <h2 className="text-sm font-semibold text-stone-800">Steps</h2>
               <button
                 type="button"
-                onClick={() => setSteps((prev) => [...prev, ''])}
+                onClick={() => setSteps((prev) => [...prev, { section: '', text: '' }])}
                 className="text-xs font-medium text-stone-600 hover:text-stone-900 cursor-pointer"
               >
                 + Add step
               </button>
             </div>
-            {steps.map((stepText, idx) => (
-              <div key={idx} className="flex gap-2 items-start">
-                <span className="text-xs font-semibold text-stone-400 pt-2.5 w-5 text-right">
-                  {idx + 1}.
-                </span>
-                <textarea
-                  rows={2}
-                  aria-label={`Draft step ${idx + 1}`}
-                  value={stepText}
-                  onChange={(e) =>
-                    setSteps((prev) => prev.map((s, i) => (i === idx ? e.target.value : s)))
-                  }
-                  className="flex-1 rounded-xl border border-stone-200 px-3 py-2 text-sm"
-                />
-                <button
-                  type="button"
-                  aria-label={`Remove draft step ${idx + 1}`}
-                  onClick={() =>
-                    setSteps((prev) => (prev.length > 1 ? prev.filter((_, i) => i !== idx) : ['']))
-                  }
-                  className="pt-2.5 text-stone-400 hover:text-stone-700 cursor-pointer"
-                >
-                  <Trash2 className="w-4 h-4" />
-                </button>
+            {steps.map((stepRow, idx) => (
+              <div key={idx} className="space-y-1">
+                {stepRow.section && (
+                  <p className="text-xs font-semibold uppercase tracking-wider text-stone-500 pl-7">
+                    {stepRow.section}
+                  </p>
+                )}
+                <div className="flex gap-2 items-start">
+                  <span className="text-xs font-semibold text-stone-400 pt-2.5 w-5 text-right">
+                    {idx + 1}.
+                  </span>
+                  <textarea
+                    rows={2}
+                    aria-label={`Draft step ${idx + 1}`}
+                    value={stepRow.text}
+                    onChange={(e) =>
+                      setSteps((prev) =>
+                        prev.map((s, i) => (i === idx ? { ...s, text: e.target.value } : s))
+                      )
+                    }
+                    className="flex-1 rounded-xl border border-stone-200 px-3 py-2 text-sm"
+                  />
+                  <button
+                    type="button"
+                    aria-label={`Remove draft step ${idx + 1}`}
+                    onClick={() =>
+                      setSteps((prev) =>
+                        prev.length > 1 ? prev.filter((_, i) => i !== idx) : [{ section: '', text: '' }]
+                      )
+                    }
+                    className="pt-2.5 text-stone-400 hover:text-stone-700 cursor-pointer"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </div>
               </div>
             ))}
           </div>
@@ -626,7 +651,9 @@ export function QuickImportView({ onRecipeSaved, onManualEntry }: QuickImportVie
                   onChange={(e) =>
                     setSources((prev) =>
                       prev.map((row, i) =>
-                        i === idx ? { ...row, kind: e.target.value as SourceKind } : row
+                        i === idx
+                          ? { ...row, kind: e.target.value as SourceKind, canonical_url: undefined }
+                          : row
                       )
                     )
                   }
@@ -656,7 +683,9 @@ export function QuickImportView({ onRecipeSaved, onManualEntry }: QuickImportVie
                   value={src.url}
                   onChange={(e) =>
                     setSources((prev) =>
-                      prev.map((row, i) => (i === idx ? { ...row, url: e.target.value } : row))
+                      prev.map((row, i) =>
+                        i === idx ? { ...row, url: e.target.value, canonical_url: undefined } : row
+                      )
                     )
                   }
                   className="col-span-4 rounded-xl border border-stone-200 px-2.5 py-2 text-sm"

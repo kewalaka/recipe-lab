@@ -106,7 +106,7 @@ func New(st Store, cfg Config, webFS fs.FS) (*Server, error) {
 		nowFn = time.Now
 	}
 	imp := cfg.Importer
-	if imp == nil {
+	if imp == nil && cfg.AppEnv == "dev" {
 		imp = importer.New(importer.ImporterOptions{})
 	}
 	s := &Server{
