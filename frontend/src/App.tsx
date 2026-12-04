@@ -15,6 +15,7 @@ import {
 import { createRecipe, getRecipe, Recipe, SourceKind, updateRecipe } from './api';
 import { LibraryView } from './components/LibraryView';
 import { InlineTagEditor } from './components/InlineTagEditor';
+import { MealsAndIdeasView } from './components/MealsAndIdeasView';
 
 type Tab = 'meals' | 'library' | 'lab' | 'import' | 'new' | 'detail' | 'settings' | 'profile';
 
@@ -609,13 +610,40 @@ export function App() {
             {!loadingRecipe && recipe && (
               <article className="bg-white rounded-2xl p-6 sm:p-8 ring-1 ring-stone-200/80 space-y-6">
                 <div className="space-y-2">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-xs font-medium px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-900">
-                      {recipe.is_tried ? 'Tried' : 'Untried'}
-                    </span>
-                    <span className="text-xs font-medium px-2.5 py-0.5 rounded-full bg-stone-100 text-stone-700">
-                      Active
-                    </span>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-xs font-medium px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-900">
+                        {recipe.is_tried ? 'Tried' : 'Untried'}
+                      </span>
+                      <span className="text-xs font-medium px-2.5 py-0.5 rounded-full bg-stone-100 text-stone-700">
+                        Active
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      aria-pressed={recipe.in_cook_next}
+                      onClick={async () => {
+                        const targetId = recipe.id;
+                        const nextVal = !recipe.in_cook_next;
+                        try {
+                          const updated = await updateRecipe(targetId, {
+                            in_cook_next: nextVal,
+                          });
+                          setRecipe((cur) => (cur && cur.id === targetId ? updated : cur));
+                        } catch (err: unknown) {
+                          setTagError(
+                            err instanceof Error ? err.message : 'Could not update Cook Next'
+                          );
+                        }
+                      }}
+                      className={`text-xs font-medium px-3 py-1 rounded-full transition-colors cursor-pointer ${
+                        recipe.in_cook_next
+                          ? 'bg-stone-900 text-white'
+                          : 'bg-stone-100 text-stone-700 hover:bg-stone-200'
+                      }`}
+                    >
+                      {recipe.in_cook_next ? 'In Cook Next' : '+ Cook Next'}
+                    </button>
                   </div>
                   <h1 className="text-3xl font-semibold tracking-tight text-stone-900">
                     {recipe.title}
@@ -766,12 +794,13 @@ export function App() {
         )}
 
         {tab === 'meals' && (
-          <section className="bg-white rounded-2xl p-8 ring-1 ring-stone-200/80 space-y-2">
-            <h1 className="text-2xl font-semibold tracking-tight">Meals & Ideas</h1>
-            <p className="text-sm text-stone-500">
-              Upcoming planned meals, Cook Next shortlist, and meal ideas will appear here.
-            </p>
-          </section>
+          <MealsAndIdeasView
+            onSelectRecipe={(id) => {
+              setRecipeId(id);
+              window.history.pushState({}, '', `/recipes/${encodeURIComponent(id)}`);
+              setTab('detail');
+            }}
+          />
         )}
 
         {tab === 'lab' && (

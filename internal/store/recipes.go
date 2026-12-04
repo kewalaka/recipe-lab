@@ -97,6 +97,7 @@ type UpdateRecipeInput struct {
 	IsFavourite *bool
 	IsRetired   *bool
 	IsTried     *bool
+	InCookNext  *bool
 	Tags        *[]string
 }
 
@@ -120,10 +121,11 @@ type RecipeSummary struct {
 }
 
 type ListRecipesFilter struct {
-	Status string
-	Tags   []string
-	Sort   string
-	Query  string
+	Status     string
+	Tags       []string
+	Sort       string
+	Query      string
+	InCookNext *bool
 }
 
 func (s *Store) CreateRecipe(ctx context.Context, in CreateRecipeInput) (Recipe, error) {
@@ -382,12 +384,12 @@ func (s *Store) UpdateRecipe(ctx context.Context, id string, in UpdateRecipeInpu
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var fav, retired, tried int
+	var fav, retired, tried, cookNext int
 	err = tx.QueryRowContext(ctx, `
-		SELECT is_favourite, is_retired, is_tried
+		SELECT is_favourite, is_retired, is_tried, in_cook_next
 		FROM recipes
 		WHERE id = ?
-	`, id).Scan(&fav, &retired, &tried)
+	`, id).Scan(&fav, &retired, &tried, &cookNext)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Recipe{}, ErrNotFound
 	}
@@ -404,13 +406,16 @@ func (s *Store) UpdateRecipe(ctx context.Context, id string, in UpdateRecipeInpu
 	if in.IsTried != nil {
 		tried = boolToInt(*in.IsTried)
 	}
+	if in.InCookNext != nil {
+		cookNext = boolToInt(*in.InCookNext)
+	}
 
-	now := time.Now().UTC().Format(time.RFC3339)
+	now := s.now().UTC().Format(time.RFC3339)
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE recipes
-		SET is_favourite = ?, is_retired = ?, is_tried = ?, updated_at = ?
+		SET is_favourite = ?, is_retired = ?, is_tried = ?, in_cook_next = ?, updated_at = ?
 		WHERE id = ?
-	`, fav, retired, tried, now, id); err != nil {
+	`, fav, retired, tried, cookNext, now, id); err != nil {
 		return Recipe{}, fmt.Errorf("update recipe: %w", err)
 	}
 
@@ -450,6 +455,11 @@ func (s *Store) ListRecipes(ctx context.Context, filter ListRecipesFilter) ([]Re
 		return nil, fmt.Errorf("%w: status must be one of all, favourites, untried, tried, retired", ErrInvalidInput)
 	}
 
+	if filter.InCookNext != nil {
+		where = append(where, "r.in_cook_next = ?")
+		args = append(args, boolToInt(*filter.InCookNext))
+	}
+
 	for _, tag := range NormalizeTags(filter.Tags) {
 		where = append(where, `EXISTS (
 			SELECT 1 FROM recipe_tags rt
@@ -479,8 +489,16 @@ func (s *Store) ListRecipes(ctx context.Context, filter ListRecipesFilter) ([]Re
 		orderBy = "r.created_at DESC, LOWER(r.title) ASC, r.id ASC"
 	case "az":
 		orderBy = "LOWER(r.title) ASC, r.created_at DESC, r.id ASC"
+	case "recently_cooked":
+		orderBy = `(SELECT MAX(m.meal_date) FROM meal_entries m WHERE m.recipe_id = r.id AND m.status = 'cooked') IS NULL ASC, ` +
+			`(SELECT MAX(m.meal_date) FROM meal_entries m WHERE m.recipe_id = r.id AND m.status = 'cooked') DESC, ` +
+			`LOWER(r.title) ASC, r.id ASC`
+	case "least_recently_cooked":
+		orderBy = `(SELECT MAX(m.meal_date) FROM meal_entries m WHERE m.recipe_id = r.id AND m.status = 'cooked') IS NOT NULL ASC, ` +
+			`(SELECT MAX(m.meal_date) FROM meal_entries m WHERE m.recipe_id = r.id AND m.status = 'cooked') ASC, ` +
+			`LOWER(r.title) ASC, r.id ASC`
 	default:
-		return nil, fmt.Errorf("%w: sort must be one of recently_added, az", ErrInvalidInput)
+		return nil, fmt.Errorf("%w: sort must be one of recently_added, az, recently_cooked, least_recently_cooked", ErrInvalidInput)
 	}
 
 	query := `

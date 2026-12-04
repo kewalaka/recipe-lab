@@ -25,6 +25,11 @@ type Store interface {
 	ListRecipes(ctx context.Context, filter store.ListRecipesFilter) ([]store.RecipeSummary, error)
 	UpdateRecipe(ctx context.Context, id string, in store.UpdateRecipeInput) (store.Recipe, error)
 	ListTags(ctx context.Context) ([]store.TagCount, error)
+	CreateMealEntry(ctx context.Context, in store.CreateMealEntryInput) (store.MealEntry, error)
+	UpdateMealEntry(ctx context.Context, id string, in store.UpdateMealEntryInput) (store.MealEntry, error)
+	DeleteMealEntry(ctx context.Context, id string) error
+	ListMeals(ctx context.Context, filter store.ListMealsFilter) ([]store.MealEntry, string, error)
+	ListIdeas(ctx context.Context, scope string) ([]store.RecipeSummary, error)
 }
 
 type Config struct {
@@ -123,6 +128,11 @@ func (s *Server) registerRoutes() {
 	apiMux.HandleFunc("GET /api/recipes/{id}", s.handleGetRecipe)
 	apiMux.HandleFunc("PATCH /api/recipes/{id}", s.handlePatchRecipe)
 	apiMux.HandleFunc("GET /api/tags", s.handleListTags)
+	apiMux.HandleFunc("GET /api/meals", s.handleListMeals)
+	apiMux.HandleFunc("POST /api/meals", s.handleCreateMeal)
+	apiMux.HandleFunc("PATCH /api/meals/{id}", s.handlePatchMeal)
+	apiMux.HandleFunc("DELETE /api/meals/{id}", s.handleDeleteMeal)
+	apiMux.HandleFunc("GET /api/ideas", s.handleListIdeas)
 
 	s.mux.Handle("/api/", s.requireAuth(apiMux))
 

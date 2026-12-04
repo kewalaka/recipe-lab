@@ -27,6 +27,7 @@ type patchRecipeRequest struct {
 	IsFavourite *bool     `json:"is_favourite"`
 	IsRetired   *bool     `json:"is_retired"`
 	IsTried     *bool     `json:"is_tried"`
+	InCookNext  *bool     `json:"in_cook_next"`
 	Tags        *[]string `json:"tags"`
 }
 
@@ -108,11 +109,26 @@ func (s *Server) handleListRecipes(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	var inCookNext *bool
+	switch strings.ToLower(strings.TrimSpace(q.Get("in_cook_next"))) {
+	case "":
+	case "1", "true":
+		v := true
+		inCookNext = &v
+	case "0", "false":
+		v := false
+		inCookNext = &v
+	default:
+		writeError(w, http.StatusBadRequest, "invalid in_cook_next parameter")
+		return
+	}
+
 	recipes, err := s.store.ListRecipes(r.Context(), store.ListRecipesFilter{
-		Status: strings.TrimSpace(q.Get("status")),
-		Tags:   rawTags,
-		Sort:   strings.TrimSpace(q.Get("sort")),
-		Query:  strings.TrimSpace(q.Get("q")),
+		Status:     strings.TrimSpace(q.Get("status")),
+		Tags:       rawTags,
+		Sort:       strings.TrimSpace(q.Get("sort")),
+		Query:      strings.TrimSpace(q.Get("q")),
+		InCookNext: inCookNext,
 	})
 	if errors.Is(err, store.ErrInvalidInput) {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -151,6 +167,7 @@ func (s *Server) handlePatchRecipe(w http.ResponseWriter, r *http.Request) {
 		IsFavourite: req.IsFavourite,
 		IsRetired:   req.IsRetired,
 		IsTried:     req.IsTried,
+		InCookNext:  req.InCookNext,
 		Tags:        req.Tags,
 	})
 	if errors.Is(err, store.ErrNotFound) {
