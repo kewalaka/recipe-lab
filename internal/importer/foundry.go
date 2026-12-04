@@ -487,9 +487,6 @@ func (f *FoundryExtractor) ExtractWithModel(ctx context.Context, model string, i
 	if err := res.Validate(); err != nil {
 		return ExtractionResult{}, err
 	}
-	if len(res.Tags) < 3 {
-		return ExtractionResult{}, fmt.Errorf("%w: model returned %d valid starter tags (expected 3-5)", ErrNoRecipeFound, len(res.Tags))
-	}
 	return res, nil
 }
 

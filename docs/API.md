@@ -535,7 +535,7 @@ Fetches a recipe URL (via an SSRF-safe HTTP client blocking loopback, RFC 1918 p
 }
 ```
 
-**Errors**: `400` on missing/invalid input or SSRF-blocked URL, `401` when unauthenticated, `422` when upstream URL fetch or AI extraction fails.
+**Errors**: `400` on missing/invalid input or SSRF-blocked non-public URL, `401` when unauthenticated, `413` when the upstream response body exceeds the 5 MB limit, `422` when no complete recipe is found (`ErrNoRecipeFound`), `502` when upstream URL fetch or AI extraction fails, `503` when recipe import is not configured.
 
 ## Meals & Ideas
 
