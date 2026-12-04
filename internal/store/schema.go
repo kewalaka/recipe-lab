@@ -83,6 +83,11 @@ CREATE TABLE IF NOT EXISTS recipe_tags (
   PRIMARY KEY (recipe_id, tag_id)
 );
 
+CREATE TABLE IF NOT EXISTS pending_media_deletions (
+  key TEXT PRIMARY KEY,
+  created_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS meal_entries (
   id TEXT PRIMARY KEY,
   meal_date TEXT NOT NULL,
