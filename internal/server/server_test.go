@@ -10,6 +10,7 @@ import (
 	"testing"
 	"testing/fstest"
 
+	"github.com/kewalaka/recipe-lab/internal/importer"
 	"github.com/kewalaka/recipe-lab/internal/server"
 	"github.com/kewalaka/recipe-lab/internal/store"
 )
@@ -596,6 +597,111 @@ func TestWeightedFTS5SearchPrefixAndExclusions(t *testing.T) {
 		t.Fatalf("punctuation-only query should behave as empty query (all non-retired = 7), got %d: %v", len(got), got)
 	}
 }
+
+func TestQuickImportEphemeralDraftAndSave(t *testing.T) {
+	s := newTestStore(t, "stu@example.com")
+	srv, err := server.New(s, server.Config{
+		AppEnv:       "dev",
+		DevUserEmail: "stu@example.com",
+	}, nil)
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+
+	// 1. POST /api/import with pasted US recipe text returns an ephemeral draft with NZ/UK metric & term conversions.
+	importReq := httptest.NewRequest(http.MethodPost, "/api/import", bytes.NewBufferString(`{
+		"text": "Spiced Zucchini & Cilantro Fritters\n\nIngredients:\n- 1 lb zucchini, grated\n- 1/2 cup chopped cilantro\n- 4 scallions, sliced\n- 1 cup all-purpose flour\n\nMethod:\n1. Preheat oven to 400°F.\n2. Squeeze excess liquid from grated zucchini, fold in cilantro, scallions, and flour, and shallow-fry until golden."
+	}`))
+	importRec := httptest.NewRecorder()
+	srv.ServeHTTP(importRec, importReq)
+	if importRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 from POST /api/import, got %d: %s", importRec.Code, importRec.Body.String())
+	}
+
+	var importResp importer.Response
+	if err := json.Unmarshal(importRec.Body.Bytes(), &importResp); err != nil {
+		t.Fatalf("decode import response: %v", err)
+	}
+	if importResp.Status != "ok" {
+		t.Fatalf("expected status='ok', got %+v", importResp)
+	}
+	if importResp.Draft.Title != "Spiced Courgette & Coriander Fritters" {
+		t.Fatalf("expected NZ/UK normalized title, got %q", importResp.Draft.Title)
+	}
+	if len(importResp.Draft.Ingredients) < 4 {
+		t.Fatalf("expected at least 4 ingredients, got %+v", importResp.Draft.Ingredients)
+	}
+	firstIng := importResp.Draft.Ingredients[0]
+	if firstIng.Unit != "g" || firstIng.OriginalText == "" {
+		t.Fatalf("expected first ingredient converted to grams with original_text preserved, got %+v", firstIng)
+	}
+	if len(importResp.Draft.Tags) < 3 || len(importResp.Draft.Tags) > 5 {
+		t.Fatalf("expected 3-5 starter tags on draft, got %v", importResp.Draft.Tags)
+	}
+
+	// 2. Verify ephemeral draft contract: POST /api/import MUST NOT write to SQLite.
+	listRec := httptest.NewRecorder()
+	srv.ServeHTTP(listRec, httptest.NewRequest(http.MethodGet, "/api/recipes", nil))
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/recipes failed (%d): %s", listRec.Code, listRec.Body.String())
+	}
+	var listResp struct {
+		Recipes []store.RecipeSummary `json:"recipes"`
+	}
+	if err := json.Unmarshal(listRec.Body.Bytes(), &listResp); err != nil {
+		t.Fatalf("decode list response: %v", err)
+	}
+	if len(listResp.Recipes) != 0 {
+		t.Fatalf("expected 0 recipes in SQLite before explicit save, got %d", len(listResp.Recipes))
+	}
+
+	// 3. SSRF-blocked URL on POST /api/import returns 400 Bad Request.
+	ssrfRec := httptest.NewRecorder()
+	srv.ServeHTTP(ssrfRec, httptest.NewRequest(http.MethodPost, "/api/import", bytes.NewBufferString(`{
+		"url": "http://169.254.169.254/latest/meta-data/"
+	}`)))
+	if ssrfRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for SSRF metadata IP, got %d: %s", ssrfRec.Code, ssrfRec.Body.String())
+	}
+
+	// 4. Saving the reviewed draft via POST /api/recipes with in_cook_next=true persists as Untried + Cook Next.
+	savePayload, err := json.Marshal(map[string]any{
+		"title":          importResp.Draft.Title,
+		"description":    importResp.Draft.Description,
+		"servings":       importResp.Draft.Servings,
+		"servings_unit":  importResp.Draft.ServingsUnit,
+		"prep_time_min":  importResp.Draft.PrepTimeMin,
+		"cook_time_min":  importResp.Draft.CookTimeMin,
+		"ingredients":    importResp.Draft.Ingredients,
+		"steps":          importResp.Draft.Steps,
+		"notes":          importResp.Draft.Notes,
+		"tags":           importResp.Draft.Tags,
+		"sources":        importResp.Draft.Sources,
+		"in_cook_next":   true,
+	})
+	if err != nil {
+		t.Fatalf("marshal save payload: %v", err)
+	}
+	saveRec := httptest.NewRecorder()
+	srv.ServeHTTP(saveRec, httptest.NewRequest(http.MethodPost, "/api/recipes", bytes.NewBuffer(savePayload)))
+	if saveRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 from POST /api/recipes, got %d: %s", saveRec.Code, saveRec.Body.String())
+	}
+	var saved store.Recipe
+	if err := json.Unmarshal(saveRec.Body.Bytes(), &saved); err != nil {
+		t.Fatalf("decode saved recipe: %v", err)
+	}
+	if saved.IsTried {
+		t.Fatal("expected newly imported recipe to start Untried (is_tried=false)")
+	}
+	if !saved.InCookNext {
+		t.Fatal("expected newly imported recipe with in_cook_next=true to have InCookNext=true")
+	}
+	if len(saved.ActiveVersion.Ingredients) == 0 || saved.ActiveVersion.Ingredients[0].OriginalText == "" {
+		t.Fatalf("expected saved recipe active version to preserve ingredient original_text, got %+v", saved.ActiveVersion)
+	}
+}
+
 
 
 

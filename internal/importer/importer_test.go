@@ -1,0 +1,451 @@
+package importer_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
+	"github.com/kewalaka/recipe-lab/internal/importer"
+)
+
+func TestIsBlockedAddr(t *testing.T) {
+	blocked := []string{
+		"0.0.0.0",
+		"127.0.0.1",
+		"127.255.255.254",
+		"10.0.0.1",
+		"10.255.255.255",
+		"172.16.0.1",
+		"172.31.255.254",
+		"192.168.0.1",
+		"192.168.1.254",
+		"169.254.169.254", // AWS/Azure/GCP IMDS
+		"169.254.1.1",
+		"100.100.100.200", // Alibaba Cloud metadata (in 100.64.0.0/10)
+		"100.64.0.1",
+		"::1",
+		"::",
+		"::ffff:127.0.0.1",
+		"::ffff:10.0.0.1",
+		"::ffff:169.254.169.254",
+		"fe80::1",
+		"fc00::1",
+		"fd00:ec2::254", // AWS IPv6 IMDS
+		"ff02::1",
+	}
+	for _, raw := range blocked {
+		addr, err := netip.ParseAddr(raw)
+		if err != nil {
+			t.Fatalf("ParseAddr(%q): %v", raw, err)
+		}
+		if !importer.IsBlockedAddr(addr) {
+			t.Errorf("expected IsBlockedAddr(%q) = true, got false", raw)
+		}
+	}
+
+	allowed := []string{
+		"93.184.216.34",
+		"1.1.1.1",
+		"8.8.8.8",
+		"2606:2800:220:1:248:1893:25c8:1946",
+	}
+	for _, raw := range allowed {
+		addr, err := netip.ParseAddr(raw)
+		if err != nil {
+			t.Fatalf("ParseAddr(%q): %v", raw, err)
+		}
+		if importer.IsBlockedAddr(addr) {
+			t.Errorf("expected IsBlockedAddr(%q) = false, got true", raw)
+		}
+	}
+}
+
+func TestSafeHTTPClientBlocksInitialAndRedirectSSRF(t *testing.T) {
+	ctx := context.Background()
+
+	// Upstream fixture server pretending to be at public IP 93.184.216.34.
+	var mux http.ServeMux
+	mux.HandleFunc("/ok", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<html><head><title>Safe Recipe</title></head><body><h1>Safe Recipe</h1></body></html>`))
+	})
+	mux.HandleFunc("/redirect-loopback", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://127.0.0.1:8080/secret", http.StatusFound)
+	})
+	mux.HandleFunc("/redirect-imds", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://169.254.169.254/latest/meta-data/", http.StatusFound)
+	})
+	mux.HandleFunc("/redirect-private-dns", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://internal.corp.example/admin", http.StatusFound)
+	})
+	mux.HandleFunc("/oversized", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		chunk := bytes.Repeat([]byte("a"), 64*1024)
+		for written := 0; written <= importer.MaxImportBodyBytes+64*1024; written += len(chunk) {
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+		}
+	})
+
+	ts := httptest.NewServer(&mux)
+	defer ts.Close()
+	tsAddr := ts.Listener.Addr().String()
+
+	client := importer.NewSafeHTTPClient(&importer.SafeHTTPClientOptions{
+		Timeout: 5 * time.Second,
+		LookupNetIP: func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+			switch host {
+			case "recipes.example.com":
+				return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+			case "internal.corp.example":
+				return []netip.Addr{netip.MustParseAddr("10.24.0.5")}, nil
+			case "imds.corp.example":
+				return []netip.Addr{netip.MustParseAddr("169.254.169.254")}, nil
+			default:
+				return nil, errors.New("unknown host")
+			}
+		},
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			// Route validated public IP 93.184.216.34 to our local httptest listener.
+			host, _, err := net.SplitHostPort(address)
+			if err != nil {
+				return nil, err
+			}
+			if host != "93.184.216.34" {
+				t.Fatalf("unexpected dial to unvalidated host %q", address)
+			}
+			var d net.Dialer
+			return d.DialContext(ctx, "tcp", tsAddr)
+		},
+	})
+
+	// 1. Public hostname succeeds and canonicalizes tracking params.
+	page, err := importer.FetchPage(ctx, client, "http://recipes.example.com/ok?utm_source=newsletter&keep=1#section")
+	if err != nil {
+		t.Fatalf("expected public fetch to succeed, got error: %v", err)
+	}
+	if page.CanonicalURL != "http://recipes.example.com/ok?keep=1" {
+		t.Fatalf("expected canonical URL without utm_source/fragment, got %q", page.CanonicalURL)
+	}
+
+	// 2. Direct literal private/loopback/metadata URLs are blocked on initial dial.
+	initialBlockedURLs := []string{
+		"http://127.0.0.1/secret",
+		"http://localhost:8080/secret",
+		"http://[::1]/secret",
+		"http://10.0.0.1/secret",
+		"http://172.16.10.2/secret",
+		"http://192.168.1.1/secret",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://100.100.100.200/latest/meta-data/",
+		"http://internal.corp.example/secret",
+		"http://imds.corp.example/secret",
+	}
+	for _, badURL := range initialBlockedURLs {
+		_, err := importer.FetchPage(ctx, client, badURL)
+		if !errors.Is(err, importer.ErrBlockedAddress) {
+			t.Fatalf("expected ErrBlockedAddress for %q, got %v", badURL, err)
+		}
+	}
+
+	// 3. Redirect hops to loopback, IMDS, or RFC1918 DNS host are blocked.
+	redirectBlockedURLs := []string{
+		"http://recipes.example.com/redirect-loopback",
+		"http://recipes.example.com/redirect-imds",
+		"http://recipes.example.com/redirect-private-dns",
+	}
+	for _, redirectURL := range redirectBlockedURLs {
+		_, err := importer.FetchPage(ctx, client, redirectURL)
+		if !errors.Is(err, importer.ErrBlockedAddress) {
+			t.Fatalf("expected ErrBlockedAddress on redirect %q, got %v", redirectURL, err)
+		}
+	}
+
+	// 4. Non-HTTP(S) schemes are rejected.
+	if _, err := importer.FetchPage(ctx, client, "file:///etc/passwd"); !errors.Is(err, importer.ErrInvalidURL) {
+		t.Fatalf("expected ErrInvalidURL for file://, got %v", err)
+	}
+
+	// 5. Response body > 5 MB is rejected with ErrBodyTooLarge.
+	if _, err := importer.FetchPage(ctx, client, "http://recipes.example.com/oversized"); !errors.Is(err, importer.ErrBodyTooLarge) {
+		t.Fatalf("expected ErrBodyTooLarge for >5 MB body, got %v", err)
+	}
+}
+
+func TestParseHTMLUnquotedJSONLDGraphAndReadableFallback(t *testing.T) {
+	// Fixture 1: Unquoted type=application/ld+json with nested @graph and array @type.
+	htmlWithGraphJSONLD := `<!doctype html>
+<html>
+<head>
+  <title>Crispy Roast Potatoes | Kitchen Site</title>
+  <meta property="og:image" content="/images/og-fallback.jpg">
+  <script type=application/ld+json>
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "WebPage",
+        "name": "Crispy Roast Potatoes"
+      },
+      {
+        "@type": ["Thing", "Recipe"],
+        "name": "Pavlova with Kiwifruit",
+        "description": "Crisp meringue shell with whipped cream.",
+        "image": {
+          "@type": "ImageObject",
+          "url": "/media/pavlova-hero.jpg"
+        },
+        "recipeYield": "8 slices",
+        "prepTime": "PT20M",
+        "cookTime": "PT1H15M",
+        "recipeIngredient": [
+          "4 large egg whites",
+          "1 cup caster sugar",
+          "1 cup heavy cream"
+        ],
+        "recipeInstructions": [
+          {"@type": "HowToStep", "text": "Preheat oven to 300°F and line a baking tray."},
+          {"@type": "HowToStep", "text": "Whip egg whites to stiff peaks and fold in sugar."}
+        ]
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <nav>Site Navigation Menu</nav>
+  <main>
+    <article>
+      <h1>Pavlova with Kiwifruit</h1>
+      <p>Chef tip: Leave in the closed oven to cool completely so it does not crack.</p>
+    </article>
+  </main>
+  <footer>Copyright 2026</footer>
+</body>
+</html>`
+
+	parsed, err := importer.ParseHTML(strings.NewReader(htmlWithGraphJSONLD), "https://nzkitchen.example.com/recipes/pavlova")
+	if err != nil {
+		t.Fatalf("ParseHTML with JSON-LD failed: %v", err)
+	}
+	if parsed.Title != "Pavlova with Kiwifruit" {
+		t.Fatalf("expected recipe title from JSON-LD, got %q", parsed.Title)
+	}
+	if !strings.Contains(parsed.JSONLD, `"Pavlova with Kiwifruit"`) {
+		t.Fatalf("expected flattened Recipe JSON-LD, got %q", parsed.JSONLD)
+	}
+	if parsed.CandidateImageURL != "https://nzkitchen.example.com/media/pavlova-hero.jpg" {
+		t.Fatalf("expected resolved JSON-LD image URL, got %q", parsed.CandidateImageURL)
+	}
+	if strings.Contains(parsed.ReadableText, "Site Navigation Menu") || strings.Contains(parsed.ReadableText, "Copyright 2026") {
+		t.Fatalf("expected <nav> and <footer> stripped from readable text, got %q", parsed.ReadableText)
+	}
+	if !strings.Contains(parsed.ReadableText, "Leave in the closed oven to cool completely") {
+		t.Fatalf("expected article paragraph preserved in readable text, got %q", parsed.ReadableText)
+	}
+
+	// Fixture 2: No JSON-LD — falls back to cleaned readable text and og:image.
+	htmlWithoutJSONLD := `<!doctype html>
+<html>
+<head>
+  <title>Mum's Anzac Biscuits</title>
+  <meta property="og:image" content="https://nzkitchen.example.com/images/anzac.jpg">
+  <style>.hidden { display: none; }</style>
+</head>
+<body>
+  <script>console.log("analytics");</script>
+  <article>
+    <h1>Mum's Anzac Biscuits</h1>
+    <h2>Ingredients</h2>
+    <ul>
+      <li>1 cup rolled oats</li>
+      <li>1 cup plain flour</li>
+    </ul>
+    <h2>Method</h2>
+    <p>1. Mix dry ingredients and golden syrup butter mixture.</p>
+    <p>2. Bake at 350°F for 12 minutes until golden.</p>
+  </article>
+</body>
+</html>`
+
+	parsedFallback, err := importer.ParseHTML(strings.NewReader(htmlWithoutJSONLD), "https://nzkitchen.example.com/anzac")
+	if err != nil {
+		t.Fatalf("ParseHTML fallback failed: %v", err)
+	}
+	if parsedFallback.JSONLD != "" {
+		t.Fatalf("expected empty JSONLD on non-JSON-LD page, got %q", parsedFallback.JSONLD)
+	}
+	if parsedFallback.CandidateImageURL != "https://nzkitchen.example.com/images/anzac.jpg" {
+		t.Fatalf("expected og:image fallback URL, got %q", parsedFallback.CandidateImageURL)
+	}
+	if strings.Contains(parsedFallback.ReadableText, "analytics") || strings.Contains(parsedFallback.ReadableText, "display: none") {
+		t.Fatalf("expected script and style stripped, got %q", parsedFallback.ReadableText)
+	}
+	if !strings.Contains(parsedFallback.ReadableText, "- 1 cup rolled oats") {
+		t.Fatalf("expected list items formatted in readable text, got %q", parsedFallback.ReadableText)
+	}
+}
+
+type fakeTokenCredential struct {
+	token string
+	calls atomic.Int32
+}
+
+func (f *fakeTokenCredential) GetToken(_ context.Context, _ policy.TokenRequestOptions) (azcore.AccessToken, error) {
+	f.calls.Add(1)
+	return azcore.AccessToken{
+		Token:     f.token,
+		ExpiresOn: time.Now().Add(time.Hour),
+	}, nil
+}
+
+func TestFoundryExtractorNanoToMiniRetryAndManualRetry(t *testing.T) {
+	ctx := context.Background()
+
+	var requestedModels []string
+	var sawReasoningNone bool
+	var sawStrictJSONSchema bool
+	var sawBearerToken bool
+
+	foundryServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/openai/v1/chat/completions" {
+			t.Errorf("unexpected path %q, want /openai/v1/chat/completions", r.URL.Path)
+		}
+		if r.Header.Get("Authorization") == "Bearer test-entra-managed-identity-token" {
+			sawBearerToken = true
+		}
+
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatalf("decode chat completions request: %v", err)
+		}
+		model, _ := body["model"].(string)
+		requestedModels = append(requestedModels, model)
+
+		if body["reasoning_effort"] == "none" {
+			sawReasoningNone = true
+		}
+		if rf, ok := body["response_format"].(map[string]any); ok && rf["type"] == "json_schema" {
+			if js, ok := rf["json_schema"].(map[string]any); ok && js["strict"] == true {
+				sawStrictJSONSchema = true
+			}
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+
+		// Simulate gpt-5.4-nano returning empty ingredients on the first call,
+		// triggering automatic fallback to gpt-5.4-mini.
+		if model == "gpt-5.4-nano" {
+			_, _ = w.Write([]byte(`{
+				"id": "chatcmpl-nano-1",
+				"object": "chat.completion",
+				"created": 1700000000,
+				"model": "gpt-5.4-nano",
+				"choices": [{
+					"index": 0,
+					"finish_reason": "stop",
+					"message": {
+						"role": "assistant",
+						"content": "{\"is_recipe\":true,\"title\":\"Coriander Lime Chicken Tacos\",\"description\":\"\",\"servings\":4,\"servings_unit\":\"servings\",\"prep_time_min\":15,\"cook_time_min\":10,\"ingredients\":[],\"steps\":[],\"notes\":\"\",\"tags\":[\"mexican\"],\"source_label\":\"Test Kitchen\"}"
+					}
+				}]
+			}`))
+			return
+		}
+
+		// gpt-5.4-mini returns the complete structured recipe with NZ/UK conversions and original_text.
+		_, _ = w.Write([]byte(`{
+			"id": "chatcmpl-mini-1",
+			"object": "chat.completion",
+			"created": 1700000001,
+			"model": "gpt-5.4-mini",
+			"choices": [{
+				"index": 0,
+				"finish_reason": "stop",
+				"message": {
+					"role": "assistant",
+					"content": "{\"is_recipe\":true,\"title\":\"Coriander Lime Chicken Tacos\",\"description\":\"Charred chicken thighs with fresh coriander and spring onions.\",\"servings\":4,\"servings_unit\":\"servings\",\"prep_time_min\":15,\"cook_time_min\":12,\"ingredients\":[{\"group\":\"\",\"qty\":680,\"unit\":\"g\",\"item\":\"boneless chicken thighs\",\"note\":\"cut into bite-size pieces\",\"original_text\":\"1.5 lbs boneless chicken thighs\"},{\"group\":\"\",\"qty\":30,\"unit\":\"g\",\"item\":\"fresh coriander\",\"note\":\"chopped\",\"original_text\":\"1/2 cup chopped cilantro\"},{\"group\":\"\",\"qty\":4,\"unit\":\"\",\"item\":\"spring onions\",\"note\":\"thinly sliced\",\"original_text\":\"4 scallions, thinly sliced\"}],\"steps\":[{\"section\":\"\",\"text\":\"Preheat grill or cast-iron pan to 200°C (400°F).\"},{\"section\":\"\",\"text\":\"Sear chicken with lime juice and top with coriander and spring onions.\"}],\"notes\":\"Serve with warm corn tortillas.\",\"tags\":[\"mexican\",\"chicken\",\"dinner\",\"weeknight\",\"quick\"],\"source_label\":\"Test Kitchen\"}"
+				}
+			}]
+		}`))
+	}))
+	defer foundryServer.Close()
+
+	cred := &fakeTokenCredential{token: "test-entra-managed-identity-token"}
+	foundryExt, err := importer.NewFoundryExtractor(importer.FoundryConfig{
+		Endpoint:        foundryServer.URL,
+		FastModel:       "gpt-5.4-nano",
+		SmartModel:      "gpt-5.4-mini",
+		TokenCredential: cred,
+		HTTPClient:      foundryServer.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewFoundryExtractor: %v", err)
+	}
+
+	imp := importer.New(importer.ImporterOptions{
+		Extractor:  foundryExt,
+		FastModel:  "gpt-5.4-nano",
+		SmartModel: "gpt-5.4-mini",
+	})
+
+	// 1. Automatic retry from gpt-5.4-nano -> gpt-5.4-mini when nano returns empty ingredients.
+	resp, err := imp.Import(ctx, importer.Request{
+		Text: "Coriander Lime Chicken Tacos\n1.5 lbs boneless chicken thighs\n1/2 cup chopped cilantro\n4 scallions\n1. Grill at 400F.",
+	})
+	if err != nil {
+		t.Fatalf("Import failed: %v", err)
+	}
+	if !resp.RetriedSmarterPass {
+		t.Fatal("expected RetriedSmarterPass = true after automatic nano -> mini retry")
+	}
+	if len(requestedModels) != 2 || requestedModels[0] != "gpt-5.4-nano" || requestedModels[1] != "gpt-5.4-mini" {
+		t.Fatalf("expected model sequence [gpt-5.4-nano gpt-5.4-mini], got %v", requestedModels)
+	}
+	if !sawBearerToken || cred.calls.Load() < 2 {
+		t.Fatalf("expected Managed Identity TokenCredential to be used on both requests (sawBearer=%v, calls=%d)", sawBearerToken, cred.calls.Load())
+	}
+	if !sawReasoningNone {
+		t.Fatal("expected reasoning_effort='none' in Chat Completions request")
+	}
+	if !sawStrictJSONSchema {
+		t.Fatal("expected strict json_schema Structured Outputs in Chat Completions request")
+	}
+	if resp.Draft.Title != "Coriander Lime Chicken Tacos" {
+		t.Fatalf("unexpected draft title: %q", resp.Draft.Title)
+	}
+	if len(resp.Draft.Ingredients) != 3 || resp.Draft.Ingredients[1].Item != "fresh coriander" || resp.Draft.Ingredients[1].OriginalText != "1/2 cup chopped cilantro" {
+		t.Fatalf("expected NZ/UK normalized ingredient with original_text preserved, got %+v", resp.Draft.Ingredients)
+	}
+	if len(resp.Draft.Tags) != 5 {
+		t.Fatalf("expected 5 starter vocabulary tags, got %v", resp.Draft.Tags)
+	}
+
+	// 2. Manual "Try again" (RetrySmarter: true) calls gpt-5.4-mini directly without calling gpt-5.4-nano.
+	requestedModels = nil
+	manualResp, err := imp.Import(ctx, importer.Request{
+		Text:         "Coriander Lime Chicken Tacos\n1.5 lbs boneless chicken thighs",
+		RetrySmarter: true,
+	})
+	if err != nil {
+		t.Fatalf("manual retry Import failed: %v", err)
+	}
+	if !manualResp.RetriedSmarterPass {
+		t.Fatal("expected RetriedSmarterPass = true on manual retry")
+	}
+	if len(requestedModels) != 1 || requestedModels[0] != "gpt-5.4-mini" {
+		t.Fatalf("expected manual retry to call [gpt-5.4-mini] directly, got %v", requestedModels)
+	}
+}

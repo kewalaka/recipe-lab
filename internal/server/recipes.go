@@ -21,12 +21,14 @@ type createRecipeRequest struct {
 	Notes        string                    `json:"notes"`
 	Sources      []store.RecipeSourceInput `json:"sources"`
 	Tags         []string                  `json:"tags"`
+	InCookNext   bool                      `json:"in_cook_next"`
 }
 
 type patchRecipeRequest struct {
 	IsFavourite *bool     `json:"is_favourite"`
 	IsRetired   *bool     `json:"is_retired"`
 	IsTried     *bool     `json:"is_tried"`
+	InCookNext  *bool     `json:"in_cook_next"`
 	Tags        *[]string `json:"tags"`
 }
 
@@ -86,6 +88,7 @@ func (s *Server) handleCreateRecipe(w http.ResponseWriter, r *http.Request) {
 		Notes:        req.Notes,
 		Sources:      req.Sources,
 		Tags:         req.Tags,
+		InCookNext:   req.InCookNext,
 		CreatedBy:    user.Email,
 	})
 	if err != nil {
@@ -151,6 +154,7 @@ func (s *Server) handlePatchRecipe(w http.ResponseWriter, r *http.Request) {
 		IsFavourite: req.IsFavourite,
 		IsRetired:   req.IsRetired,
 		IsTried:     req.IsTried,
+		InCookNext:  req.InCookNext,
 		Tags:        req.Tags,
 	})
 	if errors.Is(err, store.ErrNotFound) {

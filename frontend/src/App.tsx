@@ -15,6 +15,7 @@ import {
 import { createRecipe, getRecipe, Recipe, SourceKind, updateRecipe } from './api';
 import { LibraryView } from './components/LibraryView';
 import { InlineTagEditor } from './components/InlineTagEditor';
+import { QuickImportView } from './components/QuickImportView';
 
 type Tab = 'meals' | 'library' | 'lab' | 'import' | 'new' | 'detail' | 'settings' | 'profile';
 
@@ -36,10 +37,16 @@ function parseRecipeIdFromPath(pathname: string): string | null {
   return match ? decodeURIComponent(match[1]) : null;
 }
 
+function parseTabFromPath(pathname: string): Tab {
+  if (parseRecipeIdFromPath(pathname)) return 'detail';
+  if (pathname === '/import') return 'import';
+  return 'library';
+}
+
 export function App() {
   const initialRecipeId = parseRecipeIdFromPath(window.location.pathname);
 
-  const [tab, setTab] = useState<Tab>(initialRecipeId ? 'detail' : 'library');
+  const [tab, setTab] = useState<Tab>(parseTabFromPath(window.location.pathname));
   const [recipeId, setRecipeId] = useState<string | null>(initialRecipeId);
   const [recipe, setRecipe] = useState<Recipe | null>(null);
   const [loadingRecipe, setLoadingRecipe] = useState<boolean>(Boolean(initialRecipeId));
@@ -73,7 +80,7 @@ export function App() {
         setTab('detail');
       } else {
         setRecipeId(null);
-        setTab('library');
+        setTab(parseTabFromPath(window.location.pathname));
       }
     };
     window.addEventListener('popstate', onPopState);
@@ -613,6 +620,11 @@ export function App() {
                     <span className="text-xs font-medium px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-900">
                       {recipe.is_tried ? 'Tried' : 'Untried'}
                     </span>
+                    {recipe.in_cook_next && (
+                      <span className="text-xs font-medium px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-900">
+                        Cook Next
+                      </span>
+                    )}
                     <span className="text-xs font-medium px-2.5 py-0.5 rounded-full bg-stone-100 text-stone-700">
                       Active
                     </span>
@@ -685,16 +697,23 @@ export function App() {
                     ) : (
                       <ul className="space-y-2 text-sm">
                         {recipe.active_version.ingredients.map((ing, idx) => (
-                          <li key={idx} className="flex gap-2">
-                            <span className="font-medium text-stone-900">
-                              {[ing.qty, ing.unit].filter(Boolean).join(' ')}
-                            </span>
-                            <span className="text-stone-700">
-                              {ing.item}
-                              {ing.note ? (
-                                <span className="text-stone-400"> ({ing.note})</span>
-                              ) : null}
-                            </span>
+                          <li key={idx} className="space-y-0.5">
+                            <div className="flex gap-2">
+                              <span className="font-medium text-stone-900">
+                                {[ing.qty, ing.unit].filter(Boolean).join(' ')}
+                              </span>
+                              <span className="text-stone-700">
+                                {ing.item}
+                                {ing.note ? (
+                                  <span className="text-stone-400"> ({ing.note})</span>
+                                ) : null}
+                              </span>
+                            </div>
+                            {ing.original_text ? (
+                              <p className="text-xs text-stone-400">
+                                Original: <span className="italic">{ing.original_text}</span>
+                              </p>
+                            ) : null}
                           </li>
                         ))}
                       </ul>
@@ -784,23 +803,18 @@ export function App() {
         )}
 
         {tab === 'import' && (
-          <section className="bg-white rounded-2xl p-8 ring-1 ring-stone-200/80 space-y-3">
-            <h1 className="text-2xl font-semibold tracking-tight">Import</h1>
-            <p className="text-sm text-stone-500">
-              Quick URL and text import is coming next. You can create a recipe manually in the meantime.
-            </p>
-            <button
-              type="button"
-              onClick={() => {
-                resetForm();
-                navigateTab('new');
-              }}
-              className="inline-flex items-center gap-2 rounded-full bg-stone-900 px-4 py-2 text-sm font-medium text-white hover:bg-stone-800 cursor-pointer"
-            >
-              <Plus className="w-4 h-4" />
-              New Recipe
-            </button>
-          </section>
+          <QuickImportView
+            onRecipeSaved={(created) => {
+              setRecipe(created);
+              setRecipeId(created.id);
+              window.history.pushState({}, '', `/recipes/${encodeURIComponent(created.id)}`);
+              setTab('detail');
+            }}
+            onManualEntry={() => {
+              resetForm();
+              navigateTab('new');
+            }}
+          />
         )}
 
         {tab === 'settings' && (

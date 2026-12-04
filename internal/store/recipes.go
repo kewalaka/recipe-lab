@@ -90,6 +90,7 @@ type CreateRecipeInput struct {
 	Notes        string
 	Sources      []RecipeSourceInput
 	Tags         []string
+	InCookNext   bool
 	CreatedBy    string
 }
 
@@ -97,6 +98,7 @@ type UpdateRecipeInput struct {
 	IsFavourite *bool
 	IsRetired   *bool
 	IsTried     *bool
+	InCookNext  *bool
 	Tags        *[]string
 }
 
@@ -172,8 +174,8 @@ func (s *Store) CreateRecipe(ctx context.Context, in CreateRecipeInput) (Recipe,
 		INSERT INTO recipes (
 			id, title, description, is_favourite, is_retired, is_tried, in_cook_next,
 			created_by, created_at, updated_at
-		) VALUES (?, ?, ?, 0, 0, 0, 0, ?, ?, ?)
-	`, recipeID, title, strings.TrimSpace(in.Description), in.CreatedBy, now, now); err != nil {
+		) VALUES (?, ?, ?, 0, 0, 0, ?, ?, ?, ?)
+	`, recipeID, title, strings.TrimSpace(in.Description), boolToInt(in.InCookNext), in.CreatedBy, now, now); err != nil {
 		return Recipe{}, fmt.Errorf("insert recipe: %w", err)
 	}
 
@@ -233,7 +235,7 @@ func (s *Store) CreateRecipe(ctx context.Context, in CreateRecipeInput) (Recipe,
 		IsFavourite: false,
 		IsRetired:   false,
 		IsTried:     false,
-		InCookNext:  false,
+		InCookNext:  in.InCookNext,
 		CreatedBy:   in.CreatedBy,
 		CreatedAt:   now,
 		UpdatedAt:   now,
@@ -382,12 +384,12 @@ func (s *Store) UpdateRecipe(ctx context.Context, id string, in UpdateRecipeInpu
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var fav, retired, tried int
+	var fav, retired, tried, cookNext int
 	err = tx.QueryRowContext(ctx, `
-		SELECT is_favourite, is_retired, is_tried
+		SELECT is_favourite, is_retired, is_tried, in_cook_next
 		FROM recipes
 		WHERE id = ?
-	`, id).Scan(&fav, &retired, &tried)
+	`, id).Scan(&fav, &retired, &tried, &cookNext)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Recipe{}, ErrNotFound
 	}
@@ -404,13 +406,16 @@ func (s *Store) UpdateRecipe(ctx context.Context, id string, in UpdateRecipeInpu
 	if in.IsTried != nil {
 		tried = boolToInt(*in.IsTried)
 	}
+	if in.InCookNext != nil {
+		cookNext = boolToInt(*in.InCookNext)
+	}
 
 	now := time.Now().UTC().Format(time.RFC3339)
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE recipes
-		SET is_favourite = ?, is_retired = ?, is_tried = ?, updated_at = ?
+		SET is_favourite = ?, is_retired = ?, is_tried = ?, in_cook_next = ?, updated_at = ?
 		WHERE id = ?
-	`, fav, retired, tried, now, id); err != nil {
+	`, fav, retired, tried, cookNext, now, id); err != nil {
 		return Recipe{}, fmt.Errorf("update recipe: %w", err)
 	}
 

@@ -103,13 +103,44 @@ export interface CreateRecipePayload {
   notes?: string;
   sources: Array<{ kind: SourceKind; label: string; url: string }>;
   tags?: string[];
+  in_cook_next?: boolean;
 }
 
 export interface PatchRecipePayload {
   is_favourite?: boolean;
   is_retired?: boolean;
   is_tried?: boolean;
+  in_cook_next?: boolean;
   tags?: string[];
+}
+
+export interface ImportDraft {
+  title: string;
+  description: string;
+  servings: number;
+  servings_unit: string;
+  prep_time_min: number | null;
+  cook_time_min: number | null;
+  ingredients: Ingredient[];
+  steps: Step[];
+  notes: string;
+  tags: string[];
+  sources: Array<{ kind: SourceKind; label: string; url: string }>;
+  candidate_image_url?: string;
+}
+
+export interface ImportRequest {
+  url?: string;
+  text?: string;
+  retry_smarter?: boolean;
+}
+
+export interface ImportResponse {
+  status: 'ok';
+  draft: ImportDraft;
+  raw_source: string;
+  retried_smarter_pass: boolean;
+  possible_duplicate: unknown | null;
 }
 
 async function parseError(res: Response): Promise<string> {
@@ -197,3 +228,19 @@ export async function listTags(): Promise<TagsResponse> {
   }
   return (await res.json()) as TagsResponse;
 }
+
+export async function importRecipe(payload: ImportRequest): Promise<ImportResponse> {
+  const res = await fetch('/api/import', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'fetch',
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res));
+  }
+  return (await res.json()) as ImportResponse;
+}
+

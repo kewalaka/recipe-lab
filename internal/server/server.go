@@ -14,8 +14,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kewalaka/recipe-lab/internal/importer"
 	"github.com/kewalaka/recipe-lab/internal/store"
 )
+
+type RecipeImporter interface {
+	Import(ctx context.Context, req importer.Request) (importer.Response, error)
+}
 
 type Store interface {
 	Ping(ctx context.Context) error
@@ -36,6 +41,7 @@ type Config struct {
 	AgentAPIToken      string
 	AgentUserEmail     string
 	OIDC               OIDCAuthenticator
+	Importer           RecipeImporter
 	Logger             *slog.Logger
 	Now                func() time.Time
 }
@@ -63,12 +69,13 @@ func (c Config) Validate() error {
 }
 
 type Server struct {
-	store  Store
-	cfg    Config
-	logger *slog.Logger
-	now    func() time.Time
-	mux    *http.ServeMux
-	webFS  fs.FS
+	store    Store
+	importer RecipeImporter
+	cfg      Config
+	logger   *slog.Logger
+	now      func() time.Time
+	mux      *http.ServeMux
+	webFS    fs.FS
 }
 
 type contextKey string
@@ -87,13 +94,18 @@ func New(st Store, cfg Config, webFS fs.FS) (*Server, error) {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	imp := cfg.Importer
+	if imp == nil {
+		imp = importer.New(importer.ImporterOptions{})
+	}
 	s := &Server{
-		store:  st,
-		cfg:    cfg,
-		logger: logger,
-		now:    nowFn,
-		mux:    http.NewServeMux(),
-		webFS:  webFS,
+		store:    st,
+		importer: imp,
+		cfg:      cfg,
+		logger:   logger,
+		now:      nowFn,
+		mux:      http.NewServeMux(),
+		webFS:    webFS,
 	}
 	s.registerRoutes()
 	return s, nil
@@ -118,6 +130,7 @@ func (s *Server) registerRoutes() {
 
 	apiMux := http.NewServeMux()
 	apiMux.HandleFunc("GET /api/me", s.handleMe)
+	apiMux.HandleFunc("POST /api/import", s.handleImport)
 	apiMux.HandleFunc("GET /api/recipes", s.handleListRecipes)
 	apiMux.HandleFunc("POST /api/recipes", s.handleCreateRecipe)
 	apiMux.HandleFunc("GET /api/recipes/{id}", s.handleGetRecipe)
