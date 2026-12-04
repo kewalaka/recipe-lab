@@ -2,11 +2,17 @@ package server
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io/fs"
+	"log/slog"
 	"net/http"
+	"net/url"
 	"path"
 	"strings"
+	"time"
 
 	"github.com/kewalaka/recipe-lab/internal/media"
 	"github.com/kewalaka/recipe-lab/internal/store"
@@ -27,14 +33,46 @@ type Store interface {
 }
 
 type Config struct {
-	AppEnv       string
-	DevUserEmail string
-	Media        media.Store
+	AppEnv             string
+	PublicBaseURL      string
+	DevUserEmail       string
+	OriginVerifySecret string
+	SessionSecret      string
+	AgentAPIToken      string
+	AgentUserEmail     string
+	OIDC               OIDCAuthenticator
+	Media              media.Store
+	Logger             *slog.Logger
+	Now                func() time.Time
+}
+
+func (c Config) Validate() error {
+	if c.AppEnv != "prod" && c.AppEnv != "dev" {
+		return fmt.Errorf("APP_ENV must be \"prod\" or \"dev\", got %q", c.AppEnv)
+	}
+	if c.AppEnv == "prod" {
+		if strings.TrimSpace(c.OriginVerifySecret) == "" {
+			return errors.New("ORIGIN_VERIFY_SECRET is required when APP_ENV=prod")
+		}
+		if strings.TrimSpace(c.SessionSecret) == "" {
+			return errors.New("SESSION_SECRET is required when APP_ENV=prod")
+		}
+		u, err := url.Parse(strings.TrimSpace(c.PublicBaseURL))
+		if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" {
+			return errors.New("PUBLIC_BASE_URL must be an https:// URL when APP_ENV=prod")
+		}
+	}
+	if c.OIDC != nil && strings.TrimSpace(c.SessionSecret) == "" {
+		return errors.New("SESSION_SECRET is required when Google OIDC is configured")
+	}
+	return nil
 }
 
 type Server struct {
 	store    Store
 	cfg      Config
+	logger   *slog.Logger
+	now      func() time.Time
 	mux      *http.ServeMux
 	webFS    fs.FS
 	imageSem chan struct{}
@@ -44,26 +82,50 @@ type contextKey string
 
 const userContextKey contextKey = "authenticated_user"
 
-func New(st Store, cfg Config, webFS fs.FS) *Server {
+func New(st Store, cfg Config, webFS fs.FS) (*Server, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	s := &Server{
 		store:    st,
 		cfg:      cfg,
+		logger:   logger,
+		now:      nowFn,
 		mux:      http.NewServeMux(),
 		webFS:    webFS,
 		imageSem: make(chan struct{}, 2),
 	}
 	s.registerRoutes()
-	return s
+	return s, nil
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.OriginVerifySecret != "" && !(r.Method == http.MethodGet && r.URL.Path == "/healthz") {
+		provided := r.Header.Get("X-Origin-Verify")
+		if subtle.ConstantTimeCompare([]byte(provided), []byte(s.cfg.OriginVerifySecret)) != 1 {
+			writeError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+	}
 	s.mux.ServeHTTP(w, r)
 }
 
 func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
+	s.mux.HandleFunc("GET /api/auth/login", s.handleAuthLogin)
+	s.mux.HandleFunc("GET /api/auth/callback", s.handleAuthCallback)
+	s.mux.HandleFunc("POST /api/auth/logout", s.handleAuthLogout)
 
 	apiMux := http.NewServeMux()
+	apiMux.HandleFunc("GET /api/me", s.handleMe)
 	apiMux.HandleFunc("GET /api/recipes", s.handleListRecipes)
 	apiMux.HandleFunc("POST /api/recipes", s.handleCreateRecipe)
 	apiMux.HandleFunc("GET /api/recipes/{id}", s.handleGetRecipe)
@@ -81,6 +143,10 @@ func (s *Server) registerRoutes() {
 	}
 }
 
+func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, authenticatedUser(r.Context()))
+}
+
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.Ping(r.Context()); err != nil {
 		writeError(w, http.StatusServiceUnavailable, "database unavailable")
@@ -91,16 +157,88 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) requireAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// 1. Static Bearer Token (fail closed — never fall back to cookie or dev bypass).
+		if authValues := r.Header.Values("Authorization"); len(authValues) > 0 {
+			if len(authValues) != 1 {
+				writeError(w, http.StatusUnauthorized, "unauthorized")
+				return
+			}
+			member, ok := s.authenticateBearer(r.Context(), authValues[0])
+			if !ok {
+				writeError(w, http.StatusUnauthorized, "unauthorized")
+				return
+			}
+			s.serveAuthenticated(w, r, next, member, "bearer")
+			return
+		}
+
+		// 2. Rolling signed session cookie (re-checks household_members on every request).
+		if cookie, err := r.Cookie(sessionCookieName); err == nil {
+			claims, ok := s.verifySession(cookie.Value, s.now())
+			if !ok {
+				s.clearSessionCookie(w)
+				writeError(w, http.StatusUnauthorized, "unauthorized")
+				return
+			}
+			member, err := s.store.GetHouseholdMember(r.Context(), claims.Email)
+			if err != nil {
+				if errors.Is(err, store.ErrNotFound) {
+					s.clearSessionCookie(w)
+					writeError(w, http.StatusUnauthorized, "unauthorized")
+					return
+				}
+				s.logger.Error("failed to verify household membership", "error", err)
+				writeError(w, http.StatusServiceUnavailable, "database unavailable")
+				return
+			}
+			if !s.verifyCSRF(r) {
+				writeError(w, http.StatusForbidden, "csrf check failed")
+				return
+			}
+			_ = s.setSessionCookie(w, member.Email)
+			s.serveAuthenticated(w, r, next, member, "cookie")
+			return
+		}
+
+		// 3. Local dev bypass (strictly gated to APP_ENV=dev).
 		if s.cfg.AppEnv == "dev" && strings.TrimSpace(s.cfg.DevUserEmail) != "" {
 			member, err := s.store.GetHouseholdMember(r.Context(), s.cfg.DevUserEmail)
 			if err == nil {
-				ctx := context.WithValue(r.Context(), userContextKey, member)
-				next.ServeHTTP(w, r.WithContext(ctx))
+				s.serveAuthenticated(w, r, next, member, "dev")
 				return
 			}
 		}
 		writeError(w, http.StatusUnauthorized, "unauthorized")
 	})
+}
+
+func (s *Server) authenticateBearer(ctx context.Context, authHeader string) (store.HouseholdMember, bool) {
+	if s.cfg.AgentAPIToken == "" || strings.TrimSpace(s.cfg.AgentUserEmail) == "" {
+		return store.HouseholdMember{}, false
+	}
+	token, ok := strings.CutPrefix(authHeader, "Bearer ")
+	if !ok || token == "" {
+		return store.HouseholdMember{}, false
+	}
+	if subtle.ConstantTimeCompare([]byte(token), []byte(s.cfg.AgentAPIToken)) != 1 {
+		return store.HouseholdMember{}, false
+	}
+	member, err := s.store.GetHouseholdMember(ctx, s.cfg.AgentUserEmail)
+	if err != nil {
+		return store.HouseholdMember{}, false
+	}
+	return member, true
+}
+
+func (s *Server) serveAuthenticated(w http.ResponseWriter, r *http.Request, next http.Handler, member store.HouseholdMember, authMethod string) {
+	s.logger.Info("authenticated request",
+		"method", r.Method,
+		"path", r.URL.Path,
+		"auth_method", authMethod,
+		"user_email", member.Email,
+	)
+	ctx := context.WithValue(r.Context(), userContextKey, member)
+	next.ServeHTTP(w, r.WithContext(ctx))
 }
 
 func authenticatedUser(ctx context.Context) store.HouseholdMember {

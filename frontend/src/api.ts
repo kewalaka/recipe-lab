@@ -161,7 +161,10 @@ async function requestJSON<T>(input: string, init?: RequestInit): Promise<T> {
 export async function createRecipe(payload: CreateRecipePayload): Promise<Recipe> {
   return requestJSON<Recipe>('/api/recipes', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'fetch',
+    },
     body: JSON.stringify(payload),
   });
 }
@@ -173,7 +176,10 @@ export async function getRecipe(id: string): Promise<Recipe> {
 export async function updateRecipe(id: string, payload: UpdateRecipePayload): Promise<Recipe> {
   return requestJSON<Recipe>(`/api/recipes/${encodeURIComponent(id)}`, {
     method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'fetch',
+    },
     body: JSON.stringify(payload),
   });
 }
@@ -187,7 +193,10 @@ export async function updateRecipeVersion(
     `/api/recipes/${encodeURIComponent(recipeId)}/versions/${encodeURIComponent(versionId)}`,
     {
       method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'fetch',
+      },
       body: JSON.stringify(payload),
     }
   );
@@ -198,6 +207,9 @@ export async function uploadRecipeImage(id: string, file: File): Promise<Recipe>
   form.append('image', file);
   return requestJSON<Recipe>(`/api/recipes/${encodeURIComponent(id)}/image`, {
     method: 'POST',
+    headers: {
+      'X-Requested-With': 'fetch',
+    },
     body: form,
   });
 }
@@ -205,6 +217,9 @@ export async function uploadRecipeImage(id: string, file: File): Promise<Recipe>
 export async function deleteRecipeImage(id: string): Promise<void> {
   await request(`/api/recipes/${encodeURIComponent(id)}/image`, {
     method: 'DELETE',
+    headers: {
+      'X-Requested-With': 'fetch',
+    },
   });
 }
 
