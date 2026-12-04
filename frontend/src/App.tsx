@@ -20,6 +20,7 @@ import {
   SourceKind,
 } from './api';
 import { LibraryView } from './components/LibraryView';
+import { MealsAndIdeasView } from './components/MealsAndIdeasView';
 import { QuickImportView } from './components/QuickImportView';
 import { SettingsView } from './components/SettingsView';
 import { ProfileView } from './components/ProfileView';
@@ -677,12 +678,13 @@ export function App() {
         )}
 
         {tab === 'meals' && (
-          <section className="bg-white rounded-2xl p-8 ring-1 ring-stone-200/80 space-y-2">
-            <h1 className="text-2xl font-semibold tracking-tight">Meals & Ideas</h1>
-            <p className="text-sm text-stone-500">
-              Upcoming planned meals, Cook Next shortlist, and meal ideas will appear here.
-            </p>
-          </section>
+          <MealsAndIdeasView
+            onSelectRecipe={(id) => {
+              setRecipeId(id);
+              window.history.pushState({}, '', `/recipes/${encodeURIComponent(id)}`);
+              setTab('detail');
+            }}
+          />
         )}
 
         {tab === 'lab' && (

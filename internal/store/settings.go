@@ -110,7 +110,7 @@ type ExportedRecipe struct {
 	Versions      []RecipeVersion `json:"versions"`
 }
 
-type MealEntry struct {
+type ExportedMealEntry struct {
 	ID        string  `json:"id"`
 	MealDate  string  `json:"meal_date"`
 	RecipeID  string  `json:"recipe_id"`
@@ -124,13 +124,13 @@ type MealEntry struct {
 }
 
 type BackupExport struct {
-	ExportedAt     string           `json:"exported_at"`
-	InstanceConfig InstanceSettings `json:"instance_config"`
-	Tags           []string         `json:"tags"`
-	Recipes        []ExportedRecipe `json:"recipes"`
-	RecipeVersions []RecipeVersion  `json:"recipe_versions"`
-	Sources        []RecipeSource   `json:"sources"`
-	MealEntries    []MealEntry      `json:"meal_entries"`
+	ExportedAt     string              `json:"exported_at"`
+	InstanceConfig InstanceSettings    `json:"instance_config"`
+	Tags           []string            `json:"tags"`
+	Recipes        []ExportedRecipe    `json:"recipes"`
+	RecipeVersions []RecipeVersion     `json:"recipe_versions"`
+	Sources        []RecipeSource      `json:"sources"`
+	MealEntries    []ExportedMealEntry `json:"meal_entries"`
 }
 
 func (s *Store) ExportBackup(ctx context.Context) (BackupExport, error) {
@@ -340,9 +340,9 @@ func (s *Store) ExportBackup(ctx context.Context) (BackupExport, error) {
 		return BackupExport{}, fmt.Errorf("export meal_entries: %w", err)
 	}
 	defer func() { _ = mRows.Close() }()
-	mealEntries := []MealEntry{}
+	mealEntries := []ExportedMealEntry{}
 	for mRows.Next() {
-		var m MealEntry
+		var m ExportedMealEntry
 		var cookedBy sql.NullString
 		if err := mRows.Scan(
 			&m.ID, &m.MealDate, &m.RecipeID, &m.VersionID, &m.Status, &m.Notes,

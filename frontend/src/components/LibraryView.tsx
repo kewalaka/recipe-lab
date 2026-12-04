@@ -266,6 +266,8 @@ export function LibraryView({ onSelectRecipe, onNewRecipe }: LibraryViewProps) {
           >
             {debouncedQuery !== '' && <option value="relevance">Relevance</option>}
             <option value="recently_added">Recently added</option>
+            <option value="recently_cooked">Recently cooked</option>
+            <option value="least_recently_cooked">Least recently cooked</option>
             <option value="az">A–Z</option>
           </select>
         </div>

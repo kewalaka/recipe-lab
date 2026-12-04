@@ -201,9 +201,12 @@ Lists **Recipes** in the **Library** with optional status filtering, multi-tag A
   - `untried`: non-**Retired** **Recipes** with `is_tried = false`.
   - `tried`: non-**Retired** **Recipes** with `is_tried = true`.
   - `retired`: **Retired** **Recipes** (`is_retired = 1`).
+- `in_cook_next` (optional): `true`/`1` or `false`/`0` to filter by **Cook Next** shortlist status (`in_cook_next`).
 - `tag` (optional, repeatable or comma-separated): flat lowercase tag filter. Multiple tags are combined with **AND** logic (e.g. `?tag=italian&tag=pasta`).
 - `sort` (optional):
   - `recently_added` (default when `q` is empty): newest `created_at` first with `A–Z` title tie-breaker.
+  - `recently_cooked`: most recently cooked (`MAX(meal_entries.date)` where `status = 'cooked'` descending, never-cooked **Recipes** last, `A–Z` title tie-breaker).
+  - `least_recently_cooked`: least recently cooked (never-cooked **Recipes** first, then oldest `MAX(meal_entries.date)` where `status = 'cooked'` ascending, `A–Z` title tie-breaker).
   - `az`: alphabetical by title (`A–Z`).
   - When `q` is non-empty and `sort` is omitted, results are ordered by weighted FTS5 BM25 ranking (`title: 10.0`, `tags: 6.0`, non-archived `ingredients: 4.0`, `sources: 3.0`, non-archived `notes: 2.0`, **Meal Entry** `cook_notes: 1.5`).
 - `q` (optional): live search query with prefix matching on the final token across title, tags, non-archived ingredients, **Sources**, non-archived notes, and **Meal Entry** cook notes. Excludes **Retired** **Recipes** unless `status=retired`, and always excludes **History** (`archived` **Recipe Versions**).
@@ -533,6 +536,137 @@ Fetches a recipe URL (via an SSRF-safe HTTP client blocking loopback, RFC 1918 p
 ```
 
 **Errors**: `400` on missing/invalid input or SSRF-blocked URL, `401` when unauthenticated, `422` when upstream URL fetch or AI extraction fails.
+
+## Meals & Ideas
+
+### `GET /api/meals`
+
+Lists **Meal Entries** with optional `upcoming` filter (`status = 'planned'` and `meal_date >= today` in `instance_config.timezone`), `status` filter, `recipe_id` filter, and text filtering (`q` across linked **Recipe** title, cook `notes`, and `cooked_by` display name or email). Also returns `today` (`YYYY-MM-DD`) evaluated in the household timezone (`instance_config.timezone`, defaulting to `Pacific/Auckland`).
+
+When `upcoming=1` (or `upcoming=true`), entries are ordered chronologically (`meal_date ASC, created_at ASC`). Otherwise entries are ordered newest-first (`meal_date DESC, created_at DESC`).
+
+**Query parameters**
+
+- `upcoming` (optional): `1` or `true` to return **Upcoming Planned** entries (`status = 'planned'` and `meal_date >= today` in `instance_config.timezone`).
+- `status` (optional): `planned`, `cooked`, or `skipped`.
+- `recipe_id` (optional): filter entries linked to a specific **Recipe** ID.
+- `q` (optional): case-insensitive substring filter across **Recipe** title, `notes`, and `cooked_by` name/email.
+
+**Response (`200 OK`)**
+
+```json
+{
+  "today": "2026-06-10",
+  "meals": [
+    {
+      "id": "uuid",
+      "meal_date": "2026-06-10",
+      "recipe_id": "uuid",
+      "recipe_title": "Sourdough Focaccia",
+      "hero_image_key": null,
+      "version_id": "uuid",
+      "version_role": "active",
+      "version_name": "",
+      "status": "planned",
+      "notes": "Serve with soup",
+      "cooked_by": null,
+      "cooked_by_name": "",
+      "created_by": "stu@example.com",
+      "created_at": "2026-06-10T00:00:00Z",
+      "updated_at": "2026-06-10T00:00:00Z"
+    }
+  ]
+}
+```
+
+**Errors**: `400` on invalid `upcoming` or `status`, `401` when unauthenticated.
+
+### `POST /api/meals`
+
+Creates a **Meal Entry** linked to a **Recipe** (`recipe_id`) on a calendar `meal_date` (`YYYY-MM-DD`).
+- If `version_id` is omitted, defaults to the **Recipe**'s **Active** **Recipe Version** (`role = 'active'`).
+- When `status` is `"cooked"`, atomically sets `recipes.is_tried = 1` and `recipes.in_cook_next = 0`, defaults `cooked_by` to the authenticated household member when `cooked_by` is omitted (an explicit `"cooked_by": null` preserves `null`), and re-indexes `recipes_fts` (including `meal_entries.notes` in `cook_notes`) inside the same SQLite write transaction.
+
+**Request body (`application/json`)**
+
+```json
+{
+  "meal_date": "2026-06-10",
+  "recipe_id": "uuid",
+  "version_id": "uuid",
+  "status": "planned",
+  "notes": "Double the garlic"
+}
+```
+
+**Response (`201 Created`)**: Full **Meal Entry** JSON object.
+
+**Errors**: `400` on missing/invalid `meal_date` (`YYYY-MM-DD`), missing `recipe_id`, invalid `status`, or invalid `version_id`; `401` when unauthenticated; `404` when `recipe_id` does not exist.
+
+### `PATCH /api/meals/{id}`
+
+Partially updates a **Meal Entry** (`meal_date`, `version_id`, `status`, `notes`, `cooked_by`).
+- Transitioning `status` into `"cooked"` (`prevStatus != "cooked"`) atomically marks the linked **Recipe** as **Tried** (`is_tried = 1`), clears **Cook Next** (`in_cook_next = 0`), and defaults `cooked_by` to the authenticated household member when `cooked_by` is omitted and not already set.
+- Editing an already-`"cooked"` entry (for example updating `notes` or `meal_date`) does not re-clear **Cook Next** or overwrite `cooked_by`. Supplying `"cooked_by": null` explicitly clears `cooked_by` to `null`. Every update re-indexes `recipes_fts` in the same SQLite transaction.
+
+**Request body (`application/json`)**
+
+```json
+{
+  "status": "cooked",
+  "notes": "Crisped nicely at 230C"
+}
+```
+
+**Response (`200 OK`)**: Updated **Meal Entry** JSON object.
+
+**Errors**: `400` on invalid `meal_date`, `version_id`, or `status`; `401` when unauthenticated; `404 { "error": "meal entry not found" }` if not found.
+
+### `DELETE /api/meals/{id}`
+
+Deletes a **Meal Entry** and transactionally re-indexes the linked **Recipe** in `recipes_fts`. Returns `204 No Content`.
+
+**Errors**: `401` when unauthenticated, `404 { "error": "meal entry not found" }` if not found.
+
+### `GET /api/ideas`
+
+Returns up to 3 random active (`is_retired = 0`) **Recipes** for the **Ideas** card on **Meals & Ideas**, automatically excluding any **Recipe** already in **Cook Next** (`in_cook_next = 1`) or scheduled in **Upcoming Planned** (`status = 'planned'` with `meal_date >= today` in `instance_config.timezone`).
+
+**Query parameters**
+
+- `scope` (optional, default `all`):
+  - `all`: all eligible non-**Retired** **Recipes**.
+  - `untried`: eligible non-**Retired** **Recipes** with `is_tried = false`.
+  - `favourites`: eligible non-**Retired** **Recipes** with `is_favourite = true`.
+
+**Response (`200 OK`)**
+
+```json
+{
+  "ideas": [
+    {
+      "id": "uuid",
+      "title": "Chickpea Tikka Masala",
+      "description": "",
+      "hero_image_key": null,
+      "is_favourite": true,
+      "is_retired": false,
+      "is_tried": true,
+      "in_cook_next": false,
+      "created_by": "stu@example.com",
+      "created_at": "2026-01-01T00:00:00Z",
+      "updated_at": "2026-01-01T00:00:00Z",
+      "tags": ["indian", "weeknight"],
+      "servings": 4,
+      "servings_unit": "",
+      "prep_time_min": null,
+      "cook_time_min": null
+    }
+  ]
+}
+```
+
+**Errors**: `400` on invalid `scope`, `401` when unauthenticated.
 
 ## Tags
 
