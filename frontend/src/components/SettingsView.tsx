@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useState } from 'react';
+import { FormEvent, useEffect, useRef, useState } from 'react';
 import { Check, Download, LogOut } from 'lucide-react';
 import {
   downloadBackupExport,
@@ -26,9 +26,10 @@ const COMMON_TIMEZONES = [
 interface SettingsViewProps {
   settings: InstanceSettings | null;
   onSettingsChange: (next: InstanceSettings) => void;
+  onSignedOut: () => void;
 }
 
-export function SettingsView({ settings, onSettingsChange }: SettingsViewProps) {
+export function SettingsView({ settings, onSettingsChange, onSignedOut }: SettingsViewProps) {
   const [cookbookTitle, setCookbookTitle] = useState(settings?.cookbook_title ?? '');
   const [timezone, setTimezone] = useState(settings?.timezone ?? '');
   const [loading, setLoading] = useState(!settings);
@@ -40,7 +41,8 @@ export function SettingsView({ settings, onSettingsChange }: SettingsViewProps) 
   const [exportError, setExportError] = useState<string | null>(null);
 
   const [signingOut, setSigningOut] = useState(false);
-  const [signedOut, setSignedOut] = useState(false);
+  const onSettingsChangeRef = useRef(onSettingsChange);
+  onSettingsChangeRef.current = onSettingsChange;
 
   useEffect(() => {
     if (settings) {
@@ -56,7 +58,7 @@ export function SettingsView({ settings, onSettingsChange }: SettingsViewProps) 
         if (!cancelled) {
           setCookbookTitle(loaded.cookbook_title);
           setTimezone(loaded.timezone);
-          onSettingsChange(loaded);
+          onSettingsChangeRef.current(loaded);
           setLoading(false);
         }
       })
@@ -69,7 +71,7 @@ export function SettingsView({ settings, onSettingsChange }: SettingsViewProps) 
     return () => {
       cancelled = true;
     };
-  }, [settings, onSettingsChange]);
+  }, [settings]);
 
   const handleSave = async (e: FormEvent) => {
     e.preventDefault();
@@ -109,7 +111,7 @@ export function SettingsView({ settings, onSettingsChange }: SettingsViewProps) 
     setError(null);
     try {
       await logout();
-      setSignedOut(true);
+      onSignedOut();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Could not sign out');
     } finally {
@@ -254,9 +256,7 @@ export function SettingsView({ settings, onSettingsChange }: SettingsViewProps) 
             <div>
               <h2 className="text-base font-semibold text-stone-900">Session</h2>
               <p className="text-sm text-stone-500 mt-0.5">
-                {signedOut
-                  ? 'Session cookie cleared. Sign in again with Google when ready.'
-                  : 'Sign out of this tablet or browser session.'}
+                Sign out of this tablet or browser session.
               </p>
             </div>
             <button

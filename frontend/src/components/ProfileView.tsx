@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useState } from 'react';
+import { FormEvent, useEffect, useRef, useState } from 'react';
 import { Check } from 'lucide-react';
 import { getMe, HouseholdMember, updateProfile } from '../api';
 
@@ -15,6 +15,8 @@ export function ProfileView({ member, onMemberChange }: ProfileViewProps) {
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const onMemberChangeRef = useRef(onMemberChange);
+  onMemberChangeRef.current = onMemberChange;
 
   useEffect(() => {
     if (member) {
@@ -32,7 +34,7 @@ export function ProfileView({ member, onMemberChange }: ProfileViewProps) {
           setDisplayName(loaded.display_name);
           setWakeLockDefault(loaded.wake_lock_default);
           setEmail(loaded.email);
-          onMemberChange(loaded);
+          onMemberChangeRef.current(loaded);
           setLoading(false);
         }
       })
@@ -45,7 +47,7 @@ export function ProfileView({ member, onMemberChange }: ProfileViewProps) {
     return () => {
       cancelled = true;
     };
-  }, [member, onMemberChange]);
+  }, [member]);
 
   const handleSave = async (e: FormEvent) => {
     e.preventDefault();

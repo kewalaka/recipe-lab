@@ -72,6 +72,7 @@ export function App() {
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [instanceSettings, setInstanceSettings] = useState<InstanceSettings | null>(null);
   const [currentMember, setCurrentMember] = useState<HouseholdMember | null>(null);
+  const [signedOut, setSignedOut] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -208,6 +209,25 @@ export function App() {
       setSubmitting(false);
     }
   };
+
+  if (signedOut) {
+    return (
+      <div className="min-h-screen bg-[#FAF7F2] text-stone-900 flex items-center justify-center px-6">
+        <div className="max-w-md w-full bg-white rounded-2xl p-8 ring-1 ring-stone-200/80 text-center space-y-4">
+          <h1 className="text-xl font-semibold tracking-tight text-stone-900">Signed out</h1>
+          <p className="text-sm text-stone-500">
+            Your session has ended and cached household member data has been cleared.
+          </p>
+          <a
+            href="/api/auth/login"
+            className="inline-flex items-center justify-center rounded-full bg-stone-900 px-5 py-2.5 text-sm font-medium text-white hover:bg-stone-800 transition-colors"
+          >
+            Sign in with Google
+          </a>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-[#FAF7F2] text-stone-900 pb-28">
@@ -690,14 +710,20 @@ export function App() {
         {tab === 'settings' && (
           <SettingsView
             settings={instanceSettings}
-            onSettingsChange={(next) => setInstanceSettings(next)}
+            onSettingsChange={setInstanceSettings}
+            onSignedOut={() => {
+              setCurrentMember(null);
+              setInstanceSettings(null);
+              setRecipe(null);
+              setSignedOut(true);
+            }}
           />
         )}
 
         {tab === 'profile' && (
           <ProfileView
             member={currentMember}
-            onMemberChange={(next) => setCurrentMember(next)}
+            onMemberChange={setCurrentMember}
           />
         )}
       </main>

@@ -8,6 +8,17 @@ test('Settings and Profile update instance config, member preferences, and trigg
   const suffix = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
   const recipeTitle = `Exported Rosemary Focaccia ${suffix}`;
 
+  // Explicitly seed starting member preferences and instance settings so CI retries start from a known baseline.
+  const seedProfileRes = await request.patch('/api/me/profile', {
+    data: { display_name: 'Stu', wake_lock_default: true },
+  });
+  expect(seedProfileRes.ok()).toBeTruthy();
+
+  const seedSettingsRes = await request.patch('/api/settings', {
+    data: { cookbook_title: 'Recipe Lab', timezone: 'Pacific/Auckland' },
+  });
+  expect(seedSettingsRes.ok()).toBeTruthy();
+
   const createRes = await request.post('/api/recipes', {
     data: {
       title: recipeTitle,
