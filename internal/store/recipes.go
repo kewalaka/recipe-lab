@@ -28,6 +28,7 @@ type Step struct {
 
 type RecipeSource struct {
 	ID           string `json:"id"`
+	RecipeID     string `json:"recipe_id,omitempty"`
 	Kind         string `json:"kind"`
 	Label        string `json:"label"`
 	URL          string `json:"url"`

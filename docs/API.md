@@ -62,6 +62,119 @@ Returns the currently authenticated household member.
 
 **Errors**: `401` when unauthenticated.
 
+### `PATCH /api/me/profile`
+
+Updates the signed-in household member's personal profile (`display_name` and/or **Cook Mode** `wake_lock_default`) in `household_members`.
+
+**Request body (`application/json`)**
+
+```json
+{
+  "display_name": "Stuart Mace",
+  "wake_lock_default": false
+}
+```
+
+- `display_name` (optional): trimmed non-empty string.
+- `wake_lock_default` (optional): boolean default for the **Cook Mode** Screen Wake Lock toggle.
+
+**Response (`200 OK`)**: Full updated household member JSON (same shape as `GET /api/me`).
+
+**Errors**: `400` on invalid JSON or empty `display_name`, `401` when unauthenticated, `403` on cookie CSRF failure.
+
+## Settings & Backup Export
+
+### `GET /api/settings`
+
+Returns the household `instance_config` singleton (`cookbook_title` and IANA `timezone`).
+
+**Response (`200 OK`)**
+
+```json
+{
+  "cookbook_title": "Recipe Lab",
+  "timezone": "Pacific/Auckland",
+  "updated_at": "2026-01-01T00:00:00Z"
+}
+```
+
+**Errors**: `401` when unauthenticated.
+
+### `PATCH /api/settings`
+
+Partially updates the household `instance_config` (`cookbook_title` and/or `timezone`). Validates `timezone` as a real IANA timezone identifier via `time.LoadLocation` before saving.
+
+**Request body (`application/json`)**
+
+```json
+{
+  "cookbook_title": "The Mace Kitchen",
+  "timezone": "Australia/Sydney"
+}
+```
+
+- `cookbook_title` (optional): trimmed non-empty string.
+- `timezone` (optional): valid IANA timezone identifier (e.g. `Pacific/Auckland`, `Australia/Sydney`, `UTC`; rejects empty or `Local`).
+
+**Response (`200 OK`)**: Full updated settings JSON (same shape as `GET /api/settings`).
+
+**Errors**: `400` on invalid JSON, empty `cookbook_title`, or invalid IANA `timezone`, `401` when unauthenticated, `403` on cookie CSRF failure.
+
+### `GET /api/export`
+
+Returns a portable, indented JSON backup (`Content-Disposition: attachment; filename="recipe-lab-backup-YYYY-MM-DD.json"`) containing `instance_config`, active `tags`, all **Recipes** (each with its tags, **Sources**, **Active** version, and all **Recipe Versions**), plus top-level `recipe_versions`, `sources`, and `meal_entries`.
+
+**Response (`200 OK`)**
+
+```json
+{
+  "exported_at": "2026-03-05T18:00:00Z",
+  "instance_config": {
+    "cookbook_title": "Recipe Lab",
+    "timezone": "Pacific/Auckland",
+    "updated_at": "2026-01-01T00:00:00Z"
+  },
+  "tags": ["baking", "italian"],
+  "recipes": [
+    {
+      "id": "uuid",
+      "title": "Sourdough Focaccia",
+      "description": "Overnight high-hydration tray bake",
+      "hero_image_key": null,
+      "is_favourite": false,
+      "is_retired": false,
+      "is_tried": false,
+      "in_cook_next": false,
+      "created_by": "stu@example.com",
+      "created_at": "2026-01-01T00:00:00Z",
+      "updated_at": "2026-01-01T00:00:00Z",
+      "tags": ["baking", "italian"],
+      "sources": [],
+      "active_version": { "...": "..." },
+      "versions": [{ "...": "..." }]
+    }
+  ],
+  "recipe_versions": [{ "...": "..." }],
+  "sources": [{ "...": "..." }],
+  "meal_entries": [
+    {
+      "id": "uuid",
+      "meal_date": "2026-03-05",
+      "recipe_id": "uuid",
+      "version_id": "uuid",
+      "status": "cooked",
+      "notes": "Turned out great",
+      "cooked_by": "stu@example.com",
+      "created_by": "stu@example.com",
+      "created_at": "2026-03-05T18:00:00Z",
+      "updated_at": "2026-03-05T18:00:00Z"
+    }
+  ]
+}
+```
+
+**Errors**: `401` when unauthenticated.
+
 ## Health
 
 ### `GET /healthz`
