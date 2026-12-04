@@ -13,7 +13,19 @@ import (
 )
 
 type Store struct {
-	db *sql.DB
+	db      *sql.DB
+	nowFunc func() time.Time
+}
+
+func (s *Store) SetNowFunc(fn func() time.Time) {
+	s.nowFunc = fn
+}
+
+func (s *Store) now() time.Time {
+	if s.nowFunc != nil {
+		return s.nowFunc()
+	}
+	return time.Now()
 }
 
 func Open(dbPath string) (*Store, error) {

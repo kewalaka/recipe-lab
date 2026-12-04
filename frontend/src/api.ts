@@ -79,7 +79,49 @@ export interface RecipeSummary {
 }
 
 export type LibraryStatus = 'all' | 'favourites' | 'untried' | 'tried' | 'retired';
-export type LibrarySort = 'recently_added' | 'az';
+export type LibrarySort =
+  | 'recently_added'
+  | 'az'
+  | 'recently_cooked'
+  | 'least_recently_cooked';
+
+export type MealStatus = 'planned' | 'cooked' | 'skipped';
+export type IdeasScope = 'all' | 'untried' | 'favourites';
+
+export interface MealEntry {
+  id: string;
+  meal_date: string;
+  recipe_id: string;
+  recipe_title: string;
+  hero_image_key: string | null;
+  version_id: string;
+  version_role: string;
+  version_name: string;
+  status: MealStatus;
+  notes: string;
+  cooked_by: string | null;
+  cooked_by_name: string;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateMealPayload {
+  meal_date: string;
+  recipe_id: string;
+  version_id?: string;
+  status?: MealStatus;
+  notes?: string;
+  cooked_by?: string | null;
+}
+
+export interface PatchMealPayload {
+  meal_date?: string;
+  version_id?: string;
+  status?: MealStatus;
+  notes?: string;
+  cooked_by?: string | null;
+}
 
 export interface TagCount {
   name: string;
@@ -109,6 +151,7 @@ export interface PatchRecipePayload {
   is_favourite?: boolean;
   is_retired?: boolean;
   is_tried?: boolean;
+  in_cook_next?: boolean;
   tags?: string[];
 }
 
@@ -253,6 +296,7 @@ export function recipeImageUrl(id: string, key: string): string {
 
 export async function listRecipes(params: {
   status?: LibraryStatus;
+  in_cook_next?: boolean;
   tags?: string[];
   sort?: LibrarySort;
   q?: string;
@@ -260,6 +304,9 @@ export async function listRecipes(params: {
   const sp = new URLSearchParams();
   if (params.status && params.status !== 'all') {
     sp.set('status', params.status);
+  }
+  if (params.in_cook_next !== undefined) {
+    sp.set('in_cook_next', params.in_cook_next ? 'true' : 'false');
   }
   if (params.tags) {
     for (const tag of params.tags) {
@@ -283,6 +330,81 @@ export async function listRecipes(params: {
 
 export async function listTags(): Promise<TagsResponse> {
   return requestJSON<TagsResponse>('/api/tags');
+}
+
+export async function listMeals(params: {
+  status?: MealStatus;
+  upcoming?: boolean;
+  q?: string;
+  recipe_id?: string;
+}): Promise<{ meals: MealEntry[]; today: string }> {
+  const sp = new URLSearchParams();
+  if (params.status) sp.set('status', params.status);
+  if (params.upcoming) sp.set('upcoming', '1');
+  if (params.q && params.q.trim() !== '') sp.set('q', params.q.trim());
+  if (params.recipe_id) sp.set('recipe_id', params.recipe_id);
+  const qs = sp.toString();
+  const res = await fetch(`/api/meals${qs ? `?${qs}` : ''}`);
+  if (!res.ok) {
+    throw new Error(await parseError(res));
+  }
+  return (await res.json()) as { meals: MealEntry[]; today: string };
+}
+
+export async function createMeal(payload: CreateMealPayload): Promise<MealEntry> {
+  const res = await fetch('/api/meals', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'fetch',
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res));
+  }
+  return (await res.json()) as MealEntry;
+}
+
+export async function updateMeal(id: string, patch: PatchMealPayload): Promise<MealEntry> {
+  const res = await fetch(`/api/meals/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'fetch',
+    },
+    body: JSON.stringify(patch),
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res));
+  }
+  return (await res.json()) as MealEntry;
+}
+
+export async function deleteMeal(id: string): Promise<void> {
+  const res = await fetch(`/api/meals/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    headers: {
+      'X-Requested-With': 'fetch',
+    },
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res));
+  }
+}
+
+export async function listIdeas(params?: {
+  scope?: IdeasScope;
+}): Promise<RecipeSummary[]> {
+  const sp = new URLSearchParams();
+  if (params?.scope) sp.set('scope', params.scope);
+  const qs = sp.toString();
+  const res = await fetch(`/api/ideas${qs ? `?${qs}` : ''}`);
+  if (!res.ok) {
+    throw new Error(await parseError(res));
+  }
+  const data = (await res.json()) as { ideas: RecipeSummary[] };
+  return data.ideas;
 }
 
 export async function getMe(): Promise<HouseholdMember> {
