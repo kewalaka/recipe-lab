@@ -353,20 +353,102 @@ Returns a **Recipe** by ID with its **Active** **Recipe Version**, **Sources**, 
 
 ### `PATCH /api/recipes/{id}`
 
-Partially updates **Recipe** status flags (`is_favourite`, `is_retired`, `is_tried`) and/or replaces its `tags`. Tags are normalized to lowercase/trimmed (single-word or hyphenated, deduplicated), unused tags (0 recipes) are pruned automatically inside the write transaction, and `recipes_fts` is updated transactionally.
+Partially updates a **Recipe**'s metadata, flat lowercase `tags`, **Sources**, and status flags (`is_favourite`, `is_tried`, `is_retired`, `in_cook_next`), and transactionally reindexes `recipes_fts`. Unused tags (0 recipes) are pruned automatically inside the write transaction.
 
-**Request body (`application/json`)**
+**Request body (`application/json`)** — all fields optional:
 
 ```json
 {
-  "tags": ["italian", "weeknight"],
-  "is_favourite": true
+  "title": "Rosemary Sourdough Focaccia",
+  "description": "Crisp olive-oil tray bake",
+  "tags": ["italian", "baking"],
+  "is_favourite": true,
+  "is_tried": true,
+  "is_retired": false,
+  "in_cook_next": true,
+  "sources": [
+    {
+      "kind": "url",
+      "label": "Kenji's Focaccia",
+      "url": "https://example.com/focaccia"
+    }
+  ]
 }
 ```
 
+- When `title` is supplied, it must be non-empty.
+- When `tags` is supplied, tags are normalized to lowercase hyphenated strings, deduplicated, and replace the Recipe's current tags.
+- When `sources` is supplied, each entry requires `kind` (`url`, `wayback`, `book`, `person`) and non-empty `label`, and replaces the Recipe's current Sources in order.
+
 **Response (`200 OK`)**: Full updated **Recipe** JSON (same shape as `GET /api/recipes/{id}`).
 
-**Errors**: `400` on invalid JSON, `401` when unauthenticated, `404 { "error": "recipe not found" }` if not found.
+**Errors**: `400` on invalid JSON or validation failure, `401` when unauthenticated, `404 { "error": "recipe not found" }` if not found.
+
+### `PATCH /api/recipes/{id}/versions/{vid}`
+
+Edits an editable **Recipe Version** (`active`, `variant`, or `experiment`) in place without creating **History** entries, and transactionally reindexes `recipes_fts`.
+
+**Request body (`application/json`)** — all fields optional:
+
+```json
+{
+  "servings": 10,
+  "servings_unit": "slices",
+  "prep_time_min": 35,
+  "cook_time_min": 25,
+  "ingredients": [
+    {
+      "group": "Dough",
+      "qty": 550,
+      "unit": "g",
+      "item": "strong bread flour"
+    }
+  ],
+  "steps": [
+    {
+      "text": "Mix, bulk ferment overnight, dimple with olive oil, and bake."
+    }
+  ],
+  "notes": "Add flaky sea salt and rosemary before baking."
+}
+```
+
+- `prep_time_min` and `cook_time_min` may be set to `null` to clear the stored time.
+- `servings`, `prep_time_min`, and `cook_time_min` must not be negative.
+
+**Response (`200 OK`)**: Updated **Recipe Version** JSON.
+
+**Errors**: `400` on invalid JSON or validation failure, `401` when unauthenticated, `404 { "error": "recipe version not found" }` if not found, `409 { "error": "archived recipe versions cannot be edited" }` when targeting an immutable `archived` version.
+
+### `POST /api/recipes/{id}/image`
+
+Uploads or replaces a **Recipe**'s optional single hero photo.
+
+- **Request**: `multipart/form-data` with file field `image`, accepting JPEG, PNG, or WebP up to 10 MB.
+- Normalizes JPEG EXIF orientation, resizes images wider than `1600px` down to `1600px` preserving aspect ratio, encodes as JPEG, and stores in Azure Blob Storage (`AZURE_STORAGE_ACCOUNT` / `AZURE_IMAGES_CONTAINER`) in production or `LOCAL_IMAGES_DIR` in local dev.
+
+**Response (`200 OK`)**: Full updated **Recipe** JSON with `hero_image_key` populated.
+
+**Errors**: `400` on missing, corrupt, or unsupported image, `401` when unauthenticated, `404` if recipe not found, `413` if upload exceeds 10 MB.
+
+### `GET /api/recipes/{id}/image`
+
+Serves the **Recipe**'s hero photo to authenticated household members.
+
+**Response (`200 OK`)**:
+- `Content-Type: image/jpeg`
+- `Cache-Control: private, max-age=86400`
+- Raw JPEG bytes.
+
+**Errors**: `401` when unauthenticated, `404` if recipe or hero photo is not found.
+
+### `DELETE /api/recipes/{id}/image`
+
+Removes the **Recipe**'s hero photo and clears `hero_image_key`.
+
+**Response (`204 No Content`)**
+
+**Errors**: `401` when unauthenticated, `404 { "error": "recipe not found" }` if recipe not found.
 
 ## Tags
 

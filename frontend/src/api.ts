@@ -112,6 +112,29 @@ export interface PatchRecipePayload {
   tags?: string[];
 }
 
+export interface UpdateRecipePayload {
+  title?: string;
+  description?: string;
+  is_favourite?: boolean;
+  is_retired?: boolean;
+  is_tried?: boolean;
+  in_cook_next?: boolean;
+  tags?: string[];
+  sources?: Array<{ kind: SourceKind; label: string; url: string; canonical_url?: string }>;
+}
+
+export interface UpdateRecipeVersionPayload {
+  name?: string;
+  servings?: number;
+  servings_unit?: string;
+  prep_time_min?: number | null;
+  cook_time_min?: number | null;
+  ingredients?: Ingredient[];
+  steps?: Step[];
+  notes?: string;
+  what_changed?: string;
+}
+
 export interface HouseholdMember {
   email: string;
   display_name: string;
@@ -146,8 +169,21 @@ async function parseError(res: Response): Promise<string> {
   return `Request failed (${res.status})`;
 }
 
+async function request(input: string, init?: RequestInit): Promise<Response> {
+  const res = await fetch(input, init);
+  if (!res.ok) {
+    throw new Error(await parseError(res));
+  }
+  return res;
+}
+
+async function requestJSON<T>(input: string, init?: RequestInit): Promise<T> {
+  const res = await request(input, init);
+  return (await res.json()) as T;
+}
+
 export async function createRecipe(payload: CreateRecipePayload): Promise<Recipe> {
-  const res = await fetch('/api/recipes', {
+  return requestJSON<Recipe>('/api/recipes', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -155,18 +191,64 @@ export async function createRecipe(payload: CreateRecipePayload): Promise<Recipe
     },
     body: JSON.stringify(payload),
   });
-  if (!res.ok) {
-    throw new Error(await parseError(res));
-  }
-  return (await res.json()) as Recipe;
 }
 
 export async function getRecipe(id: string): Promise<Recipe> {
-  const res = await fetch(`/api/recipes/${encodeURIComponent(id)}`);
-  if (!res.ok) {
-    throw new Error(await parseError(res));
-  }
-  return (await res.json()) as Recipe;
+  return requestJSON<Recipe>(`/api/recipes/${encodeURIComponent(id)}`);
+}
+
+export async function updateRecipe(id: string, payload: UpdateRecipePayload): Promise<Recipe> {
+  return requestJSON<Recipe>(`/api/recipes/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'fetch',
+    },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateRecipeVersion(
+  recipeId: string,
+  versionId: string,
+  payload: UpdateRecipeVersionPayload
+): Promise<RecipeVersion> {
+  return requestJSON<RecipeVersion>(
+    `/api/recipes/${encodeURIComponent(recipeId)}/versions/${encodeURIComponent(versionId)}`,
+    {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'fetch',
+      },
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function uploadRecipeImage(id: string, file: File): Promise<Recipe> {
+  const form = new FormData();
+  form.append('image', file);
+  return requestJSON<Recipe>(`/api/recipes/${encodeURIComponent(id)}/image`, {
+    method: 'POST',
+    headers: {
+      'X-Requested-With': 'fetch',
+    },
+    body: form,
+  });
+}
+
+export async function deleteRecipeImage(id: string): Promise<void> {
+  await request(`/api/recipes/${encodeURIComponent(id)}/image`, {
+    method: 'DELETE',
+    headers: {
+      'X-Requested-With': 'fetch',
+    },
+  });
+}
+
+export function recipeImageUrl(id: string, key: string): string {
+  return `/api/recipes/${encodeURIComponent(id)}/image?v=${encodeURIComponent(key)}`;
 }
 
 export async function listRecipes(params: {
@@ -199,27 +281,8 @@ export async function listRecipes(params: {
   return data.recipes;
 }
 
-export async function updateRecipe(id: string, patch: PatchRecipePayload): Promise<Recipe> {
-  const res = await fetch(`/api/recipes/${encodeURIComponent(id)}`, {
-    method: 'PATCH',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Requested-With': 'fetch',
-    },
-    body: JSON.stringify(patch),
-  });
-  if (!res.ok) {
-    throw new Error(await parseError(res));
-  }
-  return (await res.json()) as Recipe;
-}
-
 export async function listTags(): Promise<TagsResponse> {
-  const res = await fetch('/api/tags');
-  if (!res.ok) {
-    throw new Error(await parseError(res));
-  }
-  return (await res.json()) as TagsResponse;
+  return requestJSON<TagsResponse>('/api/tags');
 }
 
 export async function getMe(): Promise<HouseholdMember> {
