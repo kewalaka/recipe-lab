@@ -342,15 +342,15 @@ export async function downloadBackupExport(): Promise<void> {
   const filename = match ? match[1] : 'recipe-lab-backup.json';
 
   const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
   try {
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = filename;
-    document.body.appendChild(link);
     link.click();
-    link.remove();
   } finally {
-    URL.revokeObjectURL(url);
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 40_000);
   }
 }
 

@@ -85,6 +85,7 @@ func (s *Server) handleExportBackup(w http.ResponseWriter, r *http.Request) {
 
 	dateStr := s.now().UTC().Format("2006-01-02")
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Disposition", `attachment; filename="recipe-lab-backup-`+dateStr+`.json"`)
 	w.WriteHeader(http.StatusOK)
 	enc := json.NewEncoder(w)

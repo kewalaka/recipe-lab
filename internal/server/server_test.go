@@ -1316,6 +1316,9 @@ func TestSettingsProfileAndExportSeam(t *testing.T) {
 	if cd := exportRec.Header().Get("Content-Disposition"); !bytes.Contains([]byte(cd), []byte("attachment; filename=\"recipe-lab-backup-")) {
 		t.Fatalf("expected attachment Content-Disposition header, got %q", cd)
 	}
+	if cc := exportRec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("expected Cache-Control 'no-store' on /api/export, got %q", cc)
+	}
 
 	var backup store.BackupExport
 	if err := json.Unmarshal(exportRec.Body.Bytes(), &backup); err != nil {
