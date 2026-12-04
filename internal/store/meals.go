@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -11,6 +12,25 @@ import (
 
 	"github.com/google/uuid"
 )
+
+type OptionalString struct {
+	Set   bool
+	Value *string
+}
+
+func (o *OptionalString) UnmarshalJSON(data []byte) error {
+	o.Set = true
+	if strings.TrimSpace(string(data)) == "null" {
+		o.Value = nil
+		return nil
+	}
+	var v string
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	o.Value = &v
+	return nil
+}
 
 type MealEntry struct {
 	ID            string  `json:"id"`
@@ -36,7 +56,7 @@ type CreateMealEntryInput struct {
 	VersionID string
 	Status    string
 	Notes     string
-	CookedBy  *string
+	CookedBy  OptionalString
 	CreatedBy string
 }
 
@@ -45,7 +65,7 @@ type UpdateMealEntryInput struct {
 	VersionID  *string
 	Status     *string
 	Notes      *string
-	CookedBy   *string
+	CookedBy   OptionalString
 	ActingUser string
 }
 
@@ -154,16 +174,14 @@ func (s *Store) CreateMealEntry(ctx context.Context, in CreateMealEntryInput) (M
 	}
 
 	var cookedBy sql.NullString
-	if status == "cooked" {
-		who := strings.TrimSpace(in.CreatedBy)
-		if in.CookedBy != nil && strings.TrimSpace(*in.CookedBy) != "" {
-			who = strings.TrimSpace(*in.CookedBy)
+	if in.CookedBy.Set {
+		if in.CookedBy.Value != nil && strings.TrimSpace(*in.CookedBy.Value) != "" {
+			cookedBy = sql.NullString{String: strings.ToLower(strings.TrimSpace(*in.CookedBy.Value)), Valid: true}
 		}
-		if who != "" {
+	} else if status == "cooked" {
+		if who := strings.TrimSpace(in.CreatedBy); who != "" {
 			cookedBy = sql.NullString{String: strings.ToLower(who), Valid: true}
 		}
-	} else if in.CookedBy != nil && strings.TrimSpace(*in.CookedBy) != "" {
-		cookedBy = sql.NullString{String: strings.ToLower(strings.TrimSpace(*in.CookedBy)), Valid: true}
 	}
 
 	now := s.now().UTC().Format(time.RFC3339)
@@ -258,16 +276,17 @@ func (s *Store) UpdateMealEntry(ctx context.Context, id string, in UpdateMealEnt
 		notes = strings.TrimSpace(*in.Notes)
 	}
 
-	if in.CookedBy != nil {
-		trimmed := strings.ToLower(strings.TrimSpace(*in.CookedBy))
-		if trimmed == "" {
-			cookedBy = sql.NullString{}
+	transitionedToCooked := status == "cooked" && prevStatus != "cooked"
+
+	if in.CookedBy.Set {
+		if in.CookedBy.Value != nil && strings.TrimSpace(*in.CookedBy.Value) != "" {
+			cookedBy = sql.NullString{String: strings.ToLower(strings.TrimSpace(*in.CookedBy.Value)), Valid: true}
 		} else {
-			cookedBy = sql.NullString{String: trimmed, Valid: true}
+			cookedBy = sql.NullString{}
 		}
-	} else if status == "cooked" && !cookedBy.Valid && strings.TrimSpace(in.ActingUser) != "" {
+	} else if transitionedToCooked && !cookedBy.Valid && strings.TrimSpace(in.ActingUser) != "" {
 		cookedBy = sql.NullString{String: strings.ToLower(strings.TrimSpace(in.ActingUser)), Valid: true}
-	} else if status == "planned" && in.CookedBy == nil && prevStatus != "planned" {
+	} else if status == "planned" && prevStatus != "planned" {
 		cookedBy = sql.NullString{}
 	}
 
@@ -280,7 +299,7 @@ func (s *Store) UpdateMealEntry(ctx context.Context, id string, in UpdateMealEnt
 		return MealEntry{}, fmt.Errorf("update meal entry: %w", err)
 	}
 
-	if status == "cooked" {
+	if transitionedToCooked {
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE recipes
 			SET is_tried = 1, in_cook_next = 0, updated_at = ?

@@ -9,9 +9,20 @@ import {
   User,
   UtensilsCrossed,
 } from 'lucide-react';
-import { createRecipe, getRecipe, Recipe, SourceKind } from './api';
+import {
+  createRecipe,
+  getMe,
+  getRecipe,
+  getSettings,
+  HouseholdMember,
+  InstanceSettings,
+  Recipe,
+  SourceKind,
+} from './api';
 import { LibraryView } from './components/LibraryView';
 import { MealsAndIdeasView } from './components/MealsAndIdeasView';
+import { SettingsView } from './components/SettingsView';
+import { ProfileView } from './components/ProfileView';
 import { RecipeDetail } from './RecipeDetail';
 
 type Tab = 'meals' | 'library' | 'lab' | 'import' | 'new' | 'detail' | 'settings' | 'profile';
@@ -60,6 +71,30 @@ export function App() {
   ]);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [instanceSettings, setInstanceSettings] = useState<InstanceSettings | null>(null);
+  const [currentMember, setCurrentMember] = useState<HouseholdMember | null>(null);
+  const [signedOut, setSignedOut] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    getSettings()
+      .then((loaded) => {
+        if (!cancelled) setInstanceSettings(loaded);
+      })
+      .catch(() => {
+        // Non-fatal: header falls back to default title.
+      });
+    getMe()
+      .then((loaded) => {
+        if (!cancelled) setCurrentMember(loaded);
+      })
+      .catch(() => {
+        // Non-fatal: profile loads on demand.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     const onPopState = () => {
@@ -176,6 +211,25 @@ export function App() {
     }
   };
 
+  if (signedOut) {
+    return (
+      <div className="min-h-screen bg-[#FAF7F2] text-stone-900 flex items-center justify-center px-6">
+        <div className="max-w-md w-full bg-white rounded-2xl p-8 ring-1 ring-stone-200/80 text-center space-y-4">
+          <h1 className="text-xl font-semibold tracking-tight text-stone-900">Signed out</h1>
+          <p className="text-sm text-stone-500">
+            Your session has ended and cached household member data has been cleared.
+          </p>
+          <a
+            href="/api/auth/login"
+            className="inline-flex items-center justify-center rounded-full bg-stone-900 px-5 py-2.5 text-sm font-medium text-white hover:bg-stone-800 transition-colors"
+          >
+            Sign in with Google
+          </a>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen bg-[#FAF7F2] text-stone-900 pb-28">
       {/* Top Bar */}
@@ -185,7 +239,9 @@ export function App() {
           onClick={() => navigateTab('library')}
           className="text-left cursor-pointer"
         >
-          <span className="text-lg font-semibold tracking-tight text-stone-900">Recipe Lab</span>
+          <span className="text-lg font-semibold tracking-tight text-stone-900">
+            {instanceSettings?.cookbook_title ?? 'Recipe Lab'}
+          </span>
         </button>
         <div className="flex items-center gap-2">
           <button
@@ -654,21 +710,23 @@ export function App() {
         )}
 
         {tab === 'settings' && (
-          <section className="bg-white rounded-2xl p-8 ring-1 ring-stone-200/80 space-y-2">
-            <h1 className="text-2xl font-semibold tracking-tight">Settings</h1>
-            <p className="text-sm text-stone-500">
-              Cookbook title, household timezone, and JSON export will appear here.
-            </p>
-          </section>
+          <SettingsView
+            settings={instanceSettings}
+            onSettingsChange={setInstanceSettings}
+            onSignedOut={() => {
+              setCurrentMember(null);
+              setInstanceSettings(null);
+              setRecipe(null);
+              setSignedOut(true);
+            }}
+          />
         )}
 
         {tab === 'profile' && (
-          <section className="bg-white rounded-2xl p-8 ring-1 ring-stone-200/80 space-y-2">
-            <h1 className="text-2xl font-semibold tracking-tight">Profile</h1>
-            <p className="text-sm text-stone-500">
-              Display name and Cook Mode wake-lock defaults will appear here.
-            </p>
-          </section>
+          <ProfileView
+            member={currentMember}
+            onMemberChange={setCurrentMember}
+          />
         )}
       </main>
 

@@ -1,4 +1,4 @@
-import { FormEvent, useCallback, useEffect, useState } from 'react';
+import { FormEvent, useCallback, useEffect, useRef, useState } from 'react';
 import {
   Calendar,
   Check,
@@ -67,16 +67,28 @@ export function MealsAndIdeasView({ onSelectRecipe }: MealsAndIdeasViewProps) {
   const [debouncedHistoryQuery, setDebouncedHistoryQuery] = useState('');
   const [loadingHistory, setLoadingHistory] = useState(false);
 
+  // Request-generation guards and per-recipe in-flight plan guards
+  const homeReqIdRef = useRef(0);
+  const ideasReqIdRef = useRef(0);
+  const historyReqIdRef = useRef(0);
+  const planningInFlightRef = useRef<Set<string>>(new Set());
+  const [planningRecipeIds, setPlanningRecipeIds] = useState<Record<string, boolean>>({});
+
   const loadIdeasOnly = useCallback(
     async (scope: IdeasScope) => {
+      const reqId = ++ideasReqIdRef.current;
       setShufflingIdeas(true);
       try {
         const nextIdeas = await listIdeas({ scope });
+        if (reqId !== ideasReqIdRef.current) return;
         setIdeas(nextIdeas);
       } catch (err: unknown) {
+        if (reqId !== ideasReqIdRef.current) return;
         setError(err instanceof Error ? err.message : 'Could not load ideas');
       } finally {
-        setShufflingIdeas(false);
+        if (reqId === ideasReqIdRef.current) {
+          setShufflingIdeas(false);
+        }
       }
     },
     []
@@ -84,6 +96,9 @@ export function MealsAndIdeasView({ onSelectRecipe }: MealsAndIdeasViewProps) {
 
   const loadHomeData = useCallback(
     async (scope: IdeasScope) => {
+      const homeReqId = ++homeReqIdRef.current;
+      const ideasReqId = ++ideasReqIdRef.current;
+      setShufflingIdeas(false);
       setLoadingHome(true);
       setError(null);
       try {
@@ -94,17 +109,24 @@ export function MealsAndIdeasView({ onSelectRecipe }: MealsAndIdeasViewProps) {
           listRecipes({ status: 'all', sort: 'az' }),
         ]);
 
+        if (homeReqId !== homeReqIdRef.current) return;
+
         setTodayDate(upcomingRes.today);
         setPlanDate((cur) => cur || upcomingRes.today);
         setUpcomingMeals(upcomingRes.meals);
         setCookNextRecipes(cookNextRes);
-        setIdeas(ideasRes);
+        if (ideasReqId === ideasReqIdRef.current) {
+          setIdeas(ideasRes);
+        }
         setAllRecipes(activeRecipesRes);
         setPlanRecipeId((cur) => cur || (activeRecipesRes[0]?.id ?? ''));
       } catch (err: unknown) {
+        if (homeReqId !== homeReqIdRef.current) return;
         setError(err instanceof Error ? err.message : 'Could not load Meals & Ideas');
       } finally {
-        setLoadingHome(false);
+        if (homeReqId === homeReqIdRef.current) {
+          setLoadingHome(false);
+        }
       }
     },
     []
@@ -123,15 +145,20 @@ export function MealsAndIdeasView({ onSelectRecipe }: MealsAndIdeasViewProps) {
   }, [historyQuery]);
 
   const loadHistoryData = useCallback(async (q: string) => {
+    const reqId = ++historyReqIdRef.current;
     setLoadingHistory(true);
     setError(null);
     try {
       const res = await listMeals({ status: 'cooked', q });
+      if (reqId !== historyReqIdRef.current) return;
       setHistoryMeals(res.meals);
     } catch (err: unknown) {
+      if (reqId !== historyReqIdRef.current) return;
       setError(err instanceof Error ? err.message : 'Could not load meal history');
     } finally {
-      setLoadingHistory(false);
+      if (reqId === historyReqIdRef.current) {
+        setLoadingHistory(false);
+      }
     }
   }, []);
 
@@ -186,6 +213,9 @@ export function MealsAndIdeasView({ onSelectRecipe }: MealsAndIdeasViewProps) {
   };
 
   const handleQuickPlanFromCookNext = async (recipe: RecipeSummary) => {
+    if (planningInFlightRef.current.has(recipe.id)) return;
+    planningInFlightRef.current.add(recipe.id);
+    setPlanningRecipeIds((prev) => ({ ...prev, [recipe.id]: true }));
     setError(null);
     try {
       await createMeal({
@@ -197,6 +227,13 @@ export function MealsAndIdeasView({ onSelectRecipe }: MealsAndIdeasViewProps) {
       await loadHomeData(ideasScope);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Could not plan recipe');
+    } finally {
+      planningInFlightRef.current.delete(recipe.id);
+      setPlanningRecipeIds((prev) => {
+        const next = { ...prev };
+        delete next[recipe.id];
+        return next;
+      });
     }
   };
 
@@ -612,8 +649,9 @@ export function MealsAndIdeasView({ onSelectRecipe }: MealsAndIdeasViewProps) {
                           <button
                             type="button"
                             aria-label={`Plan ${r.title}`}
+                            disabled={Boolean(planningRecipeIds[r.id])}
                             onClick={() => handleQuickPlanFromCookNext(r)}
-                            className="text-xs font-semibold text-stone-800 bg-white px-2.5 py-1 rounded-lg ring-1 ring-stone-200 hover:bg-stone-100 cursor-pointer"
+                            className="text-xs font-semibold text-stone-800 bg-white px-2.5 py-1 rounded-lg ring-1 ring-stone-200 hover:bg-stone-100 disabled:opacity-50 cursor-pointer"
                           >
                             Plan
                           </button>

@@ -10,20 +10,20 @@ import (
 )
 
 type createMealRequest struct {
-	MealDate  string  `json:"meal_date"`
-	RecipeID  string  `json:"recipe_id"`
-	VersionID string  `json:"version_id"`
-	Status    string  `json:"status"`
-	Notes     string  `json:"notes"`
-	CookedBy  *string `json:"cooked_by"`
+	MealDate  string               `json:"meal_date"`
+	RecipeID  string               `json:"recipe_id"`
+	VersionID string               `json:"version_id"`
+	Status    string               `json:"status"`
+	Notes     string               `json:"notes"`
+	CookedBy  store.OptionalString `json:"cooked_by"`
 }
 
 type patchMealRequest struct {
-	MealDate  *string `json:"meal_date"`
-	VersionID *string `json:"version_id"`
-	Status    *string `json:"status"`
-	Notes     *string `json:"notes"`
-	CookedBy  *string `json:"cooked_by"`
+	MealDate  *string              `json:"meal_date"`
+	VersionID *string              `json:"version_id"`
+	Status    *string              `json:"status"`
+	Notes     *string              `json:"notes"`
+	CookedBy  store.OptionalString `json:"cooked_by"`
 }
 
 func (s *Server) handleListMeals(w http.ResponseWriter, r *http.Request) {

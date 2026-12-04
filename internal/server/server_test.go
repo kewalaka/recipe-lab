@@ -1159,3 +1159,194 @@ func TestWeightedFTS5SearchPrefixAndExclusions(t *testing.T) {
 		t.Fatalf("punctuation-only query should behave as empty query (all non-retired = 7), got %d: %v", len(got), got)
 	}
 }
+
+func TestSettingsProfileAndExportSeam(t *testing.T) {
+	s := newTestStore(t, "stu@example.com", "pete@example.com")
+	srv, err := server.New(s, server.Config{
+		AppEnv:        "dev",
+		PublicBaseURL: "http://localhost:8080",
+		SessionSecret: "session-signing-secret-32-bytes!",
+		DevUserEmail:  "stu@example.com",
+	}, nil)
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+
+	// 1. GET /api/settings returns seeded defaults.
+	getSettingsRec := httptest.NewRecorder()
+	srv.ServeHTTP(getSettingsRec, httptest.NewRequest(http.MethodGet, "/api/settings", nil))
+	if getSettingsRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/settings failed (%d): %s", getSettingsRec.Code, getSettingsRec.Body.String())
+	}
+	var initialSettings store.InstanceSettings
+	if err := json.Unmarshal(getSettingsRec.Body.Bytes(), &initialSettings); err != nil {
+		t.Fatalf("decode initial settings: %v", err)
+	}
+	if initialSettings.CookbookTitle != "Recipe Lab" || initialSettings.Timezone != "Pacific/Auckland" {
+		t.Fatalf("unexpected initial settings: %+v", initialSettings)
+	}
+
+	// 2. PATCH /api/settings rejects empty cookbook_title or invalid IANA timezone with 400.
+	badTitleRec := httptest.NewRecorder()
+	srv.ServeHTTP(badTitleRec, httptest.NewRequest(http.MethodPatch, "/api/settings", bytes.NewBufferString(`{"cookbook_title":"   "}`)))
+	if badTitleRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for empty cookbook_title, got %d: %s", badTitleRec.Code, badTitleRec.Body.String())
+	}
+
+	for _, badTZ := range []string{"", "Not/A_Timezone", "Local", "GMT+99"} {
+		badTZRec := httptest.NewRecorder()
+		body, _ := json.Marshal(map[string]string{"timezone": badTZ})
+		srv.ServeHTTP(badTZRec, httptest.NewRequest(http.MethodPatch, "/api/settings", bytes.NewBuffer(body)))
+		if badTZRec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for invalid timezone %q, got %d: %s", badTZ, badTZRec.Code, badTZRec.Body.String())
+		}
+	}
+
+	// 3. PATCH /api/settings updates cookbook_title and IANA timezone.
+	patchSettingsRec := httptest.NewRecorder()
+	srv.ServeHTTP(patchSettingsRec, httptest.NewRequest(http.MethodPatch, "/api/settings", bytes.NewBufferString(`{
+		"cookbook_title": "The Mace Kitchen",
+		"timezone": "Australia/Sydney"
+	}`)))
+	if patchSettingsRec.Code != http.StatusOK {
+		t.Fatalf("PATCH /api/settings failed (%d): %s", patchSettingsRec.Code, patchSettingsRec.Body.String())
+	}
+	var updatedSettings store.InstanceSettings
+	if err := json.Unmarshal(patchSettingsRec.Body.Bytes(), &updatedSettings); err != nil {
+		t.Fatalf("decode updated settings: %v", err)
+	}
+	if updatedSettings.CookbookTitle != "The Mace Kitchen" || updatedSettings.Timezone != "Australia/Sydney" {
+		t.Fatalf("unexpected updated settings: %+v", updatedSettings)
+	}
+
+	// 4. PATCH /api/me/profile validates display_name and updates signed-in member's profile.
+	badProfileRec := httptest.NewRecorder()
+	srv.ServeHTTP(badProfileRec, httptest.NewRequest(http.MethodPatch, "/api/me/profile", bytes.NewBufferString(`{"display_name":"  "}`)))
+	if badProfileRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for empty display_name, got %d: %s", badProfileRec.Code, badProfileRec.Body.String())
+	}
+
+	patchProfileRec := httptest.NewRecorder()
+	srv.ServeHTTP(patchProfileRec, httptest.NewRequest(http.MethodPatch, "/api/me/profile", bytes.NewBufferString(`{
+		"display_name": "Stuart Mace",
+		"wake_lock_default": false
+	}`)))
+	if patchProfileRec.Code != http.StatusOK {
+		t.Fatalf("PATCH /api/me/profile failed (%d): %s", patchProfileRec.Code, patchProfileRec.Body.String())
+	}
+	var updatedProfile store.HouseholdMember
+	if err := json.Unmarshal(patchProfileRec.Body.Bytes(), &updatedProfile); err != nil {
+		t.Fatalf("decode updated profile: %v", err)
+	}
+	if updatedProfile.Email != "stu@example.com" || updatedProfile.DisplayName != "Stuart Mace" || updatedProfile.WakeLockDefault {
+		t.Fatalf("unexpected updated profile: %+v", updatedProfile)
+	}
+
+	// Verify GET /api/me reflects the updated profile and other members are untouched.
+	meRec := httptest.NewRecorder()
+	srv.ServeHTTP(meRec, httptest.NewRequest(http.MethodGet, "/api/me", nil))
+	var me store.HouseholdMember
+	if err := json.Unmarshal(meRec.Body.Bytes(), &me); err != nil {
+		t.Fatalf("decode /api/me: %v", err)
+	}
+	if me.DisplayName != "Stuart Mace" || me.WakeLockDefault {
+		t.Fatalf("GET /api/me did not reflect profile update: %+v", me)
+	}
+	pete, err := s.GetHouseholdMember(context.Background(), "pete@example.com")
+	if err != nil || pete.DisplayName != "Pete" || !pete.WakeLockDefault {
+		t.Fatalf("expected pete untouched, got %+v (err=%v)", pete, err)
+	}
+
+	// 5. Seed recipes, versions (active, variant, experiment, archived), sources, tags, and meal entries, then verify GET /api/export completeness.
+	createRec := httptest.NewRecorder()
+	srv.ServeHTTP(createRec, httptest.NewRequest(http.MethodPost, "/api/recipes", bytes.NewBufferString(`{
+		"title": "Focaccia al Rosmarino",
+		"description": "Crispy tray bake",
+		"servings": 6,
+		"servings_unit": "pieces",
+		"prep_time_min": 20,
+		"cook_time_min": 25,
+		"ingredients": [{"group":"Dough","qty":500,"unit":"g","item":"bread flour","note":"strong"}],
+		"steps": [{"section":"Bake","text":"Bake until golden brown."}],
+		"notes": "Generous olive oil.",
+		"sources": [
+			{"kind":"url","label":"Serious Eats","url":"https://example.com/focaccia"},
+			{"kind":"book","label":"Salt Fat Acid Heat","url":""}
+		],
+		"tags": ["italian", "baking"]
+	}`)))
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("create recipe failed (%d): %s", createRec.Code, createRec.Body.String())
+	}
+	var createdRecipe store.Recipe
+	if err := json.Unmarshal(createRec.Body.Bytes(), &createdRecipe); err != nil {
+		t.Fatalf("decode created recipe: %v", err)
+	}
+
+	ctx := context.Background()
+	for _, role := range []string{"variant", "experiment", "archived"} {
+		_, err := s.DB().ExecContext(ctx, `
+			INSERT INTO recipe_versions (
+				id, recipe_id, role, name, servings, servings_unit, prep_time_min, cook_time_min,
+				ingredients_json, steps_json, notes, what_changed, parent_version_id,
+				created_by, created_at, updated_at
+			) VALUES (?, ?, ?, ?, 6, 'pieces', 15, 25, '[{"item":"rosemary"}]', '[{"text":"Test step"}]', ?, 'Adjusted hydration', ?, 'stu@example.com', '2026-03-02T00:00:00Z', '2026-03-02T00:00:00Z')
+		`, "ver-"+role, createdRecipe.ID, role, role+" name", role+" note", createdRecipe.ActiveVersion.ID)
+		if err != nil {
+			t.Fatalf("insert %s version: %v", role, err)
+		}
+	}
+
+	_, err = s.DB().ExecContext(ctx, `
+		INSERT INTO meal_entries (
+			id, meal_date, recipe_id, version_id, status, notes, cooked_by, created_by, created_at, updated_at
+		) VALUES
+			('meal-cooked', '2026-03-05', ?, ?, 'cooked', 'Turned out great', 'stu@example.com', 'stu@example.com', '2026-03-05T18:00:00Z', '2026-03-05T18:00:00Z'),
+			('meal-planned', '2026-03-10', ?, 'ver-experiment', 'planned', 'Try extra rosemary', NULL, 'stu@example.com', '2026-03-06T10:00:00Z', '2026-03-06T10:00:00Z')
+	`, createdRecipe.ID, createdRecipe.ActiveVersion.ID, createdRecipe.ID)
+	if err != nil {
+		t.Fatalf("insert meal entries: %v", err)
+	}
+
+	exportRec := httptest.NewRecorder()
+	srv.ServeHTTP(exportRec, httptest.NewRequest(http.MethodGet, "/api/export", nil))
+	if exportRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/export failed (%d): %s", exportRec.Code, exportRec.Body.String())
+	}
+	if cd := exportRec.Header().Get("Content-Disposition"); !bytes.Contains([]byte(cd), []byte("attachment; filename=\"recipe-lab-backup-")) {
+		t.Fatalf("expected attachment Content-Disposition header, got %q", cd)
+	}
+	if cc := exportRec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("expected Cache-Control 'no-store' on /api/export, got %q", cc)
+	}
+
+	var backup store.BackupExport
+	if err := json.Unmarshal(exportRec.Body.Bytes(), &backup); err != nil {
+		t.Fatalf("decode export backup: %v", err)
+	}
+	if backup.InstanceConfig.CookbookTitle != "The Mace Kitchen" || backup.InstanceConfig.Timezone != "Australia/Sydney" {
+		t.Fatalf("unexpected exported instance_config: %+v", backup.InstanceConfig)
+	}
+	if len(backup.Tags) != 2 || backup.Tags[0] != "baking" || backup.Tags[1] != "italian" {
+		t.Fatalf("unexpected exported tags: %v", backup.Tags)
+	}
+	if len(backup.Recipes) != 1 || backup.Recipes[0].Title != "Focaccia al Rosmarino" {
+		t.Fatalf("unexpected exported recipes: %+v", backup.Recipes)
+	}
+	if len(backup.Recipes[0].Versions) != 4 || len(backup.RecipeVersions) != 4 {
+		t.Fatalf("expected 4 exported recipe versions (active, variant, experiment, archived), got recipe.versions=%d top-level=%d", len(backup.Recipes[0].Versions), len(backup.RecipeVersions))
+	}
+	if len(backup.Recipes[0].Sources) != 2 || len(backup.Sources) != 2 {
+		t.Fatalf("expected 2 exported sources, got recipe.sources=%d top-level=%d", len(backup.Recipes[0].Sources), len(backup.Sources))
+	}
+	if len(backup.MealEntries) != 2 {
+		t.Fatalf("expected 2 exported meal entries, got %d: %+v", len(backup.MealEntries), backup.MealEntries)
+	}
+	if backup.MealEntries[0].ID != "meal-planned" || backup.MealEntries[0].CookedBy != nil {
+		t.Fatalf("expected planned meal entry with nil cooked_by first, got %+v", backup.MealEntries[0])
+	}
+	if backup.MealEntries[1].ID != "meal-cooked" || backup.MealEntries[1].CookedBy == nil || *backup.MealEntries[1].CookedBy != "stu@example.com" {
+		t.Fatalf("expected cooked meal entry with cooked_by=stu@example.com, got %+v", backup.MealEntries[1])
+	}
+}
+

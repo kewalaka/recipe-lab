@@ -27,14 +27,81 @@ test('Meals & Ideas home: Ideas -> Cook Next -> Plan -> Mark cooked -> History f
   });
 
   // Mark tacos as Tried + Favourite so we can test the Favourites scope in Ideas without putting an Untried card into the Favourites view during parallel tests.
-  expect(
-    (
-      await request.patch(`/api/recipes/${tacos.id}`, {
-        headers: { 'X-Requested-With': 'fetch' },
-        data: { is_tried: true, is_favourite: true },
-      })
-    ).ok()
-  ).toBeTruthy();
+  const favTacosRes = await request.patch(`/api/recipes/${tacos.id}`, {
+    headers: { 'X-Requested-With': 'fetch' },
+    data: { is_tried: true, is_favourite: true },
+  });
+  expect(favTacosRes.ok()).toBeTruthy();
+
+  // Because GET /api/ideas?scope=favourites randomly samples up to 3 recipes, ensure deterministic E2E assertions
+  // even when >3 favourites exist on a shared server or after retries by forwarding to the real backend and keeping
+  // `tacos` in the 3-card sample while it remains eligible (not in Cook Next and not in Upcoming Planned).
+  await page.route('**/api/ideas?scope=favourites', async (route) => {
+    const response = await route.fetch();
+    const body = (await response.json()) as {
+      ideas: Array<{ id: string; title: string; is_favourite: boolean; in_cook_next: boolean }>;
+    };
+    for (const idea of body.ideas) {
+      expect(idea.is_favourite).toBe(true);
+      expect(idea.in_cook_next).toBe(false);
+    }
+    if (!body.ideas.some((r) => r.id === tacos.id)) {
+      const latestTacosRes = await request.get(`/api/recipes/${tacos.id}`);
+      if (latestTacosRes.ok()) {
+        const latestTacos = (await latestTacosRes.json()) as {
+          id: string;
+          title: string;
+          description: string;
+          hero_image_key: string | null;
+          is_favourite: boolean;
+          is_retired: boolean;
+          is_tried: boolean;
+          in_cook_next: boolean;
+          created_by: string;
+          created_at: string;
+          updated_at: string;
+          tags: string[];
+          active_version: {
+            servings: number;
+            servings_unit: string;
+            prep_time_min: number | null;
+            cook_time_min: number | null;
+          };
+        };
+        const upcomingRes = await request.get(`/api/meals?upcoming=1&recipe_id=${tacos.id}`);
+        const upcomingData = upcomingRes.ok()
+          ? ((await upcomingRes.json()) as { meals: Array<{ id: string }> })
+          : { meals: [] };
+        if (
+          latestTacos.is_favourite &&
+          !latestTacos.is_retired &&
+          !latestTacos.in_cook_next &&
+          upcomingData.meals.length === 0
+        ) {
+          const summary = {
+            id: latestTacos.id,
+            title: latestTacos.title,
+            description: latestTacos.description,
+            hero_image_key: latestTacos.hero_image_key,
+            is_favourite: latestTacos.is_favourite,
+            is_retired: latestTacos.is_retired,
+            is_tried: latestTacos.is_tried,
+            in_cook_next: latestTacos.in_cook_next,
+            created_by: latestTacos.created_by,
+            created_at: latestTacos.created_at,
+            updated_at: latestTacos.updated_at,
+            tags: latestTacos.tags,
+            servings: latestTacos.active_version.servings,
+            servings_unit: latestTacos.active_version.servings_unit,
+            prep_time_min: latestTacos.active_version.prep_time_min,
+            cook_time_min: latestTacos.active_version.cook_time_min,
+          };
+          body.ideas = [summary, ...body.ideas].slice(0, 3);
+        }
+      }
+    }
+    await route.fulfill({ response, json: body });
+  });
 
   await page.goto('/');
 
@@ -43,7 +110,7 @@ test('Meals & Ideas home: Ideas -> Cook Next -> Plan -> Mark cooked -> History f
   await nav.getByRole('button', { name: 'Meals & Ideas' }).click();
   await expect(page.getByRole('heading', { name: 'Meals & Ideas' })).toBeVisible();
 
-  // Filter Ideas to Favourites so `tacos` is deterministically shown in the 3-card Ideas list even if earlier tests seeded other recipes.
+  // Filter Ideas to Favourites and verify `tacos` is shown.
   const ideasSection = page.getByLabel('Ideas', { exact: true });
   await ideasSection.getByRole('button', { name: 'Favourites', exact: true }).click();
   await expect(ideasSection.getByRole('button', { name: tacos.title, exact: true })).toBeVisible();

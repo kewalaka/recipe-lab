@@ -222,6 +222,92 @@ func TestMealsLifecycleSideEffectsTimezoneAndFTSReindex(t *testing.T) {
 			tacosAfterCook.IsTried, tacosAfterCook.InCookNext)
 	}
 
+	// 4b. Re-pinning a recipe to Cook Next and then editing an already-cooked Meal Entry's notes
+	// must NOT clear in_cook_next again or overwrite cooked_by, while still reindexing FTS5.
+	repinRec := httptest.NewRecorder()
+	srv.ServeHTTP(repinRec, httptest.NewRequest(http.MethodPatch, "/api/recipes/"+rTacos.ID, bytes.NewBufferString(`{"in_cook_next":true}`)))
+	if repinRec.Code != http.StatusOK {
+		t.Fatalf("re-pin tacos failed (%d): %s", repinRec.Code, repinRec.Body.String())
+	}
+
+	editCookedNotesRec := httptest.NewRecorder()
+	srv.ServeHTTP(editCookedNotesRec, httptest.NewRequest(http.MethodPatch, "/api/meals/"+cookedTacos.ID, bytes.NewBufferString(`{
+		"notes": "Added pickledhabanero and charredpineapple salsa"
+	}`)))
+	if editCookedNotesRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 editing already-cooked meal notes, got %d: %s", editCookedNotesRec.Code, editCookedNotesRec.Body.String())
+	}
+	var editedTacosMeal store.MealEntry
+	if err := json.Unmarshal(editCookedNotesRec.Body.Bytes(), &editedTacosMeal); err != nil {
+		t.Fatalf("decode edited tacos meal: %v", err)
+	}
+	if editedTacosMeal.CookedBy == nil || *editedTacosMeal.CookedBy != "pete@example.com" {
+		t.Fatalf("expected cooked_by to remain pete@example.com after notes edit, got %v", editedTacosMeal.CookedBy)
+	}
+	tacosAfterNoteEdit, err := s.GetRecipe(ctx, rTacos.ID)
+	if err != nil {
+		t.Fatalf("GetRecipe tacos after note edit: %v", err)
+	}
+	if !tacosAfterNoteEdit.InCookNext {
+		t.Fatalf("expected in_cook_next to stay true when editing an already-cooked meal entry")
+	}
+
+	// 4c. Explicit "cooked_by": null on PATCH clears cooked_by to NULL, and a subsequent notes-only PATCH preserves NULL.
+	clearCookedByRec := httptest.NewRecorder()
+	srv.ServeHTTP(clearCookedByRec, httptest.NewRequest(http.MethodPatch, "/api/meals/"+cookedTacos.ID, bytes.NewBufferString(`{
+		"cooked_by": null
+	}`)))
+	if clearCookedByRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 clearing cooked_by with null, got %d: %s", clearCookedByRec.Code, clearCookedByRec.Body.String())
+	}
+	var clearedTacosMeal store.MealEntry
+	if err := json.Unmarshal(clearCookedByRec.Body.Bytes(), &clearedTacosMeal); err != nil {
+		t.Fatalf("decode cleared tacos meal: %v", err)
+	}
+	if clearedTacosMeal.CookedBy != nil {
+		t.Fatalf("expected cooked_by to be nil after PATCH {\"cooked_by\": null}, got %v", *clearedTacosMeal.CookedBy)
+	}
+
+	notesAfterClearRec := httptest.NewRecorder()
+	srv.ServeHTTP(notesAfterClearRec, httptest.NewRequest(http.MethodPatch, "/api/meals/"+cookedTacos.ID, bytes.NewBufferString(`{
+		"notes": "Still unknown cook with charredpineapple"
+	}`)))
+	if notesAfterClearRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on notes PATCH after clearing cooked_by, got %d", notesAfterClearRec.Code)
+	}
+	var afterNotesTacosMeal store.MealEntry
+	if err := json.Unmarshal(notesAfterClearRec.Body.Bytes(), &afterNotesTacosMeal); err != nil {
+		t.Fatalf("decode meal after notes patch: %v", err)
+	}
+	if afterNotesTacosMeal.CookedBy != nil {
+		t.Fatalf("expected cooked_by to remain nil on notes-only PATCH of already-cooked entry, got %v", *afterNotesTacosMeal.CookedBy)
+	}
+
+	// Also verify POST with explicit "cooked_by": null on a cooked entry preserves NULL rather than defaulting to current user.
+	explicitNullPostRec := httptest.NewRecorder()
+	srv.ServeHTTP(explicitNullPostRec, httptest.NewRequest(http.MethodPost, "/api/meals", bytes.NewBufferString(`{
+		"meal_date": "2026-03-10",
+		"recipe_id": "`+rTacos.ID+`",
+		"status": "cooked",
+		"cooked_by": null
+	}`)))
+	if explicitNullPostRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 on POST with explicit null cooked_by, got %d: %s", explicitNullPostRec.Code, explicitNullPostRec.Body.String())
+	}
+	var explicitNullMeal store.MealEntry
+	if err := json.Unmarshal(explicitNullPostRec.Body.Bytes(), &explicitNullMeal); err != nil {
+		t.Fatalf("decode explicit null meal: %v", err)
+	}
+	if explicitNullMeal.CookedBy != nil {
+		t.Fatalf("expected POST with explicit cooked_by:null to preserve nil, got %v", *explicitNullMeal.CookedBy)
+	}
+	// Clean up explicitNullMeal so step 5's history count remains 2.
+	delNullRec := httptest.NewRecorder()
+	srv.ServeHTTP(delNullRec, httptest.NewRequest(http.MethodDelete, "/api/meals/"+explicitNullMeal.ID, nil))
+	if delNullRec.Code != http.StatusNoContent {
+		t.Fatalf("expected 204 deleting explicitNullMeal, got %d", delNullRec.Code)
+	}
+
 	// 5. Mark the second planned entry as skipped; History (status=cooked) must exclude skipped entries.
 	skipRec := httptest.NewRecorder()
 	srv.ServeHTTP(skipRec, httptest.NewRequest(http.MethodPatch, "/api/meals/"+plannedTacos.ID, bytes.NewBufferString(`{"status":"skipped"}`)))
