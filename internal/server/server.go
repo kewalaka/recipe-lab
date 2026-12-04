@@ -20,6 +20,10 @@ import (
 type Store interface {
 	Ping(ctx context.Context) error
 	GetHouseholdMember(ctx context.Context, email string) (store.HouseholdMember, error)
+	UpdateMemberProfile(ctx context.Context, email string, in store.UpdateProfileInput) (store.HouseholdMember, error)
+	GetSettings(ctx context.Context) (store.InstanceSettings, error)
+	UpdateSettings(ctx context.Context, in store.UpdateSettingsInput) (store.InstanceSettings, error)
+	ExportBackup(ctx context.Context) (store.BackupExport, error)
 	CreateRecipe(ctx context.Context, in store.CreateRecipeInput) (store.Recipe, error)
 	GetRecipe(ctx context.Context, id string) (store.Recipe, error)
 	ListRecipes(ctx context.Context, filter store.ListRecipesFilter) ([]store.RecipeSummary, error)
@@ -118,6 +122,10 @@ func (s *Server) registerRoutes() {
 
 	apiMux := http.NewServeMux()
 	apiMux.HandleFunc("GET /api/me", s.handleMe)
+	apiMux.HandleFunc("PATCH /api/me/profile", s.handlePatchProfile)
+	apiMux.HandleFunc("GET /api/settings", s.handleGetSettings)
+	apiMux.HandleFunc("PATCH /api/settings", s.handlePatchSettings)
+	apiMux.HandleFunc("GET /api/export", s.handleExportBackup)
 	apiMux.HandleFunc("GET /api/recipes", s.handleListRecipes)
 	apiMux.HandleFunc("POST /api/recipes", s.handleCreateRecipe)
 	apiMux.HandleFunc("GET /api/recipes/{id}", s.handleGetRecipe)

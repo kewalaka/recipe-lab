@@ -112,6 +112,30 @@ export interface PatchRecipePayload {
   tags?: string[];
 }
 
+export interface HouseholdMember {
+  email: string;
+  display_name: string;
+  wake_lock_default: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PatchProfilePayload {
+  display_name?: string;
+  wake_lock_default?: boolean;
+}
+
+export interface InstanceSettings {
+  cookbook_title: string;
+  timezone: string;
+  updated_at: string;
+}
+
+export interface PatchSettingsPayload {
+  cookbook_title?: string;
+  timezone?: string;
+}
+
 async function parseError(res: Response): Promise<string> {
   try {
     const body = (await res.json()) as { error?: string };
@@ -196,4 +220,85 @@ export async function listTags(): Promise<TagsResponse> {
     throw new Error(await parseError(res));
   }
   return (await res.json()) as TagsResponse;
+}
+
+export async function getMe(): Promise<HouseholdMember> {
+  const res = await fetch('/api/me');
+  if (!res.ok) {
+    throw new Error(await parseError(res));
+  }
+  return (await res.json()) as HouseholdMember;
+}
+
+export async function updateProfile(patch: PatchProfilePayload): Promise<HouseholdMember> {
+  const res = await fetch('/api/me/profile', {
+    method: 'PATCH',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'fetch',
+    },
+    body: JSON.stringify(patch),
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res));
+  }
+  return (await res.json()) as HouseholdMember;
+}
+
+export async function getSettings(): Promise<InstanceSettings> {
+  const res = await fetch('/api/settings');
+  if (!res.ok) {
+    throw new Error(await parseError(res));
+  }
+  return (await res.json()) as InstanceSettings;
+}
+
+export async function updateSettings(patch: PatchSettingsPayload): Promise<InstanceSettings> {
+  const res = await fetch('/api/settings', {
+    method: 'PATCH',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'fetch',
+    },
+    body: JSON.stringify(patch),
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res));
+  }
+  return (await res.json()) as InstanceSettings;
+}
+
+export async function downloadBackupExport(): Promise<void> {
+  const res = await fetch('/api/export');
+  if (!res.ok) {
+    throw new Error(await parseError(res));
+  }
+  const blob = await res.blob();
+  const disposition = res.headers.get('Content-Disposition') ?? '';
+  const match = disposition.match(/filename="([^"]+)"/);
+  const filename = match ? match[1] : 'recipe-lab-backup.json';
+
+  const url = URL.createObjectURL(blob);
+  try {
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+export async function logout(): Promise<void> {
+  const res = await fetch('/api/auth/logout', {
+    method: 'POST',
+    headers: {
+      'X-Requested-With': 'fetch',
+    },
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res));
+  }
 }

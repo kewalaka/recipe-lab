@@ -12,9 +12,21 @@ import {
   Users,
   UtensilsCrossed,
 } from 'lucide-react';
-import { createRecipe, getRecipe, Recipe, SourceKind, updateRecipe } from './api';
+import {
+  createRecipe,
+  getMe,
+  getRecipe,
+  getSettings,
+  HouseholdMember,
+  InstanceSettings,
+  Recipe,
+  SourceKind,
+  updateRecipe,
+} from './api';
 import { LibraryView } from './components/LibraryView';
 import { InlineTagEditor } from './components/InlineTagEditor';
+import { SettingsView } from './components/SettingsView';
+import { ProfileView } from './components/ProfileView';
 
 type Tab = 'meals' | 'library' | 'lab' | 'import' | 'new' | 'detail' | 'settings' | 'profile';
 
@@ -64,6 +76,29 @@ export function App() {
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [savingTags, setSavingTags] = useState(false);
   const [tagError, setTagError] = useState<string | null>(null);
+  const [instanceSettings, setInstanceSettings] = useState<InstanceSettings | null>(null);
+  const [currentMember, setCurrentMember] = useState<HouseholdMember | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    getSettings()
+      .then((loaded) => {
+        if (!cancelled) setInstanceSettings(loaded);
+      })
+      .catch(() => {
+        // Non-fatal: header falls back to default title.
+      });
+    getMe()
+      .then((loaded) => {
+        if (!cancelled) setCurrentMember(loaded);
+      })
+      .catch(() => {
+        // Non-fatal: profile loads on demand.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     const onPopState = () => {
@@ -189,7 +224,9 @@ export function App() {
           onClick={() => navigateTab('library')}
           className="text-left cursor-pointer"
         >
-          <span className="text-lg font-semibold tracking-tight text-stone-900">Recipe Lab</span>
+          <span className="text-lg font-semibold tracking-tight text-stone-900">
+            {instanceSettings?.cookbook_title ?? 'Recipe Lab'}
+          </span>
         </button>
         <div className="flex items-center gap-2">
           <button
@@ -804,21 +841,17 @@ export function App() {
         )}
 
         {tab === 'settings' && (
-          <section className="bg-white rounded-2xl p-8 ring-1 ring-stone-200/80 space-y-2">
-            <h1 className="text-2xl font-semibold tracking-tight">Settings</h1>
-            <p className="text-sm text-stone-500">
-              Cookbook title, household timezone, and JSON export will appear here.
-            </p>
-          </section>
+          <SettingsView
+            settings={instanceSettings}
+            onSettingsChange={(next) => setInstanceSettings(next)}
+          />
         )}
 
         {tab === 'profile' && (
-          <section className="bg-white rounded-2xl p-8 ring-1 ring-stone-200/80 space-y-2">
-            <h1 className="text-2xl font-semibold tracking-tight">Profile</h1>
-            <p className="text-sm text-stone-500">
-              Display name and Cook Mode wake-lock defaults will appear here.
-            </p>
-          </section>
+          <ProfileView
+            member={currentMember}
+            onMemberChange={(next) => setCurrentMember(next)}
+          />
         )}
       </main>
 
