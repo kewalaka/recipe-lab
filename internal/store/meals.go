@@ -96,6 +96,33 @@ func validMealStatus(status string) bool {
 	}
 }
 
+// resolveCookedByTx resolves an input cooked_by string (email or display name) to a canonical
+// lowercase email when it matches a household_member by email or display_name, or preserves the
+// trimmed name as-is so custom cook names display without losing capitalization.
+func resolveCookedByTx(ctx context.Context, tx *sql.Tx, raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	var memberEmail string
+	err := tx.QueryRowContext(ctx, `
+		SELECT email FROM household_members
+		WHERE email = LOWER(?) OR LOWER(display_name) = LOWER(?)
+		ORDER BY CASE WHEN email = LOWER(?) THEN 0 ELSE 1 END
+		LIMIT 1
+	`, trimmed, trimmed, trimmed).Scan(&memberEmail)
+	if err == nil {
+		return memberEmail, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return "", fmt.Errorf("resolve cooked_by: %w", err)
+	}
+	if strings.Contains(trimmed, "@") {
+		return strings.ToLower(trimmed), nil
+	}
+	return trimmed, nil
+}
+
 // InstanceToday returns the current calendar date ("YYYY-MM-DD") in instance_config.timezone
 // (defaulting to Pacific/Auckland).
 func (s *Store) InstanceToday(ctx context.Context) (string, error) {
@@ -176,7 +203,11 @@ func (s *Store) CreateMealEntry(ctx context.Context, in CreateMealEntryInput) (M
 	var cookedBy sql.NullString
 	if in.CookedBy.Set {
 		if in.CookedBy.Value != nil && strings.TrimSpace(*in.CookedBy.Value) != "" {
-			cookedBy = sql.NullString{String: strings.ToLower(strings.TrimSpace(*in.CookedBy.Value)), Valid: true}
+			resolved, err := resolveCookedByTx(ctx, tx, *in.CookedBy.Value)
+			if err != nil {
+				return MealEntry{}, err
+			}
+			cookedBy = sql.NullString{String: resolved, Valid: true}
 		}
 	} else if status == "cooked" {
 		if who := strings.TrimSpace(in.CreatedBy); who != "" {
@@ -280,7 +311,11 @@ func (s *Store) UpdateMealEntry(ctx context.Context, id string, in UpdateMealEnt
 
 	if in.CookedBy.Set {
 		if in.CookedBy.Value != nil && strings.TrimSpace(*in.CookedBy.Value) != "" {
-			cookedBy = sql.NullString{String: strings.ToLower(strings.TrimSpace(*in.CookedBy.Value)), Valid: true}
+			resolved, err := resolveCookedByTx(ctx, tx, *in.CookedBy.Value)
+			if err != nil {
+				return MealEntry{}, err
+			}
+			cookedBy = sql.NullString{String: resolved, Valid: true}
 		} else {
 			cookedBy = sql.NullString{}
 		}

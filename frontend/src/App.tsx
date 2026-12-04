@@ -16,16 +16,18 @@ import {
   getSettings,
   HouseholdMember,
   InstanceSettings,
+  MealEntry,
   Recipe,
   SourceKind,
 } from './api';
+import { CookModeView } from './components/CookModeView';
 import { LibraryView } from './components/LibraryView';
 import { MealsAndIdeasView } from './components/MealsAndIdeasView';
 import { SettingsView } from './components/SettingsView';
 import { ProfileView } from './components/ProfileView';
 import { RecipeDetail } from './RecipeDetail';
 
-type Tab = 'meals' | 'library' | 'lab' | 'import' | 'new' | 'detail' | 'settings' | 'profile';
+type Tab = 'meals' | 'library' | 'lab' | 'import' | 'new' | 'detail' | 'cook' | 'settings' | 'profile';
 
 interface IngredientDraft {
   qty: string;
@@ -53,6 +55,9 @@ export function App() {
   const [recipe, setRecipe] = useState<Recipe | null>(null);
   const [loadingRecipe, setLoadingRecipe] = useState<boolean>(Boolean(initialRecipeId));
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [selectedVersionId, setSelectedVersionId] = useState<string | null>(null);
+  const [cookPlannedMeal, setCookPlannedMeal] = useState<MealEntry | null>(null);
+  const [cookOriginTab, setCookOriginTab] = useState<'detail' | 'meals'>('detail');
 
   // New Recipe form state
   const [title, setTitle] = useState('');
@@ -230,6 +235,66 @@ export function App() {
     );
   }
 
+  if (tab === 'cook') {
+    return (
+      <div className="min-h-screen bg-[#FAF7F2] text-stone-900">
+        {loadingRecipe || !recipe ? (
+          <div className="max-w-5xl mx-auto px-6 py-12">
+            {loadError ? (
+              <div
+                role="alert"
+                className="bg-red-50 rounded-2xl p-6 border border-red-200 text-sm text-red-800 space-y-3"
+              >
+                <p>{loadError}</p>
+                <button
+                  type="button"
+                  onClick={() => navigateTab(cookOriginTab)}
+                  className="px-4 py-2 rounded-full bg-stone-900 text-white text-xs font-semibold cursor-pointer"
+                >
+                  Back
+                </button>
+              </div>
+            ) : (
+              <div className="bg-white rounded-2xl p-8 ring-1 ring-stone-200/80 text-sm text-stone-500">
+                Loading Cook Mode...
+              </div>
+            )}
+          </div>
+        ) : (
+          <CookModeView
+            key={`${recipe.id}:${selectedVersionId ?? recipe.active_version.id}`}
+            recipe={recipe}
+            versionId={selectedVersionId}
+            plannedMeal={cookPlannedMeal}
+            currentMember={currentMember}
+            onExit={() => {
+              setCookPlannedMeal(null);
+              if (cookOriginTab === 'meals') {
+                navigateTab('meals');
+              } else {
+                setTab('detail');
+              }
+            }}
+            onCookLogged={async () => {
+              setCookPlannedMeal(null);
+              try {
+                const refreshed = await getRecipe(recipe.id);
+                setRecipe(refreshed);
+              } catch {
+                // Non-fatal: keep existing recipe state.
+              }
+              if (cookOriginTab === 'meals') {
+                navigateTab('meals');
+              } else {
+                setTab('detail');
+              }
+            }}
+          />
+        )}
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen bg-[#FAF7F2] text-stone-900 pb-28">
       {/* Top Bar */}
@@ -275,6 +340,8 @@ export function App() {
         {tab === 'library' && (
           <LibraryView
             onSelectRecipe={(id) => {
+              setSelectedVersionId(null);
+              setCookPlannedMeal(null);
               setRecipeId(id);
               window.history.pushState({}, '', `/recipes/${encodeURIComponent(id)}`);
               setTab('detail');
@@ -662,6 +729,14 @@ export function App() {
               <RecipeDetail
                 key={recipe.id}
                 recipe={recipe}
+                selectedVersionId={selectedVersionId}
+                onSelectVersion={(vid) => setSelectedVersionId(vid)}
+                onStartCook={(vid) => {
+                  setSelectedVersionId(vid);
+                  setCookPlannedMeal(null);
+                  setCookOriginTab('detail');
+                  setTab('cook');
+                }}
                 onRecipeChange={(targetId, updater) =>
                   setRecipe((prev) => (prev && prev.id === targetId ? updater(prev) : prev))
                 }
@@ -673,9 +748,23 @@ export function App() {
         {tab === 'meals' && (
           <MealsAndIdeasView
             onSelectRecipe={(id) => {
+              setSelectedVersionId(null);
+              setCookPlannedMeal(null);
               setRecipeId(id);
               window.history.pushState({}, '', `/recipes/${encodeURIComponent(id)}`);
               setTab('detail');
+            }}
+            onStartCookMeal={(meal) => {
+              setSelectedVersionId(meal.version_id);
+              setCookPlannedMeal(meal);
+              setCookOriginTab('meals');
+              if (recipe && recipe.id === meal.recipe_id) {
+                setTab('cook');
+              } else {
+                setRecipe(null);
+                setRecipeId(meal.recipe_id);
+                setTab('cook');
+              }
             }}
           />
         )}

@@ -29,6 +29,7 @@ import {
 
 interface MealsAndIdeasViewProps {
   onSelectRecipe: (id: string) => void;
+  onStartCookMeal?: (meal: MealEntry) => void;
 }
 
 const IDEAS_SCOPES: Array<{ value: IdeasScope; label: string }> = [
@@ -37,7 +38,10 @@ const IDEAS_SCOPES: Array<{ value: IdeasScope; label: string }> = [
   { value: 'favourites', label: 'Favourites' },
 ];
 
-export function MealsAndIdeasView({ onSelectRecipe }: MealsAndIdeasViewProps) {
+export function MealsAndIdeasView({
+  onSelectRecipe,
+  onStartCookMeal,
+}: MealsAndIdeasViewProps) {
   const [viewMode, setViewMode] = useState<'home' | 'history'>('home');
   const [todayDate, setTodayDate] = useState<string>(() =>
     new Date().toISOString().slice(0, 10)
@@ -560,7 +564,9 @@ export function MealsAndIdeasView({ onSelectRecipe }: MealsAndIdeasViewProps) {
                           <button
                             type="button"
                             aria-label={`Cook ${displayTitle}`}
-                            onClick={() => onSelectRecipe(m.recipe_id)}
+                            onClick={() =>
+                              onStartCookMeal ? onStartCookMeal(m) : onSelectRecipe(m.recipe_id)
+                            }
                             className="inline-flex items-center gap-1 text-xs font-medium px-3 py-1.5 rounded-lg bg-stone-900 text-white hover:bg-stone-800 cursor-pointer"
                           >
                             <ChefHat className="w-3.5 h-3.5" />

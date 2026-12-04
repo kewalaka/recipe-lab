@@ -56,20 +56,21 @@ type RecipeVersion struct {
 }
 
 type Recipe struct {
-	ID            string         `json:"id"`
-	Title         string         `json:"title"`
-	Description   string         `json:"description"`
-	HeroImageKey  *string        `json:"hero_image_key"`
-	IsFavourite   bool           `json:"is_favourite"`
-	IsRetired     bool           `json:"is_retired"`
-	IsTried       bool           `json:"is_tried"`
-	InCookNext    bool           `json:"in_cook_next"`
-	CreatedBy     string         `json:"created_by"`
-	CreatedAt     string         `json:"created_at"`
-	UpdatedAt     string         `json:"updated_at"`
-	Tags          []string       `json:"tags"`
-	Sources       []RecipeSource `json:"sources"`
-	ActiveVersion RecipeVersion  `json:"active_version"`
+	ID            string          `json:"id"`
+	Title         string          `json:"title"`
+	Description   string          `json:"description"`
+	HeroImageKey  *string         `json:"hero_image_key"`
+	IsFavourite   bool            `json:"is_favourite"`
+	IsRetired     bool            `json:"is_retired"`
+	IsTried       bool            `json:"is_tried"`
+	InCookNext    bool            `json:"in_cook_next"`
+	CreatedBy     string          `json:"created_by"`
+	CreatedAt     string          `json:"created_at"`
+	UpdatedAt     string          `json:"updated_at"`
+	Tags          []string        `json:"tags"`
+	Sources       []RecipeSource  `json:"sources"`
+	ActiveVersion RecipeVersion   `json:"active_version"`
+	Versions      []RecipeVersion `json:"versions"`
 }
 
 type RecipeSourceInput struct {
@@ -232,36 +233,39 @@ func (s *Store) CreateRecipe(ctx context.Context, in CreateRecipeInput) (Recipe,
 		return Recipe{}, fmt.Errorf("commit create recipe tx: %w", err)
 	}
 
+	activeVersion := RecipeVersion{
+		ID:           versionID,
+		RecipeID:     recipeID,
+		Role:         "active",
+		Name:         "",
+		Servings:     servings,
+		ServingsUnit: strings.TrimSpace(in.ServingsUnit),
+		PrepTimeMin:  in.PrepTimeMin,
+		CookTimeMin:  in.CookTimeMin,
+		Ingredients:  ingredients,
+		Steps:        steps,
+		Notes:        strings.TrimSpace(in.Notes),
+		WhatChanged:  "",
+		CreatedBy:    in.CreatedBy,
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+
 	return Recipe{
-		ID:          recipeID,
-		Title:       title,
-		Description: strings.TrimSpace(in.Description),
-		IsFavourite: false,
-		IsRetired:   false,
-		IsTried:     false,
-		InCookNext:  false,
-		CreatedBy:   in.CreatedBy,
-		CreatedAt:   now,
-		UpdatedAt:   now,
-		Tags:        tags,
-		Sources:     sources,
-		ActiveVersion: RecipeVersion{
-			ID:           versionID,
-			RecipeID:     recipeID,
-			Role:         "active",
-			Name:         "",
-			Servings:     servings,
-			ServingsUnit: strings.TrimSpace(in.ServingsUnit),
-			PrepTimeMin:  in.PrepTimeMin,
-			CookTimeMin:  in.CookTimeMin,
-			Ingredients:  ingredients,
-			Steps:        steps,
-			Notes:        strings.TrimSpace(in.Notes),
-			WhatChanged:  "",
-			CreatedBy:    in.CreatedBy,
-			CreatedAt:    now,
-			UpdatedAt:    now,
-		},
+		ID:            recipeID,
+		Title:         title,
+		Description:   strings.TrimSpace(in.Description),
+		IsFavourite:   false,
+		IsRetired:     false,
+		IsTried:       false,
+		InCookNext:    false,
+		CreatedBy:     in.CreatedBy,
+		CreatedAt:     now,
+		UpdatedAt:     now,
+		Tags:          tags,
+		Sources:       sources,
+		ActiveVersion: activeVersion,
+		Versions:      []RecipeVersion{activeVersion},
 	}, nil
 }
 
@@ -294,50 +298,75 @@ func (s *Store) GetRecipe(ctx context.Context, id string) (Recipe, error) {
 	r.IsTried = tried != 0
 	r.InCookNext = cookNext != 0
 
-	var av RecipeVersion
-	var prepTime, cookTime sql.NullInt64
-	var parentID sql.NullString
-	var ingJSON, stepJSON string
-
-	err = s.db.QueryRowContext(ctx, `
+	vRows, err := s.db.QueryContext(ctx, `
 		SELECT id, recipe_id, role, name, servings, servings_unit, prep_time_min, cook_time_min,
 		       ingredients_json, steps_json, notes, what_changed, parent_version_id,
 		       created_by, created_at, updated_at
 		FROM recipe_versions
-		WHERE recipe_id = ? AND role = 'active'
-	`, id).Scan(
-		&av.ID, &av.RecipeID, &av.Role, &av.Name, &av.Servings, &av.ServingsUnit,
-		&prepTime, &cookTime, &ingJSON, &stepJSON, &av.Notes, &av.WhatChanged, &parentID,
-		&av.CreatedBy, &av.CreatedAt, &av.UpdatedAt,
-	)
+		WHERE recipe_id = ?
+		ORDER BY CASE role
+			WHEN 'active' THEN 0
+			WHEN 'variant' THEN 1
+			WHEN 'experiment' THEN 2
+			ELSE 3
+		END ASC, created_at ASC, id ASC
+	`, id)
 	if err != nil {
-		return Recipe{}, fmt.Errorf("get active recipe version: %w", err)
+		return Recipe{}, fmt.Errorf("get recipe versions: %w", err)
 	}
-	if prepTime.Valid {
-		v := int(prepTime.Int64)
-		av.PrepTimeMin = &v
+	defer func() { _ = vRows.Close() }()
+
+	r.Versions = []RecipeVersion{}
+	foundActive := false
+	for vRows.Next() {
+		var v RecipeVersion
+		var prepTime, cookTime sql.NullInt64
+		var parentID sql.NullString
+		var ingJSON, stepJSON string
+
+		if err := vRows.Scan(
+			&v.ID, &v.RecipeID, &v.Role, &v.Name, &v.Servings, &v.ServingsUnit,
+			&prepTime, &cookTime, &ingJSON, &stepJSON, &v.Notes, &v.WhatChanged, &parentID,
+			&v.CreatedBy, &v.CreatedAt, &v.UpdatedAt,
+		); err != nil {
+			return Recipe{}, fmt.Errorf("scan recipe version: %w", err)
+		}
+		if prepTime.Valid {
+			val := int(prepTime.Int64)
+			v.PrepTimeMin = &val
+		}
+		if cookTime.Valid {
+			val := int(cookTime.Int64)
+			v.CookTimeMin = &val
+		}
+		if parentID.Valid {
+			val := parentID.String
+			v.ParentVersionID = &val
+		}
+		if err := json.Unmarshal([]byte(ingJSON), &v.Ingredients); err != nil {
+			return Recipe{}, fmt.Errorf("unmarshal ingredients: %w", err)
+		}
+		if v.Ingredients == nil {
+			v.Ingredients = []Ingredient{}
+		}
+		if err := json.Unmarshal([]byte(stepJSON), &v.Steps); err != nil {
+			return Recipe{}, fmt.Errorf("unmarshal steps: %w", err)
+		}
+		if v.Steps == nil {
+			v.Steps = []Step{}
+		}
+		r.Versions = append(r.Versions, v)
+		if v.Role == "active" {
+			r.ActiveVersion = v
+			foundActive = true
+		}
 	}
-	if cookTime.Valid {
-		v := int(cookTime.Int64)
-		av.CookTimeMin = &v
+	if err := vRows.Err(); err != nil {
+		return Recipe{}, fmt.Errorf("iterate recipe versions: %w", err)
 	}
-	if parentID.Valid {
-		v := parentID.String
-		av.ParentVersionID = &v
+	if !foundActive {
+		return Recipe{}, fmt.Errorf("get active recipe version: %w", sql.ErrNoRows)
 	}
-	if err := json.Unmarshal([]byte(ingJSON), &av.Ingredients); err != nil {
-		return Recipe{}, fmt.Errorf("unmarshal ingredients: %w", err)
-	}
-	if av.Ingredients == nil {
-		av.Ingredients = []Ingredient{}
-	}
-	if err := json.Unmarshal([]byte(stepJSON), &av.Steps); err != nil {
-		return Recipe{}, fmt.Errorf("unmarshal steps: %w", err)
-	}
-	if av.Steps == nil {
-		av.Steps = []Step{}
-	}
-	r.ActiveVersion = av
 
 	r.Sources = []RecipeSource{}
 	sRows, err := s.db.QueryContext(ctx, `

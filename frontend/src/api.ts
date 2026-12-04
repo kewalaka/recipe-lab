@@ -57,6 +57,7 @@ export interface Recipe {
   tags: string[];
   sources: RecipeSource[];
   active_version: RecipeVersion;
+  versions?: RecipeVersion[];
 }
 
 export interface RecipeSummary {

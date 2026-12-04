@@ -4,6 +4,7 @@ import {
   Bookmark,
   Camera,
   CheckCircle2,
+  ChefHat,
   Clock,
   ExternalLink,
   Heart,
@@ -16,12 +17,14 @@ import {
   deleteRecipeImage,
   Recipe,
   recipeImageUrl,
+  RecipeVersion,
   SourceKind,
   updateRecipe,
   updateRecipeVersion,
   uploadRecipeImage,
 } from './api';
 import { InlineTagEditor } from './components/InlineTagEditor';
+import { resolveCookVersion } from './components/CookModeView';
 
 interface IngredientDraft {
   group?: string;
@@ -46,10 +49,34 @@ interface SourceDraft {
 
 interface RecipeDetailProps {
   recipe: Recipe;
+  selectedVersionId?: string | null;
+  onSelectVersion?: (versionId: string) => void;
+  onStartCook?: (versionId: string) => void;
   onRecipeChange: (recipeId: string, updater: (prev: Recipe) => Recipe) => void;
 }
 
-export function RecipeDetail({ recipe, onRecipeChange }: RecipeDetailProps) {
+export function RecipeDetail({
+  recipe,
+  selectedVersionId,
+  onSelectVersion,
+  onStartCook,
+  onRecipeChange,
+}: RecipeDetailProps) {
+  const [internalVersionId, setInternalVersionId] = useState<string>(
+    selectedVersionId ?? recipe.active_version.id
+  );
+  const currentVersionId = selectedVersionId ?? internalVersionId;
+  const displayedVersion: RecipeVersion = resolveCookVersion(recipe, currentVersionId);
+  const selectableVersions =
+    recipe.versions && recipe.versions.length > 0
+      ? recipe.versions.filter((v) => v.role !== 'archived')
+      : [recipe.active_version];
+
+  const handleChooseVersion = (vid: string) => {
+    setInternalVersionId(vid);
+    onSelectVersion?.(vid);
+  };
+
   const [editing, setEditing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [savingTags, setSavingTags] = useState(false);
@@ -77,22 +104,22 @@ export function RecipeDetail({ recipe, onRecipeChange }: RecipeDetailProps) {
     setTitle(recipe.title);
     setDescription(recipe.description);
     setTagsText(recipe.tags.join(', '));
-    setServings(String(recipe.active_version.servings));
-    setServingsUnit(recipe.active_version.servings_unit);
+    setServings(String(displayedVersion.servings));
+    setServingsUnit(displayedVersion.servings_unit);
     setPrepTimeMin(
-      recipe.active_version.prep_time_min != null
-        ? String(recipe.active_version.prep_time_min)
+      displayedVersion.prep_time_min != null
+        ? String(displayedVersion.prep_time_min)
         : ''
     );
     setCookTimeMin(
-      recipe.active_version.cook_time_min != null
-        ? String(recipe.active_version.cook_time_min)
+      displayedVersion.cook_time_min != null
+        ? String(displayedVersion.cook_time_min)
         : ''
     );
-    setNotes(recipe.active_version.notes);
+    setNotes(displayedVersion.notes);
     setIngredients(
-      recipe.active_version.ingredients.length > 0
-        ? recipe.active_version.ingredients.map((ing) => ({
+      displayedVersion.ingredients.length > 0
+        ? displayedVersion.ingredients.map((ing) => ({
             group: ing.group,
             qty: ing.qty != null ? String(ing.qty) : '',
             unit: ing.unit ?? '',
@@ -103,8 +130,8 @@ export function RecipeDetail({ recipe, onRecipeChange }: RecipeDetailProps) {
         : [{ qty: '', unit: '', item: '', note: '' }]
     );
     setSteps(
-      recipe.active_version.steps.length > 0
-        ? recipe.active_version.steps.map((s) => ({ section: s.section, text: s.text }))
+      displayedVersion.steps.length > 0
+        ? displayedVersion.steps.map((s) => ({ section: s.section, text: s.text }))
         : [{ text: '' }]
     );
     setSources(
@@ -179,7 +206,7 @@ export function RecipeDetail({ recipe, onRecipeChange }: RecipeDetailProps) {
   const handleSaveEdit = async (e: FormEvent) => {
     e.preventDefault();
     const targetId = recipe.id;
-    const targetVersionId = recipe.active_version.id;
+    const targetVersionId = displayedVersion.id;
     setSaving(true);
     setActionError(null);
     try {
@@ -252,7 +279,11 @@ export function RecipeDetail({ recipe, onRecipeChange }: RecipeDetailProps) {
 
       onRecipeChange(targetId, (prev) => ({
         ...prev,
-        active_version: updatedVersion,
+        active_version:
+          prev.active_version.id === updatedVersion.id ? updatedVersion : prev.active_version,
+        versions: prev.versions
+          ? prev.versions.map((v) => (v.id === updatedVersion.id ? updatedVersion : v))
+          : [updatedVersion],
       }));
       setEditing(false);
     } catch (err: unknown) {
@@ -721,15 +752,56 @@ export function RecipeDetail({ recipe, onRecipeChange }: RecipeDetailProps) {
               </div>
             </div>
 
-            <button
-              type="button"
-              onClick={startEditing}
-              className="inline-flex items-center gap-1.5 rounded-full bg-stone-100 px-4 py-2 text-sm font-medium text-stone-800 hover:bg-stone-200/70 transition-colors cursor-pointer"
-            >
-              <Pencil className="w-3.5 h-3.5" />
-              Edit
-            </button>
+            <div className="flex items-center gap-2">
+              {onStartCook && (
+                <button
+                  type="button"
+                  onClick={() => onStartCook(displayedVersion.id)}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-amber-600 px-4 py-2 text-sm font-semibold text-white hover:bg-amber-700 transition-colors cursor-pointer"
+                >
+                  <ChefHat className="w-4 h-4" />
+                  Cook Mode
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={startEditing}
+                className="inline-flex items-center gap-1.5 rounded-full bg-stone-100 px-4 py-2 text-sm font-medium text-stone-800 hover:bg-stone-200/70 transition-colors cursor-pointer"
+              >
+                <Pencil className="w-3.5 h-3.5" />
+                Edit
+              </button>
+            </div>
           </div>
+
+          {selectableVersions.length > 1 && (
+            <div className="flex flex-wrap gap-2" role="group" aria-label="Recipe versions">
+              {selectableVersions.map((v) => {
+                const active = v.id === displayedVersion.id;
+                const label =
+                  v.role === 'active'
+                    ? 'Active'
+                    : v.name
+                    ? `${v.role.charAt(0).toUpperCase() + v.role.slice(1)}: ${v.name}`
+                    : v.role;
+                return (
+                  <button
+                    key={v.id}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => handleChooseVersion(v.id)}
+                    className={`px-3 py-1.5 rounded-full text-xs font-semibold transition-colors cursor-pointer ${
+                      active
+                        ? 'bg-stone-900 text-white'
+                        : 'bg-stone-100 text-stone-700 hover:bg-stone-200'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
 
           {/* One-tap status controls */}
           <div className="flex flex-wrap gap-2">
@@ -806,21 +878,21 @@ export function RecipeDetail({ recipe, onRecipeChange }: RecipeDetailProps) {
           <div className="flex flex-wrap gap-4 text-sm text-stone-600 border-y border-stone-100 py-3">
             <span className="inline-flex items-center gap-1.5">
               <Users className="w-4 h-4 text-stone-400" />
-              {recipe.active_version.servings}
-              {recipe.active_version.servings_unit
-                ? ` ${recipe.active_version.servings_unit}`
+              {displayedVersion.servings}
+              {displayedVersion.servings_unit
+                ? ` ${displayedVersion.servings_unit}`
                 : ' servings'}
             </span>
-            {recipe.active_version.prep_time_min != null && (
+            {displayedVersion.prep_time_min != null && (
               <span className="inline-flex items-center gap-1.5">
                 <Clock className="w-4 h-4 text-stone-400" />
-                Prep {recipe.active_version.prep_time_min}m
+                Prep {displayedVersion.prep_time_min}m
               </span>
             )}
-            {recipe.active_version.cook_time_min != null && (
+            {displayedVersion.cook_time_min != null && (
               <span className="inline-flex items-center gap-1.5">
                 <Clock className="w-4 h-4 text-stone-400" />
-                Cook {recipe.active_version.cook_time_min}m
+                Cook {displayedVersion.cook_time_min}m
               </span>
             )}
           </div>
@@ -830,11 +902,11 @@ export function RecipeDetail({ recipe, onRecipeChange }: RecipeDetailProps) {
               <h2 className="text-sm font-semibold uppercase tracking-wide text-stone-500">
                 Ingredients
               </h2>
-              {recipe.active_version.ingredients.length === 0 ? (
+              {displayedVersion.ingredients.length === 0 ? (
                 <p className="text-sm text-stone-400">No ingredients listed.</p>
               ) : (
                 <ul className="space-y-2 text-sm">
-                  {recipe.active_version.ingredients.map((ing, idx) => (
+                  {displayedVersion.ingredients.map((ing, idx) => (
                     <li key={idx} className="flex gap-2">
                       <span className="font-medium text-stone-900">
                         {[ing.qty, ing.unit].filter(Boolean).join(' ')}
@@ -855,11 +927,11 @@ export function RecipeDetail({ recipe, onRecipeChange }: RecipeDetailProps) {
               <h2 className="text-sm font-semibold uppercase tracking-wide text-stone-500">
                 Steps
               </h2>
-              {recipe.active_version.steps.length === 0 ? (
+              {displayedVersion.steps.length === 0 ? (
                 <p className="text-sm text-stone-400">No steps listed.</p>
               ) : (
                 <ol className="space-y-3 text-sm text-stone-800">
-                  {recipe.active_version.steps.map((step, idx) => (
+                  {displayedVersion.steps.map((step, idx) => (
                     <li key={idx} className="flex gap-3">
                       <span className="font-semibold text-stone-400 tabular-nums">
                         {idx + 1}.
@@ -872,13 +944,13 @@ export function RecipeDetail({ recipe, onRecipeChange }: RecipeDetailProps) {
             </div>
           </div>
 
-          {recipe.active_version.notes && (
+          {displayedVersion.notes && (
             <div className="pt-4 border-t border-stone-100 space-y-1">
               <h2 className="text-sm font-semibold uppercase tracking-wide text-stone-500">
                 Notes
               </h2>
               <p className="text-sm text-stone-700 whitespace-pre-wrap">
-                {recipe.active_version.notes}
+                {displayedVersion.notes}
               </p>
             </div>
           )}
