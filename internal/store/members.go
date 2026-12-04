@@ -111,3 +111,59 @@ func (s *Store) GetHouseholdMember(ctx context.Context, email string) (Household
 	m.WakeLockDefault = wakeLock != 0
 	return m, nil
 }
+
+type UpdateProfileInput struct {
+	DisplayName     *string
+	WakeLockDefault *bool
+}
+
+func (s *Store) UpdateMemberProfile(ctx context.Context, email string, in UpdateProfileInput) (HouseholdMember, error) {
+	normalized := strings.ToLower(strings.TrimSpace(email))
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return HouseholdMember{}, fmt.Errorf("begin update member profile tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var m HouseholdMember
+	var wakeLock int
+	err = tx.QueryRowContext(ctx, `
+		SELECT email, display_name, wake_lock_default, created_at, updated_at
+		FROM household_members
+		WHERE email = ?
+	`, normalized).Scan(&m.Email, &m.DisplayName, &wakeLock, &m.CreatedAt, &m.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return HouseholdMember{}, ErrNotFound
+	}
+	if err != nil {
+		return HouseholdMember{}, fmt.Errorf("select household member for update: %w", err)
+	}
+
+	if in.DisplayName != nil {
+		trimmed := strings.TrimSpace(*in.DisplayName)
+		if trimmed == "" {
+			return HouseholdMember{}, fmt.Errorf("%w: display_name is required", ErrInvalidInput)
+		}
+		m.DisplayName = trimmed
+	}
+	if in.WakeLockDefault != nil {
+		wakeLock = boolToInt(*in.WakeLockDefault)
+	}
+	m.WakeLockDefault = wakeLock != 0
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	m.UpdatedAt = now
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE household_members
+		SET display_name = ?, wake_lock_default = ?, updated_at = ?
+		WHERE email = ?
+	`, m.DisplayName, wakeLock, now, normalized); err != nil {
+		return HouseholdMember{}, fmt.Errorf("update household member: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return HouseholdMember{}, fmt.Errorf("commit update member profile tx: %w", err)
+	}
+	return m, nil
+}

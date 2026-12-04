@@ -62,6 +62,119 @@ Returns the currently authenticated household member.
 
 **Errors**: `401` when unauthenticated.
 
+### `PATCH /api/me/profile`
+
+Updates the signed-in household member's personal profile (`display_name` and/or **Cook Mode** `wake_lock_default`) in `household_members`.
+
+**Request body (`application/json`)**
+
+```json
+{
+  "display_name": "Stuart Mace",
+  "wake_lock_default": false
+}
+```
+
+- `display_name` (optional): trimmed non-empty string.
+- `wake_lock_default` (optional): boolean default for the **Cook Mode** Screen Wake Lock toggle.
+
+**Response (`200 OK`)**: Full updated household member JSON (same shape as `GET /api/me`).
+
+**Errors**: `400` on invalid JSON or empty `display_name`, `401` when unauthenticated, `403` on cookie CSRF failure.
+
+## Settings & Backup Export
+
+### `GET /api/settings`
+
+Returns the household `instance_config` singleton (`cookbook_title` and IANA `timezone`).
+
+**Response (`200 OK`)**
+
+```json
+{
+  "cookbook_title": "Recipe Lab",
+  "timezone": "Pacific/Auckland",
+  "updated_at": "2026-01-01T00:00:00Z"
+}
+```
+
+**Errors**: `401` when unauthenticated.
+
+### `PATCH /api/settings`
+
+Partially updates the household `instance_config` (`cookbook_title` and/or `timezone`). Validates `timezone` as a real IANA timezone identifier via `time.LoadLocation` before saving.
+
+**Request body (`application/json`)**
+
+```json
+{
+  "cookbook_title": "The Mace Kitchen",
+  "timezone": "Australia/Sydney"
+}
+```
+
+- `cookbook_title` (optional): trimmed non-empty string.
+- `timezone` (optional): valid IANA timezone identifier (e.g. `Pacific/Auckland`, `Australia/Sydney`, `UTC`; rejects empty or `Local`).
+
+**Response (`200 OK`)**: Full updated settings JSON (same shape as `GET /api/settings`).
+
+**Errors**: `400` on invalid JSON, empty `cookbook_title`, or invalid IANA `timezone`, `401` when unauthenticated, `403` on cookie CSRF failure.
+
+### `GET /api/export`
+
+Returns a portable, indented JSON backup (`Content-Disposition: attachment; filename="recipe-lab-backup-YYYY-MM-DD.json"`) containing `instance_config`, active `tags`, all **Recipes** (each with its tags, **Sources**, **Active** version, and all **Recipe Versions**), plus top-level `recipe_versions`, `sources`, and `meal_entries`.
+
+**Response (`200 OK`)**
+
+```json
+{
+  "exported_at": "2026-03-05T18:00:00Z",
+  "instance_config": {
+    "cookbook_title": "Recipe Lab",
+    "timezone": "Pacific/Auckland",
+    "updated_at": "2026-01-01T00:00:00Z"
+  },
+  "tags": ["baking", "italian"],
+  "recipes": [
+    {
+      "id": "uuid",
+      "title": "Sourdough Focaccia",
+      "description": "Overnight high-hydration tray bake",
+      "hero_image_key": null,
+      "is_favourite": false,
+      "is_retired": false,
+      "is_tried": false,
+      "in_cook_next": false,
+      "created_by": "stu@example.com",
+      "created_at": "2026-01-01T00:00:00Z",
+      "updated_at": "2026-01-01T00:00:00Z",
+      "tags": ["baking", "italian"],
+      "sources": [],
+      "active_version": { "...": "..." },
+      "versions": [{ "...": "..." }]
+    }
+  ],
+  "recipe_versions": [{ "...": "..." }],
+  "sources": [{ "...": "..." }],
+  "meal_entries": [
+    {
+      "id": "uuid",
+      "meal_date": "2026-03-05",
+      "recipe_id": "uuid",
+      "version_id": "uuid",
+      "status": "cooked",
+      "notes": "Turned out great",
+      "cooked_by": "stu@example.com",
+      "created_by": "stu@example.com",
+      "created_at": "2026-03-05T18:00:00Z",
+      "updated_at": "2026-03-05T18:00:00Z"
+    }
+  ]
+}
+```
+
+**Errors**: `401` when unauthenticated.
+
 ## Health
 
 ### `GET /healthz`
@@ -246,21 +359,102 @@ Returns a **Recipe** by ID with its **Active** **Recipe Version**, **Sources**, 
 
 ### `PATCH /api/recipes/{id}`
 
-Partially updates **Recipe** status flags (`is_favourite`, `is_retired`, `is_tried`, `in_cook_next`) and/or replaces its `tags`. Tags are normalized to lowercase/trimmed (single-word or hyphenated, deduplicated), unused tags (0 recipes) are pruned automatically inside the write transaction, and `recipes_fts` is updated transactionally.
+Partially updates a **Recipe**'s metadata, flat lowercase `tags`, **Sources**, and status flags (`is_favourite`, `is_tried`, `is_retired`, `in_cook_next`), and transactionally reindexes `recipes_fts`. Unused tags (0 recipes) are pruned automatically inside the write transaction.
 
-**Request body (`application/json`)**
+**Request body (`application/json`)** — all fields optional:
 
 ```json
 {
-  "tags": ["italian", "weeknight"],
+  "title": "Rosemary Sourdough Focaccia",
+  "description": "Crisp olive-oil tray bake",
+  "tags": ["italian", "baking"],
   "is_favourite": true,
-  "in_cook_next": true
+  "is_tried": true,
+  "is_retired": false,
+  "in_cook_next": true,
+  "sources": [
+    {
+      "kind": "url",
+      "label": "Kenji's Focaccia",
+      "url": "https://example.com/focaccia"
+    }
+  ]
 }
 ```
 
+- When `title` is supplied, it must be non-empty.
+- When `tags` is supplied, tags are normalized to lowercase hyphenated strings, deduplicated, and replace the Recipe's current tags.
+- When `sources` is supplied, each entry requires `kind` (`url`, `wayback`, `book`, `person`) and non-empty `label`, and replaces the Recipe's current Sources in order.
+
 **Response (`200 OK`)**: Full updated **Recipe** JSON (same shape as `GET /api/recipes/{id}`).
 
-**Errors**: `400` on invalid JSON, `401` when unauthenticated, `404 { "error": "recipe not found" }` if not found.
+**Errors**: `400` on invalid JSON or validation failure, `401` when unauthenticated, `404 { "error": "recipe not found" }` if not found.
+
+### `PATCH /api/recipes/{id}/versions/{vid}`
+
+Edits an editable **Recipe Version** (`active`, `variant`, or `experiment`) in place without creating **History** entries, and transactionally reindexes `recipes_fts`.
+
+**Request body (`application/json`)** — all fields optional:
+
+```json
+{
+  "servings": 10,
+  "servings_unit": "slices",
+  "prep_time_min": 35,
+  "cook_time_min": 25,
+  "ingredients": [
+    {
+      "group": "Dough",
+      "qty": 550,
+      "unit": "g",
+      "item": "strong bread flour"
+    }
+  ],
+  "steps": [
+    {
+      "text": "Mix, bulk ferment overnight, dimple with olive oil, and bake."
+    }
+  ],
+  "notes": "Add flaky sea salt and rosemary before baking."
+}
+```
+
+- `prep_time_min` and `cook_time_min` may be set to `null` to clear the stored time.
+- `servings`, `prep_time_min`, and `cook_time_min` must not be negative.
+
+**Response (`200 OK`)**: Updated **Recipe Version** JSON.
+
+**Errors**: `400` on invalid JSON or validation failure, `401` when unauthenticated, `404 { "error": "recipe version not found" }` if not found, `409 { "error": "archived recipe versions cannot be edited" }` when targeting an immutable `archived` version.
+
+### `POST /api/recipes/{id}/image`
+
+Uploads or replaces a **Recipe**'s optional single hero photo.
+
+- **Request**: `multipart/form-data` with file field `image`, accepting JPEG, PNG, or WebP up to 10 MB.
+- Normalizes JPEG EXIF orientation, resizes images wider than `1600px` down to `1600px` preserving aspect ratio, encodes as JPEG, and stores in Azure Blob Storage (`AZURE_STORAGE_ACCOUNT` / `AZURE_IMAGES_CONTAINER`) in production or `LOCAL_IMAGES_DIR` in local dev.
+
+**Response (`200 OK`)**: Full updated **Recipe** JSON with `hero_image_key` populated.
+
+**Errors**: `400` on missing, corrupt, or unsupported image, `401` when unauthenticated, `404` if recipe not found, `413` if upload exceeds 10 MB.
+
+### `GET /api/recipes/{id}/image`
+
+Serves the **Recipe**'s hero photo to authenticated household members.
+
+**Response (`200 OK`)**:
+- `Content-Type: image/jpeg`
+- `Cache-Control: private, max-age=86400`
+- Raw JPEG bytes.
+
+**Errors**: `401` when unauthenticated, `404` if recipe or hero photo is not found.
+
+### `DELETE /api/recipes/{id}/image`
+
+Removes the **Recipe**'s hero photo and clears `hero_image_key`.
+
+**Response (`204 No Content`)**
+
+**Errors**: `401` when unauthenticated, `404 { "error": "recipe not found" }` if recipe not found.
 
 ## Quick Import
 

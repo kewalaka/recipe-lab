@@ -143,6 +143,53 @@ export interface ImportResponse {
   possible_duplicate: unknown | null;
 }
 
+export interface UpdateRecipePayload {
+  title?: string;
+  description?: string;
+  is_favourite?: boolean;
+  is_retired?: boolean;
+  is_tried?: boolean;
+  in_cook_next?: boolean;
+  tags?: string[];
+  sources?: Array<{ kind: SourceKind; label: string; url: string; canonical_url?: string }>;
+}
+
+export interface UpdateRecipeVersionPayload {
+  name?: string;
+  servings?: number;
+  servings_unit?: string;
+  prep_time_min?: number | null;
+  cook_time_min?: number | null;
+  ingredients?: Ingredient[];
+  steps?: Step[];
+  notes?: string;
+  what_changed?: string;
+}
+
+export interface HouseholdMember {
+  email: string;
+  display_name: string;
+  wake_lock_default: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PatchProfilePayload {
+  display_name?: string;
+  wake_lock_default?: boolean;
+}
+
+export interface InstanceSettings {
+  cookbook_title: string;
+  timezone: string;
+  updated_at: string;
+}
+
+export interface PatchSettingsPayload {
+  cookbook_title?: string;
+  timezone?: string;
+}
+
 async function parseError(res: Response): Promise<string> {
   try {
     const body = (await res.json()) as { error?: string };
@@ -153,8 +200,21 @@ async function parseError(res: Response): Promise<string> {
   return `Request failed (${res.status})`;
 }
 
+async function request(input: string, init?: RequestInit): Promise<Response> {
+  const res = await fetch(input, init);
+  if (!res.ok) {
+    throw new Error(await parseError(res));
+  }
+  return res;
+}
+
+async function requestJSON<T>(input: string, init?: RequestInit): Promise<T> {
+  const res = await request(input, init);
+  return (await res.json()) as T;
+}
+
 export async function createRecipe(payload: CreateRecipePayload): Promise<Recipe> {
-  const res = await fetch('/api/recipes', {
+  return requestJSON<Recipe>('/api/recipes', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -162,18 +222,64 @@ export async function createRecipe(payload: CreateRecipePayload): Promise<Recipe
     },
     body: JSON.stringify(payload),
   });
-  if (!res.ok) {
-    throw new Error(await parseError(res));
-  }
-  return (await res.json()) as Recipe;
 }
 
 export async function getRecipe(id: string): Promise<Recipe> {
-  const res = await fetch(`/api/recipes/${encodeURIComponent(id)}`);
-  if (!res.ok) {
-    throw new Error(await parseError(res));
-  }
-  return (await res.json()) as Recipe;
+  return requestJSON<Recipe>(`/api/recipes/${encodeURIComponent(id)}`);
+}
+
+export async function updateRecipe(id: string, payload: UpdateRecipePayload): Promise<Recipe> {
+  return requestJSON<Recipe>(`/api/recipes/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'fetch',
+    },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateRecipeVersion(
+  recipeId: string,
+  versionId: string,
+  payload: UpdateRecipeVersionPayload
+): Promise<RecipeVersion> {
+  return requestJSON<RecipeVersion>(
+    `/api/recipes/${encodeURIComponent(recipeId)}/versions/${encodeURIComponent(versionId)}`,
+    {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'fetch',
+      },
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function uploadRecipeImage(id: string, file: File): Promise<Recipe> {
+  const form = new FormData();
+  form.append('image', file);
+  return requestJSON<Recipe>(`/api/recipes/${encodeURIComponent(id)}/image`, {
+    method: 'POST',
+    headers: {
+      'X-Requested-With': 'fetch',
+    },
+    body: form,
+  });
+}
+
+export async function deleteRecipeImage(id: string): Promise<void> {
+  await request(`/api/recipes/${encodeURIComponent(id)}/image`, {
+    method: 'DELETE',
+    headers: {
+      'X-Requested-With': 'fetch',
+    },
+  });
+}
+
+export function recipeImageUrl(id: string, key: string): string {
+  return `/api/recipes/${encodeURIComponent(id)}/image?v=${encodeURIComponent(key)}`;
 }
 
 export async function listRecipes(params: {
@@ -206,8 +312,20 @@ export async function listRecipes(params: {
   return data.recipes;
 }
 
-export async function updateRecipe(id: string, patch: PatchRecipePayload): Promise<Recipe> {
-  const res = await fetch(`/api/recipes/${encodeURIComponent(id)}`, {
+export async function listTags(): Promise<TagsResponse> {
+  return requestJSON<TagsResponse>('/api/tags');
+}
+
+export async function getMe(): Promise<HouseholdMember> {
+  const res = await fetch('/api/me');
+  if (!res.ok) {
+    throw new Error(await parseError(res));
+  }
+  return (await res.json()) as HouseholdMember;
+}
+
+export async function updateProfile(patch: PatchProfilePayload): Promise<HouseholdMember> {
+  const res = await fetch('/api/me/profile', {
     method: 'PATCH',
     headers: {
       'Content-Type': 'application/json',
@@ -218,15 +336,65 @@ export async function updateRecipe(id: string, patch: PatchRecipePayload): Promi
   if (!res.ok) {
     throw new Error(await parseError(res));
   }
-  return (await res.json()) as Recipe;
+  return (await res.json()) as HouseholdMember;
 }
 
-export async function listTags(): Promise<TagsResponse> {
-  const res = await fetch('/api/tags');
+export async function getSettings(): Promise<InstanceSettings> {
+  const res = await fetch('/api/settings');
   if (!res.ok) {
     throw new Error(await parseError(res));
   }
-  return (await res.json()) as TagsResponse;
+  return (await res.json()) as InstanceSettings;
+}
+
+export async function updateSettings(patch: PatchSettingsPayload): Promise<InstanceSettings> {
+  const res = await fetch('/api/settings', {
+    method: 'PATCH',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'fetch',
+    },
+    body: JSON.stringify(patch),
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res));
+  }
+  return (await res.json()) as InstanceSettings;
+}
+
+export async function downloadBackupExport(): Promise<void> {
+  const res = await fetch('/api/export');
+  if (!res.ok) {
+    throw new Error(await parseError(res));
+  }
+  const blob = await res.blob();
+  const disposition = res.headers.get('Content-Disposition') ?? '';
+  const match = disposition.match(/filename="([^"]+)"/);
+  const filename = match ? match[1] : 'recipe-lab-backup.json';
+
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  try {
+    link.click();
+  } finally {
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 40_000);
+  }
+}
+
+export async function logout(): Promise<void> {
+  const res = await fetch('/api/auth/logout', {
+    method: 'POST',
+    headers: {
+      'X-Requested-With': 'fetch',
+    },
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res));
+  }
 }
 
 export async function importRecipe(payload: ImportRequest): Promise<ImportResponse> {

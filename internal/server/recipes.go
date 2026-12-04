@@ -1,11 +1,15 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 
+	"github.com/google/uuid"
+	"github.com/kewalaka/recipe-lab/internal/media"
 	"github.com/kewalaka/recipe-lab/internal/store"
 )
 
@@ -25,11 +29,14 @@ type createRecipeRequest struct {
 }
 
 type patchRecipeRequest struct {
-	IsFavourite *bool     `json:"is_favourite"`
-	IsRetired   *bool     `json:"is_retired"`
-	IsTried     *bool     `json:"is_tried"`
-	InCookNext  *bool     `json:"in_cook_next"`
-	Tags        *[]string `json:"tags"`
+	Title       *string                    `json:"title"`
+	Description *string                    `json:"description"`
+	IsFavourite *bool                      `json:"is_favourite"`
+	IsRetired   *bool                      `json:"is_retired"`
+	IsTried     *bool                      `json:"is_tried"`
+	InCookNext  *bool                      `json:"in_cook_next"`
+	Tags        *[]string                  `json:"tags"`
+	Sources     *[]store.RecipeSourceInput `json:"sources"`
 }
 
 func validSourceKind(kind string) bool {
@@ -150,12 +157,32 @@ func (s *Server) handlePatchRecipe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if req.Title != nil && strings.TrimSpace(*req.Title) == "" {
+		writeError(w, http.StatusBadRequest, "title is required")
+		return
+	}
+	if req.Sources != nil {
+		for _, src := range *req.Sources {
+			if !validSourceKind(strings.TrimSpace(src.Kind)) {
+				writeError(w, http.StatusBadRequest, "source kind must be one of url, wayback, book, person")
+				return
+			}
+			if strings.TrimSpace(src.Label) == "" {
+				writeError(w, http.StatusBadRequest, "source label is required")
+				return
+			}
+		}
+	}
+
 	recipe, err := s.store.UpdateRecipe(r.Context(), id, store.UpdateRecipeInput{
+		Title:       req.Title,
+		Description: req.Description,
 		IsFavourite: req.IsFavourite,
 		IsRetired:   req.IsRetired,
 		IsTried:     req.IsTried,
 		InCookNext:  req.InCookNext,
 		Tags:        req.Tags,
+		Sources:     req.Sources,
 	})
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "recipe not found")
@@ -170,6 +197,222 @@ func (s *Server) handlePatchRecipe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, recipe)
+}
+
+type patchRecipeVersionRequest struct {
+	Name         *string             `json:"name"`
+	Servings     *float64            `json:"servings"`
+	ServingsUnit *string             `json:"servings_unit"`
+	PrepTimeMin  store.OptionalInt   `json:"prep_time_min"`
+	CookTimeMin  store.OptionalInt   `json:"cook_time_min"`
+	Ingredients  *[]store.Ingredient `json:"ingredients"`
+	Steps        *[]store.Step       `json:"steps"`
+	Notes        *string             `json:"notes"`
+	WhatChanged  *string             `json:"what_changed"`
+}
+
+func (s *Server) handlePatchRecipeVersion(w http.ResponseWriter, r *http.Request) {
+	recipeID := r.PathValue("id")
+	versionID := r.PathValue("vid")
+
+	var req patchRecipeVersionRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+
+	if req.Servings != nil && *req.Servings < 0 {
+		writeError(w, http.StatusBadRequest, "servings must not be negative")
+		return
+	}
+	if req.PrepTimeMin.Set && req.PrepTimeMin.Value != nil && *req.PrepTimeMin.Value < 0 {
+		writeError(w, http.StatusBadRequest, "prep_time_min must not be negative")
+		return
+	}
+	if req.CookTimeMin.Set && req.CookTimeMin.Value != nil && *req.CookTimeMin.Value < 0 {
+		writeError(w, http.StatusBadRequest, "cook_time_min must not be negative")
+		return
+	}
+
+	version, err := s.store.UpdateRecipeVersion(r.Context(), recipeID, versionID, store.UpdateRecipeVersionInput{
+		Name:         req.Name,
+		Servings:     req.Servings,
+		ServingsUnit: req.ServingsUnit,
+		PrepTimeMin:  req.PrepTimeMin,
+		CookTimeMin:  req.CookTimeMin,
+		Ingredients:  req.Ingredients,
+		Steps:        req.Steps,
+		Notes:        req.Notes,
+		WhatChanged:  req.WhatChanged,
+	})
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "recipe version not found")
+		return
+	}
+	if errors.Is(err, store.ErrImmutableVersion) {
+		writeError(w, http.StatusConflict, "archived recipe versions cannot be edited")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to update recipe version")
+		return
+	}
+	writeJSON(w, http.StatusOK, version)
+}
+
+func (s *Server) handleUploadRecipeImage(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Media == nil {
+		writeError(w, http.StatusServiceUnavailable, "image storage unavailable")
+		return
+	}
+	recipeID := r.PathValue("id")
+	if _, err := s.store.GetRecipe(r.Context(), recipeID); errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "recipe not found")
+		return
+	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load recipe")
+		return
+	}
+
+	// Allow small multipart framing overhead; ProcessHeroImage enforces the exact 10 MB file limit.
+	r.Body = http.MaxBytesReader(w, r.Body, media.MaxUploadBytes+512*1024)
+	if err := r.ParseMultipartForm(media.MaxUploadBytes); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "image exceeds 10 MB limit")
+			return
+		}
+		writeError(w, http.StatusBadRequest, "invalid multipart form")
+		return
+	}
+	defer func() {
+		if r.MultipartForm != nil {
+			_ = r.MultipartForm.RemoveAll()
+		}
+	}()
+
+	file, _, err := r.FormFile("image")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "image file is required")
+		return
+	}
+	defer func() { _ = file.Close() }()
+
+	select {
+	case s.imageSem <- struct{}{}:
+		defer func() { <-s.imageSem }()
+	case <-r.Context().Done():
+		return
+	}
+
+	jpegBytes, err := media.ProcessHeroImage(file)
+	if errors.Is(err, media.ErrTooLarge) {
+		writeError(w, http.StatusRequestEntityTooLarge, "image exceeds 10 MB limit")
+		return
+	}
+	if errors.Is(err, media.ErrInvalidImage) {
+		writeError(w, http.StatusBadRequest, "unsupported or corrupt image; upload a JPEG, PNG, or WebP file")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to process image")
+		return
+	}
+
+	key := fmt.Sprintf("recipes/%s/%s.jpg", recipeID, uuid.NewString())
+	if err := s.cfg.Media.Put(r.Context(), key, jpegBytes); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to store image")
+		return
+	}
+
+	if _, err := s.store.SetRecipeHeroImage(r.Context(), recipeID, &key); err != nil {
+		// Persistence did not commit, so it is safe to delete the newly uploaded blob.
+		_ = s.cfg.Media.Delete(context.Background(), key)
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "recipe not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "failed to save recipe image")
+		return
+	}
+
+	s.ReconcilePendingMediaDeletions(r.Context())
+
+	updated, err := s.store.GetRecipe(r.Context(), recipeID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load updated recipe")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleGetRecipeImage(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Media == nil {
+		writeError(w, http.StatusNotFound, "image not found")
+		return
+	}
+	recipeID := r.PathValue("id")
+	recipe, err := s.store.GetRecipe(r.Context(), recipeID)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "recipe not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load recipe")
+		return
+	}
+	if recipe.HeroImageKey == nil || *recipe.HeroImageKey == "" {
+		writeError(w, http.StatusNotFound, "image not found")
+		return
+	}
+
+	data, err := s.cfg.Media.Get(r.Context(), *recipe.HeroImageKey)
+	if errors.Is(err, media.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "image not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load image")
+		return
+	}
+
+	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("Cache-Control", "private, max-age=86400")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+func (s *Server) handleDeleteRecipeImage(w http.ResponseWriter, r *http.Request) {
+	recipeID := r.PathValue("id")
+	if _, err := s.store.SetRecipeHeroImage(r.Context(), recipeID, nil); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "recipe not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "failed to remove recipe image")
+		return
+	}
+	s.ReconcilePendingMediaDeletions(r.Context())
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// ReconcilePendingMediaDeletions retries deleting any previously replaced or
+// removed media keys recorded in SQLite, clearing each row once storage deletion succeeds.
+func (s *Server) ReconcilePendingMediaDeletions(ctx context.Context) {
+	if s.cfg.Media == nil {
+		return
+	}
+	keys, err := s.store.ListPendingMediaDeletions(ctx)
+	if err != nil {
+		return
+	}
+	for _, key := range keys {
+		if err := s.cfg.Media.Delete(ctx, key); err != nil {
+			continue
+		}
+		_ = s.store.CompletePendingMediaDeletion(ctx, key)
+	}
 }
 
 func (s *Server) handleListTags(w http.ResponseWriter, r *http.Request) {

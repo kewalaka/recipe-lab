@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/kewalaka/recipe-lab/frontend"
 	"github.com/kewalaka/recipe-lab/internal/importer"
+	"github.com/kewalaka/recipe-lab/internal/media"
 	"github.com/kewalaka/recipe-lab/internal/server"
 	"github.com/kewalaka/recipe-lab/internal/store"
 )
@@ -78,6 +80,19 @@ func main() {
 		os.Exit(1)
 	}
 
+	mediaStore, err := initMediaStore(
+		appEnv,
+		os.Getenv("AZURE_STORAGE_ACCOUNT"),
+		envOrDefault("AZURE_IMAGES_CONTAINER", "images"),
+		os.Getenv("AZURE_CLIENT_ID"),
+		envOrDefault("LOCAL_IMAGES_DIR", "./data/images"),
+	)
+	if err != nil {
+		logger.Error("failed to initialize image store", "error", err)
+		os.Exit(1)
+	}
+	cfg.Media = mediaStore
+
 	if googleClientID != "" || googleClientSecret != "" {
 		if googleClientID == "" || googleClientSecret == "" {
 			logger.Error("both GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET must be set when configuring Google OIDC")
@@ -126,6 +141,7 @@ func main() {
 		logger.Error("invalid server configuration", "error", err)
 		os.Exit(1)
 	}
+	handler.ReconcilePendingMediaDeletions(context.Background())
 
 	httpServer := &http.Server{
 		Addr:              ":" + port,
@@ -151,6 +167,16 @@ func main() {
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {
 		logger.Error("graceful shutdown failed", "error", err)
 	}
+}
+
+func initMediaStore(appEnv, azureAccount, azureContainer, azureClientID, localDir string) (media.Store, error) {
+	if strings.TrimSpace(azureAccount) != "" {
+		return media.NewAzureBlobStore(azureAccount, azureContainer, azureClientID)
+	}
+	if strings.EqualFold(strings.TrimSpace(appEnv), "prod") {
+		return nil, fmt.Errorf("AZURE_STORAGE_ACCOUNT is required when APP_ENV=prod")
+	}
+	return media.NewLocalStore(localDir)
 }
 
 func envOrDefault(key, fallback string) string {
