@@ -21,6 +21,7 @@ import {
 } from './api';
 import { LibraryView } from './components/LibraryView';
 import { MealsAndIdeasView } from './components/MealsAndIdeasView';
+import { QuickImportView } from './components/QuickImportView';
 import { SettingsView } from './components/SettingsView';
 import { ProfileView } from './components/ProfileView';
 import { RecipeDetail } from './RecipeDetail';
@@ -45,10 +46,16 @@ function parseRecipeIdFromPath(pathname: string): string | null {
   return match ? decodeURIComponent(match[1]) : null;
 }
 
+function parseTabFromPath(pathname: string): Tab {
+  if (parseRecipeIdFromPath(pathname)) return 'detail';
+  if (pathname === '/import') return 'import';
+  return 'library';
+}
+
 export function App() {
   const initialRecipeId = parseRecipeIdFromPath(window.location.pathname);
 
-  const [tab, setTab] = useState<Tab>(initialRecipeId ? 'detail' : 'library');
+  const [tab, setTab] = useState<Tab>(parseTabFromPath(window.location.pathname));
   const [recipeId, setRecipeId] = useState<string | null>(initialRecipeId);
   const [recipe, setRecipe] = useState<Recipe | null>(null);
   const [loadingRecipe, setLoadingRecipe] = useState<boolean>(Boolean(initialRecipeId));
@@ -104,7 +111,7 @@ export function App() {
         setTab('detail');
       } else {
         setRecipeId(null);
-        setTab('library');
+        setTab(parseTabFromPath(window.location.pathname));
       }
     };
     window.addEventListener('popstate', onPopState);
@@ -690,23 +697,18 @@ export function App() {
         )}
 
         {tab === 'import' && (
-          <section className="bg-white rounded-2xl p-8 ring-1 ring-stone-200/80 space-y-3">
-            <h1 className="text-2xl font-semibold tracking-tight">Import</h1>
-            <p className="text-sm text-stone-500">
-              Quick URL and text import is coming next. You can create a recipe manually in the meantime.
-            </p>
-            <button
-              type="button"
-              onClick={() => {
-                resetForm();
-                navigateTab('new');
-              }}
-              className="inline-flex items-center gap-2 rounded-full bg-stone-900 px-4 py-2 text-sm font-medium text-white hover:bg-stone-800 cursor-pointer"
-            >
-              <Plus className="w-4 h-4" />
-              New Recipe
-            </button>
-          </section>
+          <QuickImportView
+            onRecipeSaved={(created) => {
+              setRecipe(created);
+              setRecipeId(created.id);
+              window.history.pushState({}, '', `/recipes/${encodeURIComponent(created.id)}`);
+              setTab('detail');
+            }}
+            onManualEntry={() => {
+              resetForm();
+              navigateTab('new');
+            }}
+          />
         )}
 
         {tab === 'settings' && (

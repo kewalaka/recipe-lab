@@ -260,7 +260,8 @@ Creates a new **Recipe** (starting **Untried**, `is_tried: false`) with its **Ac
       "qty": 500,
       "unit": "g",
       "item": "strong bread flour",
-      "note": "high protein"
+      "note": "high protein",
+      "original_text": "1 lb 2 oz bread flour"
     }
   ],
   "steps": [
@@ -270,11 +271,14 @@ Creates a new **Recipe** (starting **Untried**, `is_tried: false`) with its **Ac
     }
   ],
   "notes": "Finish with flaky sea salt.",
+  "tags": ["baking", "italian"],
+  "in_cook_next": true,
   "sources": [
     {
       "kind": "url",
       "label": "Kenji's Focaccia",
-      "url": "https://example.com/focaccia"
+      "url": "https://example.com/focaccia",
+      "canonical_url": "https://example.com/focaccia"
     }
   ]
 }
@@ -282,6 +286,8 @@ Creates a new **Recipe** (starting **Untried**, `is_tried: false`) with its **Ac
 
 - `title` (required): non-empty string.
 - `servings` (optional): defaults to `4` when omitted or `0`; must not be negative.
+- `in_cook_next` (optional): boolean, pins the newly created **Recipe** to the **Cook Next** queue when `true`.
+- `ingredients[].original_text` (optional): original source text preserved when an imported ingredient was converted to NZ/UK metric units or terminology.
 - `sources[].kind`: one of `url`, `wayback`, `book`, `person`; `sources[].label` is required.
 
 **Response (`201 Created`)**
@@ -452,6 +458,84 @@ Removes the **Recipe**'s hero photo and clears `hero_image_key`.
 **Response (`204 No Content`)**
 
 **Errors**: `401` when unauthenticated, `404 { "error": "recipe not found" }` if recipe not found.
+
+## Quick Import
+
+### `POST /api/import`
+
+Fetches a recipe URL (via an SSRF-safe HTTP client blocking loopback, RFC 1918 private, link-local, CGNAT, and cloud metadata IPs on both initial dial and redirects, with a 15-second timeout and 5 MB response body limit) or accepts pasted recipe text, extracts `schema.org/Recipe` JSON-LD (flattening `@graph` arrays and unquoted `<script type=application/ld+json>` attributes) with cleaned readable text fallback, and structures an **ephemeral** recipe draft via Azure AI Foundry (`gpt-5.4-nano` with `reasoning_effort: "none"` and strict `json_schema` Structured Outputs, automatically retrying once with `gpt-5.4-mini` on schema failure or empty ingredients/steps).
+
+- **Ephemeral Draft Contract**: `POST /api/import` **never** writes to SQLite. The user reviews and edits the returned `draft` in the Quick Import studio before explicitly saving via `POST /api/recipes` (starting **Untried**, with optional `in_cook_next: true`).
+- **NZ/UK Metric & Culinary Normalization**: US imperial weights/volumes (`oz`, `lb`, `fl oz`, `pt`, `qt`, butter sticks, and convertible non-trivial cups) and temperatures (`°F`) are converted to NZ/UK metric (`g`, `kg`, `ml`, `L`, `°C`, preserving `tsp`/`tbsp`), and US culinary terms are normalized to NZ/UK equivalents (`cilantro` → `coriander`, `scallions` → `spring onions`, `arugula` → `rocket`, `eggplant` → `aubergine`, `zucchini` → `courgette`, `bell pepper` → `capsicum`, `all-purpose flour` → `plain flour`, `heavy cream` → `cream`, `broiling` → `grilling`, etc.). Whenever an ingredient is converted or renamed, `original_text` preserves the verbatim source line.
+
+**Request body (`application/json`)**
+
+```json
+{
+  "url": "https://example.com/coriander-chicken-tacos",
+  "text": "",
+  "retry_smarter": false
+}
+```
+
+- Provide either `url` (`http://` or `https://`) or `text` (non-empty pasted recipe text).
+- `retry_smarter` (optional): when `true` (triggered by the user clicking **"Try again"** in the review UI), skips `gpt-5.4-nano` and runs the extraction directly with `gpt-5.4-mini`.
+
+**Response (`200 OK`)**
+
+```json
+{
+  "status": "ok",
+  "draft": {
+    "title": "Coriander Lime Chicken Tacos",
+    "description": "Charred chicken thighs with fresh coriander and spring onions.",
+    "servings": 4,
+    "servings_unit": "servings",
+    "prep_time_min": 15,
+    "cook_time_min": 12,
+    "ingredients": [
+      {
+        "group": "",
+        "qty": 680,
+        "unit": "g",
+        "item": "boneless chicken thighs",
+        "note": "cut into bite-size pieces",
+        "original_text": "1.5 lbs boneless chicken thighs"
+      },
+      {
+        "group": "",
+        "qty": 30,
+        "unit": "g",
+        "item": "fresh coriander",
+        "note": "chopped",
+        "original_text": "1/2 cup chopped cilantro"
+      }
+    ],
+    "steps": [
+      {
+        "section": "",
+        "text": "Preheat grill or cast-iron pan to 200°C (400°F)."
+      }
+    ],
+    "notes": "Serve with warm corn tortillas.",
+    "tags": ["mexican", "chicken", "dinner", "weeknight", "quick"],
+    "sources": [
+      {
+        "kind": "url",
+        "label": "Example Kitchen",
+        "url": "https://example.com/coriander-chicken-tacos",
+        "canonical_url": "https://example.com/coriander-chicken-tacos"
+      }
+    ],
+    "candidate_image_url": "https://example.com/images/tacos.jpg"
+  },
+  "raw_source": "{ ... }",
+  "retried_smarter_pass": false,
+  "possible_duplicate": null
+}
+```
+
+**Errors**: `400` on missing/invalid input or SSRF-blocked non-public URL, `401` when unauthenticated, `413` when the upstream response body exceeds the 5 MB limit, `422` when no complete recipe is found (`ErrNoRecipeFound`), `502` when upstream URL fetch or AI extraction fails, `503` when recipe import is not configured.
 
 ## Meals & Ideas
 

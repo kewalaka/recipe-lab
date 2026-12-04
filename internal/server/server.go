@@ -14,9 +14,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kewalaka/recipe-lab/internal/importer"
 	"github.com/kewalaka/recipe-lab/internal/media"
 	"github.com/kewalaka/recipe-lab/internal/store"
 )
+
+type RecipeImporter interface {
+	Import(ctx context.Context, req importer.Request) (importer.Response, error)
+}
 
 type Store interface {
 	Ping(ctx context.Context) error
@@ -50,6 +55,7 @@ type Config struct {
 	AgentAPIToken      string
 	AgentUserEmail     string
 	OIDC               OIDCAuthenticator
+	Importer           RecipeImporter
 	Media              media.Store
 	Logger             *slog.Logger
 	Now                func() time.Time
@@ -79,6 +85,7 @@ func (c Config) Validate() error {
 
 type Server struct {
 	store    Store
+	importer RecipeImporter
 	cfg      Config
 	logger   *slog.Logger
 	now      func() time.Time
@@ -103,8 +110,13 @@ func New(st Store, cfg Config, webFS fs.FS) (*Server, error) {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	imp := cfg.Importer
+	if imp == nil && cfg.AppEnv == "dev" {
+		imp = importer.New(importer.ImporterOptions{})
+	}
 	s := &Server{
 		store:    st,
+		importer: imp,
 		cfg:      cfg,
 		logger:   logger,
 		now:      nowFn,
@@ -139,6 +151,7 @@ func (s *Server) registerRoutes() {
 	apiMux.HandleFunc("GET /api/settings", s.handleGetSettings)
 	apiMux.HandleFunc("PATCH /api/settings", s.handlePatchSettings)
 	apiMux.HandleFunc("GET /api/export", s.handleExportBackup)
+	apiMux.HandleFunc("POST /api/import", s.handleImport)
 	apiMux.HandleFunc("GET /api/recipes", s.handleListRecipes)
 	apiMux.HandleFunc("POST /api/recipes", s.handleCreateRecipe)
 	apiMux.HandleFunc("GET /api/recipes/{id}", s.handleGetRecipe)

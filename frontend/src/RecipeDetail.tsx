@@ -835,16 +835,23 @@ export function RecipeDetail({ recipe, onRecipeChange }: RecipeDetailProps) {
               ) : (
                 <ul className="space-y-2 text-sm">
                   {recipe.active_version.ingredients.map((ing, idx) => (
-                    <li key={idx} className="flex gap-2">
-                      <span className="font-medium text-stone-900">
-                        {[ing.qty, ing.unit].filter(Boolean).join(' ')}
-                      </span>
-                      <span className="text-stone-700">
-                        {ing.item}
-                        {ing.note ? (
-                          <span className="text-stone-400"> ({ing.note})</span>
-                        ) : null}
-                      </span>
+                    <li key={idx} className="space-y-0.5">
+                      <div className="flex gap-2">
+                        <span className="font-medium text-stone-900">
+                          {[ing.qty, ing.unit].filter(Boolean).join(' ')}
+                        </span>
+                        <span className="text-stone-700">
+                          {ing.item}
+                          {ing.note ? (
+                            <span className="text-stone-400"> ({ing.note})</span>
+                          ) : null}
+                        </span>
+                      </div>
+                      {ing.original_text ? (
+                        <p className="text-xs text-stone-400">
+                          Original: <span className="italic">{ing.original_text}</span>
+                        </p>
+                      ) : null}
                     </li>
                   ))}
                 </ul>
