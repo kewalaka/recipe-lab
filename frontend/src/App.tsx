@@ -1,16 +1,13 @@
-import { FormEvent, useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Calendar,
   FlaskConical,
-  Plus,
   Settings,
-  Trash2,
   User,
   UtensilsCrossed,
 } from 'lucide-react';
 import {
-  createRecipe,
   getLab,
   getMe,
   getRecipe,
@@ -19,7 +16,6 @@ import {
   InstanceSettings,
   MealEntry,
   Recipe,
-  SourceKind,
 } from './api';
 import { CookModeView } from './components/CookModeView';
 import { LibraryView } from './components/LibraryView';
@@ -30,20 +26,7 @@ import { SettingsView } from './components/SettingsView';
 import { ProfileView } from './components/ProfileView';
 import { RecipeDetail } from './RecipeDetail';
 
-type Tab = 'meals' | 'library' | 'lab' | 'import' | 'new' | 'detail' | 'cook' | 'settings' | 'profile';
-
-interface IngredientDraft {
-  qty: string;
-  unit: string;
-  item: string;
-  note: string;
-}
-
-interface SourceDraft {
-  kind: SourceKind;
-  label: string;
-  url: string;
-}
+type Tab = 'meals' | 'library' | 'lab' | 'import' | 'detail' | 'cook' | 'settings' | 'profile';
 
 function parseRecipeIdFromPath(pathname: string): string | null {
   const match = pathname.match(/^\/recipes\/([^/]+)$/);
@@ -81,23 +64,6 @@ export function App() {
     }
   }, []);
 
-  // New Recipe form state
-  const [title, setTitle] = useState('');
-  const [description, setDescription] = useState('');
-  const [servings, setServings] = useState('4');
-  const [servingsUnit, setServingsUnit] = useState('');
-  const [prepTimeMin, setPrepTimeMin] = useState('');
-  const [cookTimeMin, setCookTimeMin] = useState('');
-  const [notes, setNotes] = useState('');
-  const [ingredients, setIngredients] = useState<IngredientDraft[]>([
-    { qty: '', unit: '', item: '', note: '' },
-  ]);
-  const [steps, setSteps] = useState<string[]>(['']);
-  const [sources, setSources] = useState<SourceDraft[]>([
-    { kind: 'url', label: '', url: '' },
-  ]);
-  const [submitting, setSubmitting] = useState(false);
-  const [submitError, setSubmitError] = useState<string | null>(null);
   const [instanceSettings, setInstanceSettings] = useState<InstanceSettings | null>(null);
   const [currentMember, setCurrentMember] = useState<HouseholdMember | null>(null);
   const [signedOut, setSignedOut] = useState(false);
@@ -164,79 +130,14 @@ export function App() {
   }, [tab, recipeId]);
 
   const navigateTab = (next: Tab) => {
-    if (next !== 'detail' && window.location.pathname !== '/') {
+    if (next === 'import') {
+      if (window.location.pathname !== '/import') {
+        window.history.pushState({}, '', '/import');
+      }
+    } else if (next !== 'detail' && window.location.pathname !== '/') {
       window.history.pushState({}, '', '/');
     }
     setTab(next);
-  };
-
-  const resetForm = () => {
-    setTitle('');
-    setDescription('');
-    setServings('4');
-    setServingsUnit('');
-    setPrepTimeMin('');
-    setCookTimeMin('');
-    setNotes('');
-    setIngredients([{ qty: '', unit: '', item: '', note: '' }]);
-    setSteps(['']);
-    setSources([{ kind: 'url', label: '', url: '' }]);
-    setSubmitError(null);
-  };
-
-  const handleSubmitRecipe = async (e: FormEvent) => {
-    e.preventDefault();
-    setSubmitting(true);
-    setSubmitError(null);
-    try {
-      const parsedServings = servings.trim() ? Number(servings) : 4;
-      const parsedPrep = prepTimeMin.trim() ? Number(prepTimeMin) : null;
-      const parsedCook = cookTimeMin.trim() ? Number(cookTimeMin) : null;
-
-      const cleanIngredients = ingredients
-        .filter((ing) => ing.item.trim() !== '')
-        .map((ing) => ({
-          qty: ing.qty.trim() ? Number(ing.qty) : undefined,
-          unit: ing.unit.trim() || undefined,
-          item: ing.item.trim(),
-          note: ing.note.trim() || undefined,
-        }));
-
-      const cleanSteps = steps
-        .filter((text) => text.trim() !== '')
-        .map((text) => ({ text: text.trim() }));
-
-      const cleanSources = sources
-        .filter((s) => s.label.trim() !== '')
-        .map((s) => ({
-          kind: s.kind,
-          label: s.label.trim(),
-          url: s.url.trim(),
-        }));
-
-      const created = await createRecipe({
-        title: title.trim(),
-        description: description.trim(),
-        servings: parsedServings,
-        servings_unit: servingsUnit.trim(),
-        prep_time_min: parsedPrep,
-        cook_time_min: parsedCook,
-        ingredients: cleanIngredients,
-        steps: cleanSteps,
-        notes: notes.trim(),
-        sources: cleanSources,
-      });
-
-      resetForm();
-      setRecipe(created);
-      setRecipeId(created.id);
-      window.history.pushState({}, '', `/recipes/${encodeURIComponent(created.id)}`);
-      setTab('detail');
-    } catch (err: unknown) {
-      setSubmitError(err instanceof Error ? err.message : 'Failed to save recipe');
-    } finally {
-      setSubmitting(false);
-    }
   };
 
   if (signedOut) {
@@ -373,356 +274,9 @@ export function App() {
               setTab('detail');
             }}
             onNewRecipe={() => {
-              resetForm();
-              navigateTab('new');
+              navigateTab('import');
             }}
           />
-        )}
-
-        {tab === 'new' && (
-          <section className="space-y-6">
-            <div className="flex items-center gap-3">
-              <button
-                type="button"
-                onClick={() => navigateTab('library')}
-                className="inline-flex items-center gap-1.5 text-sm font-medium text-stone-600 hover:text-stone-900 cursor-pointer"
-              >
-                <ArrowLeft className="w-4 h-4" />
-                Back
-              </button>
-              <h1 className="text-2xl font-semibold tracking-tight">New Recipe</h1>
-            </div>
-
-            <form
-              onSubmit={handleSubmitRecipe}
-              className="bg-white rounded-2xl p-6 ring-1 ring-stone-200/80 space-y-6"
-            >
-              {submitError && (
-                <div
-                  role="alert"
-                  className="rounded-xl bg-red-50 border border-red-200 px-4 py-3 text-sm text-red-800"
-                >
-                  {submitError}
-                </div>
-              )}
-
-              <div className="space-y-4">
-                <div>
-                  <label htmlFor="recipe-title" className="block text-sm font-medium text-stone-700 mb-1">
-                    Title
-                  </label>
-                  <input
-                    id="recipe-title"
-                    type="text"
-                    required
-                    value={title}
-                    onChange={(e) => setTitle(e.target.value)}
-                    placeholder="Sourdough Focaccia"
-                    className="w-full rounded-xl border border-stone-200 px-3.5 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-stone-900/15"
-                  />
-                </div>
-
-                <div>
-                  <label htmlFor="recipe-description" className="block text-sm font-medium text-stone-700 mb-1">
-                    Description
-                  </label>
-                  <textarea
-                    id="recipe-description"
-                    rows={2}
-                    value={description}
-                    onChange={(e) => setDescription(e.target.value)}
-                    placeholder="Short summary of the recipe"
-                    className="w-full rounded-xl border border-stone-200 px-3.5 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-stone-900/15"
-                  />
-                </div>
-
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                  <div>
-                    <label htmlFor="recipe-servings" className="block text-xs font-medium text-stone-600 mb-1">
-                      Servings
-                    </label>
-                    <input
-                      id="recipe-servings"
-                      type="number"
-                      step="any"
-                      min="0"
-                      value={servings}
-                      onChange={(e) => setServings(e.target.value)}
-                      className="w-full rounded-xl border border-stone-200 px-3 py-2 text-sm"
-                    />
-                  </div>
-                  <div>
-                    <label htmlFor="recipe-servings-unit" className="block text-xs font-medium text-stone-600 mb-1">
-                      Unit
-                    </label>
-                    <input
-                      id="recipe-servings-unit"
-                      type="text"
-                      value={servingsUnit}
-                      onChange={(e) => setServingsUnit(e.target.value)}
-                      placeholder="slices"
-                      className="w-full rounded-xl border border-stone-200 px-3 py-2 text-sm"
-                    />
-                  </div>
-                  <div>
-                    <label htmlFor="recipe-prep" className="block text-xs font-medium text-stone-600 mb-1">
-                      Prep (min)
-                    </label>
-                    <input
-                      id="recipe-prep"
-                      type="number"
-                      min="0"
-                      value={prepTimeMin}
-                      onChange={(e) => setPrepTimeMin(e.target.value)}
-                      placeholder="15"
-                      className="w-full rounded-xl border border-stone-200 px-3 py-2 text-sm"
-                    />
-                  </div>
-                  <div>
-                    <label htmlFor="recipe-cook" className="block text-xs font-medium text-stone-600 mb-1">
-                      Cook (min)
-                    </label>
-                    <input
-                      id="recipe-cook"
-                      type="number"
-                      min="0"
-                      value={cookTimeMin}
-                      onChange={(e) => setCookTimeMin(e.target.value)}
-                      placeholder="25"
-                      className="w-full rounded-xl border border-stone-200 px-3 py-2 text-sm"
-                    />
-                  </div>
-                </div>
-              </div>
-
-              {/* Ingredients */}
-              <div className="space-y-3">
-                <div className="flex items-center justify-between">
-                  <h2 className="text-sm font-semibold text-stone-800">Ingredients</h2>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setIngredients((prev) => [...prev, { qty: '', unit: '', item: '', note: '' }])
-                    }
-                    className="text-xs font-medium text-stone-600 hover:text-stone-900 cursor-pointer"
-                  >
-                    + Add ingredient
-                  </button>
-                </div>
-                {ingredients.map((ing, idx) => (
-                  <div key={idx} className="grid grid-cols-12 gap-2 items-center">
-                    <input
-                      type="number"
-                      step="any"
-                      aria-label={`Ingredient ${idx + 1} quantity`}
-                      placeholder="Qty"
-                      value={ing.qty}
-                      onChange={(e) =>
-                        setIngredients((prev) =>
-                          prev.map((row, i) => (i === idx ? { ...row, qty: e.target.value } : row))
-                        )
-                      }
-                      className="col-span-2 rounded-xl border border-stone-200 px-2.5 py-2 text-sm"
-                    />
-                    <input
-                      type="text"
-                      aria-label={`Ingredient ${idx + 1} unit`}
-                      placeholder="Unit"
-                      value={ing.unit}
-                      onChange={(e) =>
-                        setIngredients((prev) =>
-                          prev.map((row, i) => (i === idx ? { ...row, unit: e.target.value } : row))
-                        )
-                      }
-                      className="col-span-2 rounded-xl border border-stone-200 px-2.5 py-2 text-sm"
-                    />
-                    <input
-                      type="text"
-                      aria-label={`Ingredient ${idx + 1} item`}
-                      placeholder="Ingredient"
-                      value={ing.item}
-                      onChange={(e) =>
-                        setIngredients((prev) =>
-                          prev.map((row, i) => (i === idx ? { ...row, item: e.target.value } : row))
-                        )
-                      }
-                      className="col-span-5 rounded-xl border border-stone-200 px-2.5 py-2 text-sm"
-                    />
-                    <input
-                      type="text"
-                      aria-label={`Ingredient ${idx + 1} note`}
-                      placeholder="Note"
-                      value={ing.note}
-                      onChange={(e) =>
-                        setIngredients((prev) =>
-                          prev.map((row, i) => (i === idx ? { ...row, note: e.target.value } : row))
-                        )
-                      }
-                      className="col-span-2 rounded-xl border border-stone-200 px-2.5 py-2 text-sm"
-                    />
-                    <button
-                      type="button"
-                      aria-label={`Remove ingredient ${idx + 1}`}
-                      onClick={() =>
-                        setIngredients((prev) =>
-                          prev.length > 1 ? prev.filter((_, i) => i !== idx) : [{ qty: '', unit: '', item: '', note: '' }]
-                        )
-                      }
-                      className="col-span-1 flex justify-center text-stone-400 hover:text-stone-700 cursor-pointer"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
-                  </div>
-                ))}
-              </div>
-
-              {/* Steps */}
-              <div className="space-y-3">
-                <div className="flex items-center justify-between">
-                  <h2 className="text-sm font-semibold text-stone-800">Steps</h2>
-                  <button
-                    type="button"
-                    onClick={() => setSteps((prev) => [...prev, ''])}
-                    className="text-xs font-medium text-stone-600 hover:text-stone-900 cursor-pointer"
-                  >
-                    + Add step
-                  </button>
-                </div>
-                {steps.map((stepText, idx) => (
-                  <div key={idx} className="flex gap-2 items-start">
-                    <span className="text-xs font-semibold text-stone-400 pt-2.5 w-5 text-right">
-                      {idx + 1}.
-                    </span>
-                    <textarea
-                      rows={2}
-                      aria-label={`Step ${idx + 1}`}
-                      placeholder="Describe this step"
-                      value={stepText}
-                      onChange={(e) =>
-                        setSteps((prev) => prev.map((s, i) => (i === idx ? e.target.value : s)))
-                      }
-                      className="flex-1 rounded-xl border border-stone-200 px-3 py-2 text-sm"
-                    />
-                    <button
-                      type="button"
-                      aria-label={`Remove step ${idx + 1}`}
-                      onClick={() =>
-                        setSteps((prev) => (prev.length > 1 ? prev.filter((_, i) => i !== idx) : ['']))
-                      }
-                      className="pt-2.5 text-stone-400 hover:text-stone-700 cursor-pointer"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
-                  </div>
-                ))}
-              </div>
-
-              {/* Notes */}
-              <div>
-                <label htmlFor="recipe-notes" className="block text-sm font-medium text-stone-700 mb-1">
-                  Notes
-                </label>
-                <textarea
-                  id="recipe-notes"
-                  rows={2}
-                  value={notes}
-                  onChange={(e) => setNotes(e.target.value)}
-                  placeholder="Optional cooking notes"
-                  className="w-full rounded-xl border border-stone-200 px-3.5 py-2.5 text-sm"
-                />
-              </div>
-
-              {/* Sources */}
-              <div className="space-y-3">
-                <div className="flex items-center justify-between">
-                  <h2 className="text-sm font-semibold text-stone-800">Sources</h2>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setSources((prev) => [...prev, { kind: 'url', label: '', url: '' }])
-                    }
-                    className="text-xs font-medium text-stone-600 hover:text-stone-900 cursor-pointer"
-                  >
-                    + Add source
-                  </button>
-                </div>
-                {sources.map((src, idx) => (
-                  <div key={idx} className="grid grid-cols-12 gap-2 items-center">
-                    <select
-                      aria-label={`Source ${idx + 1} kind`}
-                      value={src.kind}
-                      onChange={(e) =>
-                        setSources((prev) =>
-                          prev.map((row, i) =>
-                            i === idx ? { ...row, kind: e.target.value as SourceKind } : row
-                          )
-                        )
-                      }
-                      className="col-span-3 rounded-xl border border-stone-200 px-2.5 py-2 text-sm bg-white"
-                    >
-                      <option value="url">Web URL</option>
-                      <option value="book">Book</option>
-                      <option value="person">Person</option>
-                      <option value="wayback">Wayback</option>
-                    </select>
-                    <input
-                      type="text"
-                      aria-label={`Source ${idx + 1} label`}
-                      placeholder="Source label"
-                      value={src.label}
-                      onChange={(e) =>
-                        setSources((prev) =>
-                          prev.map((row, i) => (i === idx ? { ...row, label: e.target.value } : row))
-                        )
-                      }
-                      className="col-span-4 rounded-xl border border-stone-200 px-2.5 py-2 text-sm"
-                    />
-                    <input
-                      type="text"
-                      aria-label={`Source ${idx + 1} URL`}
-                      placeholder="https://..."
-                      value={src.url}
-                      onChange={(e) =>
-                        setSources((prev) =>
-                          prev.map((row, i) => (i === idx ? { ...row, url: e.target.value } : row))
-                        )
-                      }
-                      className="col-span-4 rounded-xl border border-stone-200 px-2.5 py-2 text-sm"
-                    />
-                    <button
-                      type="button"
-                      aria-label={`Remove source ${idx + 1}`}
-                      onClick={() =>
-                        setSources((prev) =>
-                          prev.length > 1 ? prev.filter((_, i) => i !== idx) : [{ kind: 'url', label: '', url: '' }]
-                        )
-                      }
-                      className="col-span-1 flex justify-center text-stone-400 hover:text-stone-700 cursor-pointer"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
-                  </div>
-                ))}
-              </div>
-
-              <div className="flex justify-end gap-3 pt-2">
-                <button
-                  type="button"
-                  onClick={() => navigateTab('library')}
-                  className="rounded-full px-4 py-2 text-sm font-medium text-stone-600 hover:bg-stone-100 cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={submitting}
-                  className="rounded-full bg-stone-900 px-5 py-2 text-sm font-medium text-white hover:bg-stone-800 disabled:opacity-50 cursor-pointer"
-                >
-                  {submitting ? 'Saving...' : 'Save Recipe'}
-                </button>
-              </div>
-            </form>
-          </section>
         )}
 
         {tab === 'detail' && (
@@ -835,10 +389,12 @@ export function App() {
               window.history.pushState({}, '', `/recipes/${encodeURIComponent(created.id)}`);
               setTab('detail');
             }}
-            onManualEntry={() => {
-              resetForm();
-              navigateTab('new');
+            onOpenRecipe={(id) => {
+              setRecipeId(id);
+              window.history.pushState({}, '', `/recipes/${encodeURIComponent(id)}`);
+              setTab('detail');
             }}
+            onBack={() => navigateTab('library')}
           />
         )}
 
@@ -873,11 +429,10 @@ export function App() {
             ['meals', 'Meals & Ideas', Calendar],
             ['library', 'Library', UtensilsCrossed],
             ['lab', 'Lab', FlaskConical],
-            ['import', 'Import', Plus],
           ] as const
         ).map(([key, label, Icon]) => {
           const active =
-            tab === key || (key === 'library' && (tab === 'detail' || tab === 'new'));
+            tab === key || (key === 'library' && (tab === 'detail' || tab === 'import'));
           return (
             <button
               key={key}

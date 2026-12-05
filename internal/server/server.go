@@ -44,6 +44,8 @@ type Store interface {
 	MakeVersionActive(ctx context.Context, recipeID, versionID string) (store.RecipeVersion, error)
 	KeepVersionAsVariant(ctx context.Context, recipeID, versionID, name string) (store.RecipeVersion, error)
 	ArchiveVersion(ctx context.Context, recipeID, versionID, notes string) (store.RecipeVersion, error)
+	FindRecipeByCanonicalURL(ctx context.Context, canonicalURL string) (*store.DuplicateRecipe, error)
+	FindRecipeByNormalizedTitle(ctx context.Context, title string) (*store.DuplicateRecipe, error)
 	SetRecipeHeroImage(ctx context.Context, recipeID string, key *string) (*string, error)
 	ListPendingMediaDeletions(ctx context.Context) ([]string, error)
 	CompletePendingMediaDeletion(ctx context.Context, key string) error
@@ -66,6 +68,7 @@ type Config struct {
 	OIDC               OIDCAuthenticator
 	Importer           RecipeImporter
 	ExperimentEditor   ExperimentEditor
+	HTTPClient         *http.Client
 	Media              media.Store
 	Logger             *slog.Logger
 	Now                func() time.Time
@@ -97,6 +100,7 @@ type Server struct {
 	store            Store
 	importer         RecipeImporter
 	experimentEditor ExperimentEditor
+	httpClient       *http.Client
 	cfg              Config
 	logger           *slog.Logger
 	now              func() time.Time
@@ -123,7 +127,21 @@ func New(st Store, cfg Config, webFS fs.FS) (*Server, error) {
 	}
 	imp := cfg.Importer
 	if imp == nil && cfg.AppEnv == "dev" {
-		imp = importer.New(importer.ImporterOptions{})
+		imp = importer.New(importer.ImporterOptions{
+			HTTPClient: cfg.HTTPClient,
+			Duplicates: st,
+		})
+	} else if dupSetter, ok := imp.(interface{ SetDuplicates(importer.DuplicateFinder) }); ok {
+		dupSetter.SetDuplicates(st)
+	}
+	httpClient := cfg.HTTPClient
+	if httpClient == nil {
+		if hcProvider, ok := imp.(interface{ HTTPClient() *http.Client }); ok {
+			httpClient = hcProvider.HTTPClient()
+		}
+	}
+	if httpClient == nil {
+		httpClient = importer.NewSafeHTTPClient(nil)
 	}
 	expEditor := cfg.ExperimentEditor
 	if expEditor == nil {
@@ -135,6 +153,7 @@ func New(st Store, cfg Config, webFS fs.FS) (*Server, error) {
 		store:            st,
 		importer:         imp,
 		experimentEditor: expEditor,
+		httpClient:       httpClient,
 		cfg:              cfg,
 		logger:           logger,
 		now:              nowFn,

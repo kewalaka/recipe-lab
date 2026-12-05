@@ -115,11 +115,14 @@ export function RecipeDetail({
 
   useEffect(() => {
     setExpTitleDraft(selectedVersion.name);
-    setExpWhatChangedDraft(selectedVersion.what_changed);
+  }, [selectedVersion.id, selectedVersion.name]);
+
+  useEffect(() => {
+    setExpWhatChangedDraft('');
     if (selectedVersion.role === 'archived') {
       setHistoryOpen(true);
     }
-  }, [selectedVersion.id, selectedVersion.name, selectedVersion.what_changed, selectedVersion.role]);
+  }, [selectedVersion.id, selectedVersion.role]);
 
   // Edit form state (Active version only)
   const [title, setTitle] = useState('');
@@ -210,6 +213,7 @@ export function RecipeDetail({
         payload.name = expTitleDraft.trim();
       }
       await updateRecipeVersion(recipe.id, selectedVersion.id, payload);
+      setExpWhatChangedDraft('');
       await syncFreshRecipe(selectedVersion.id);
     } catch (err: unknown) {
       setActionError(err instanceof Error ? err.message : 'Could not update experiment');
@@ -1255,6 +1259,12 @@ export function RecipeDetail({
                   </div>
                 </div>
 
+                {selectedVersion.what_changed && (
+                  <p className="text-sm text-amber-900 bg-white/80 border border-amber-200/80 rounded-xl px-3.5 py-2">
+                    <span className="font-semibold">What changed:</span> {selectedVersion.what_changed}
+                  </p>
+                )}
+
                 <form onSubmit={handleIterateExperiment} className="space-y-2">
                   <label
                     htmlFor="detail-experiment-tweaks"
@@ -1269,7 +1279,7 @@ export function RecipeDetail({
                     required
                     value={expWhatChangedDraft}
                     onChange={(e) => setExpWhatChangedDraft(e.target.value)}
-                    placeholder="Describe tweaks or paste updated recipe notes..."
+                    placeholder="Describe another tweak or paste updated steps/ingredients..."
                     className="w-full min-h-[100px] rounded-xl border border-amber-300 bg-white px-3.5 py-2.5 text-sm text-stone-900 focus:outline-none focus:ring-2 focus:ring-amber-500/30"
                   />
                   <div className="flex justify-end">

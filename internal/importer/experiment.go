@@ -38,8 +38,14 @@ type ExperimentEditResult struct {
 	Notes        string             `json:"notes"`
 }
 
-// Validate checks that the edited experiment version has valid ingredients and steps when the base version has them.
+// Validate checks that the edited experiment version has valid timings, ingredients, and steps.
 func (r ExperimentEditResult) Validate(base store.RecipeVersion) error {
+	if r.PrepTimeMin != nil && *r.PrepTimeMin < 0 {
+		return fmt.Errorf("%w: prep_time_min must not be negative", ErrExperimentEditFailed)
+	}
+	if r.CookTimeMin != nil && *r.CookTimeMin < 0 {
+		return fmt.Errorf("%w: cook_time_min must not be negative", ErrExperimentEditFailed)
+	}
 	if len(base.Ingredients) > 0 {
 		hasIng := false
 		for _, ing := range r.Ingredients {
@@ -102,6 +108,9 @@ func normalizeExperimentResult(res ExperimentEditResult, input ExperimentEditInp
 	if res.WhatChanged == "" {
 		res.WhatChanged = strings.TrimSpace(input.WhatChanged)
 	}
+	if prev := strings.TrimSpace(input.BaseVersion.WhatChanged); prev != "" && !strings.Contains(strings.ToLower(res.WhatChanged), strings.ToLower(prev)) {
+		res.WhatChanged = prev + "; " + res.WhatChanged
+	}
 	if res.Servings <= 0 {
 		if input.BaseVersion.Servings > 0 {
 			res.Servings = input.BaseVersion.Servings
@@ -117,6 +126,12 @@ func normalizeExperimentResult(res ExperimentEditResult, input ExperimentEditInp
 			res.ServingsUnit = "servings"
 		}
 	}
+	if res.PrepTimeMin == nil && input.BaseVersion.PrepTimeMin != nil {
+		res.PrepTimeMin = cloneIntPtr(input.BaseVersion.PrepTimeMin)
+	}
+	if res.CookTimeMin == nil && input.BaseVersion.CookTimeMin != nil {
+		res.CookTimeMin = cloneIntPtr(input.BaseVersion.CookTimeMin)
+	}
 	if res.Ingredients == nil {
 		res.Ingredients = []store.Ingredient{}
 	}
@@ -124,6 +139,9 @@ func normalizeExperimentResult(res ExperimentEditResult, input ExperimentEditInp
 		res.Steps = []store.Step{}
 	}
 	res.Notes = strings.TrimSpace(res.Notes)
+	if res.Notes == "" {
+		res.Notes = strings.TrimSpace(input.BaseVersion.Notes)
+	}
 	return res
 }
 
@@ -565,16 +583,45 @@ func cloneIntPtr(p *int) *int {
 }
 
 func containsIngredientTerm(item, term string) bool {
-	itemLower := strings.ToLower(strings.TrimSpace(item))
-	termLower := strings.ToLower(strings.TrimSpace(term))
-	if itemLower == "" || termLower == "" {
+	itemTokens := tokenizeIngredientWords(item)
+	termTokens := tokenizeIngredientWords(term)
+	if len(itemTokens) == 0 || len(termTokens) == 0 {
 		return false
 	}
-	return strings.Contains(itemLower, termLower) || strings.Contains(termLower, itemLower)
+	return containsAllTokens(itemTokens, termTokens) || containsAllTokens(termTokens, itemTokens)
+}
+
+func tokenizeIngredientWords(s string) []string {
+	return strings.FieldsFunc(strings.ToLower(strings.TrimSpace(s)), func(r rune) bool {
+		return (r < 'a' || r > 'z') && (r < '0' || r > '9')
+	})
+}
+
+func containsAllTokens(haystack, needles []string) bool {
+	if len(needles) == 0 {
+		return false
+	}
+	for _, needle := range needles {
+		found := false
+		for _, tok := range haystack {
+			if tok == needle {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
 }
 
 func replaceTermCaseInsensitive(s, oldTerm, newTerm string) string {
-	re, err := regexp.Compile(`(?i)` + regexp.QuoteMeta(strings.TrimSpace(oldTerm)))
+	trimmed := strings.TrimSpace(oldTerm)
+	if trimmed == "" {
+		return newTerm
+	}
+	re, err := regexp.Compile(`(?i)\b` + regexp.QuoteMeta(trimmed) + `\b`)
 	if err != nil {
 		return newTerm
 	}

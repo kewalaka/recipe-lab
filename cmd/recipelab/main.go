@@ -126,11 +126,13 @@ func main() {
 		}
 		cfg.Importer = importer.New(importer.ImporterOptions{
 			Extractor:  foundryExt,
+			Duplicates: st,
 			FastModel:  fastModel,
 			SmartModel: smartModel,
 		})
 	} else if cfg.AppEnv == "dev" {
 		cfg.Importer = importer.New(importer.ImporterOptions{
+			Duplicates: st,
 			FastModel:  fastModel,
 			SmartModel: smartModel,
 		})

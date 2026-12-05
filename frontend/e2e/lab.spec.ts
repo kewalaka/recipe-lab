@@ -2,23 +2,28 @@ import { expect, test } from '@playwright/test';
 
 test('starts an experiment, inspects side-by-side diffs in Lab, and resolves into Variant, Active, and History', async ({
   page,
+  request,
 }, testInfo) => {
   const suffix = `${Date.now()}-${testInfo.retry}`;
   const recipeTitle = `Brown Butter Cookies ${suffix}`;
 
-  await page.goto('/');
+  // 1. Seed a base Recipe with timing, ingredient, and step
+  const createResp = await request.post('/api/recipes', {
+    headers: { 'X-Requested-With': 'fetch' },
+    data: {
+      title: recipeTitle,
+      servings: 12,
+      servings_unit: 'cookies',
+      prep_time_min: 15,
+      cook_time_min: 12,
+      ingredients: [{ qty: 200, unit: 'g', item: 'caster sugar' }],
+      steps: [{ text: 'Cream butter and sugar until fluffy.' }],
+    },
+  });
+  expect(createResp.ok()).toBeTruthy();
+  const createdRecipe = (await createResp.json()) as { id: string };
 
-  // 1. Create a Recipe with timing, ingredient, and step
-  await page.getByRole('button', { name: 'New Recipe' }).first().click();
-  await page.getByLabel('Title').fill(recipeTitle);
-  await page.getByLabel('Prep (min)').fill('15');
-  await page.getByLabel('Cook (min)').fill('12');
-  await page.getByLabel('Ingredient 1 quantity').fill('200');
-  await page.getByLabel('Ingredient 1 unit').fill('g');
-  await page.getByLabel('Ingredient 1 item').fill('caster sugar');
-  await page.getByLabel('Step 1', { exact: true }).fill('Cream butter and sugar until fluffy.');
-  await page.getByRole('button', { name: 'Save Recipe' }).click();
-
+  await page.goto(`/recipes/${createdRecipe.id}`);
   await expect(page.getByRole('heading', { name: recipeTitle })).toBeVisible();
 
   // 2. Fork an open Experiment from the generous AI text box (no manual ingredient/step form)
@@ -32,14 +37,17 @@ test('starts an experiment, inspects side-by-side diffs in Lab, and resolves int
   await expect(page.getByLabel('Experiment title')).toHaveValue('Brown the butter first reduce');
   await expect(page.getByRole('button', { name: 'Edit' })).toHaveCount(0);
   await expect(page.getByText('150 g')).toBeVisible();
+  await expect(page.getByLabel('Experiment notes and tweaks')).toHaveValue('');
 
-  // Iterate on the Experiment via the generous notes/tweaks text box
-  await page
-    .getByLabel('Experiment notes and tweaks')
-    .fill('Brown the butter first, reduce sugar to 150g, cut cook time by 2 mins');
+  // Iterate on the current Experiment via the blank notes/tweaks text box
+  await page.getByLabel('Experiment notes and tweaks').fill('cut cook time by 2 mins');
   await page.getByRole('button', { name: 'Update Experiment' }).click();
 
   await expect(page.getByText('Cook 10m')).toBeVisible();
+  await expect(page.getByText('150 g')).toBeVisible();
+  await expect(
+    page.getByText('Brown the butter first, reduce sugar to 150g; cut cook time by 2 mins')
+  ).toBeVisible();
   await expect(page.getByTestId('lab-badge-count')).toBeVisible();
 
   // 3. Check the Library "In the Lab" filter pill
@@ -57,7 +65,7 @@ test('starts an experiment, inspects side-by-side diffs in Lab, and resolves int
   const expCard = page.locator('article').filter({ hasText: recipeTitle });
   await expect(expCard).toBeVisible();
   await expect(
-    expCard.getByText('Brown the butter first, reduce sugar to 150g, cut cook time by 2 mins')
+    expCard.getByText('Brown the butter first, reduce sugar to 150g; cut cook time by 2 mins')
   ).toBeVisible();
   await expect(expCard.getByText('Cook: 12m')).toBeVisible();
   await expect(expCard.getByText('Cook: 10m')).toBeVisible();

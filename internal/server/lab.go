@@ -105,9 +105,20 @@ func (s *Server) handleCreateExperiment(w http.ResponseWriter, r *http.Request) 
 	if name == "" {
 		name = edited.Name
 	}
+	prepMin := edited.PrepTimeMin
+	if prepMin == nil {
+		prepMin = parentVersion.PrepTimeMin
+	}
+	cookMin := edited.CookTimeMin
+	if cookMin == nil {
+		cookMin = parentVersion.CookTimeMin
+	}
 	notes := strings.TrimSpace(req.Notes)
 	if notes == "" {
-		notes = edited.Notes
+		notes = strings.TrimSpace(edited.Notes)
+	}
+	if notes == "" {
+		notes = parentVersion.Notes
 	}
 
 	user := authenticatedUser(r.Context())
@@ -117,8 +128,8 @@ func (s *Server) handleCreateExperiment(w http.ResponseWriter, r *http.Request) 
 		ParentVersionID: parentVersion.ID,
 		Servings:        &edited.Servings,
 		ServingsUnit:    &edited.ServingsUnit,
-		PrepTimeMin:     store.OptionalInt{Set: true, Value: edited.PrepTimeMin},
-		CookTimeMin:     store.OptionalInt{Set: true, Value: edited.CookTimeMin},
+		PrepTimeMin:     store.OptionalInt{Set: true, Value: prepMin},
+		CookTimeMin:     store.OptionalInt{Set: true, Value: cookMin},
 		Ingredients:     &edited.Ingredients,
 		Steps:           &edited.Steps,
 		Notes:           notes,

@@ -440,30 +440,49 @@ func TestExperimentAIEditorSeamAndGracefulErrors(t *testing.T) {
 	s := newTestStore(t, "stu@example.com")
 
 	var editorCalls int
+	var capturedInputs []importer.ExperimentEditInput
 	editor := &mockExperimentEditor{
 		fn: func(_ context.Context, input importer.ExperimentEditInput) (importer.ExperimentEditResult, error) {
 			editorCalls++
+			capturedInputs = append(capturedInputs, input)
 			if input.WhatChanged == "trigger-upstream-failure" {
 				return importer.ExperimentEditResult{}, errors.New("foundry timeout")
 			}
-			cook := 10
-			qtyButter := 115.0
-			qtyGarlic := 4.0
+			if editorCalls == 1 {
+				cook := 10
+				qtyButter := 115.0
+				qtyGarlic := 4.0
+				return importer.ExperimentEditResult{
+					Name:         "Brown butter & 2x garlic",
+					WhatChanged:  "Browned butter, doubled garlic, 10m bake",
+					Servings:     input.BaseVersion.Servings,
+					ServingsUnit: input.BaseVersion.ServingsUnit,
+					PrepTimeMin:  nil, // should fall back to base version prep_time_min (15)
+					CookTimeMin:  &cook,
+					Ingredients: []store.Ingredient{
+						{Qty: &qtyButter, Unit: "g", Item: "brown butter"},
+						{Qty: &qtyGarlic, Unit: "cloves", Item: "garlic"},
+					},
+					Steps: []store.Step{
+						{Text: "Roast with brown butter and 4 cloves garlic for 10 minutes."},
+					},
+					Notes: "", // should fall back to base version notes ("Base flatbread note")
+				}, nil
+			}
+			// Second call: iterating the existing experiment version.
+			ings := append([]store.Ingredient{}, input.BaseVersion.Ingredients...)
+			qtySalt := 5.0
+			ings = append(ings, store.Ingredient{Qty: &qtySalt, Unit: "g", Item: "flaky sea salt"})
 			return importer.ExperimentEditResult{
-				Name:         "Brown butter & 2x garlic",
-				WhatChanged:  input.WhatChanged,
-				Servings:     input.BaseVersion.Servings,
-				ServingsUnit: input.BaseVersion.ServingsUnit,
-				PrepTimeMin:  input.BaseVersion.PrepTimeMin,
-				CookTimeMin:  &cook,
-				Ingredients: []store.Ingredient{
-					{Qty: &qtyButter, Unit: "g", Item: "brown butter"},
-					{Qty: &qtyGarlic, Unit: "cloves", Item: "garlic"},
-				},
-				Steps: []store.Step{
-					{Text: "Roast with brown butter and 4 cloves garlic for 10 minutes."},
-				},
-				Notes: "AI-edited experiment note",
+				Name:         input.BaseVersion.Name,
+				WhatChanged:  "Added flaky sea salt",
+				Servings:     0,  // should preserve current experiment servings
+				ServingsUnit: "", // should preserve current experiment servings_unit
+				PrepTimeMin:  nil,
+				CookTimeMin:  nil,
+				Ingredients:  ings,
+				Steps:        input.BaseVersion.Steps,
+				Notes:        "",
 			}, nil
 		},
 	}
@@ -490,7 +509,8 @@ func TestExperimentAIEditorSeamAndGracefulErrors(t *testing.T) {
 		],
 		"steps": [
 			{"text": "Bake with butter and garlic for 15 minutes."}
-		]
+		],
+		"notes": "Base flatbread note"
 	}`)))
 	if createRec.Code != http.StatusCreated {
 		t.Fatalf("create recipe failed (%d): %s", createRec.Code, createRec.Body.String())
@@ -500,7 +520,7 @@ func TestExperimentAIEditorSeamAndGracefulErrors(t *testing.T) {
 		t.Fatalf("decode recipe: %v", err)
 	}
 
-	// 1. Start Experiment via AI editor seam
+	// 1. Start Experiment via AI editor seam (with summarised WhatChanged and nil prep_time_min / empty notes)
 	expRec := httptest.NewRecorder()
 	srv.ServeHTTP(expRec, httptest.NewRequest(http.MethodPost, "/api/recipes/"+rec.ID+"/experiments", bytes.NewBufferString(`{
 		"what_changed": "swap butter for brown butter, double the garlic, cut bake time by 5 mins"
@@ -515,20 +535,57 @@ func TestExperimentAIEditorSeamAndGracefulErrors(t *testing.T) {
 	if exp.Name != "Brown butter & 2x garlic" || exp.CookTimeMin == nil || *exp.CookTimeMin != 10 {
 		t.Fatalf("expected AI-edited title and cook_time_min=10, got %+v", exp)
 	}
+	if exp.PrepTimeMin == nil || *exp.PrepTimeMin != 15 {
+		t.Fatalf("expected prep_time_min=15 preserved when AI returns nil, got %v", exp.PrepTimeMin)
+	}
+	if exp.Notes != "Base flatbread note" {
+		t.Fatalf("expected notes preserved when AI returns empty string, got %q", exp.Notes)
+	}
+	if exp.WhatChanged != "Browned butter, doubled garlic, 10m bake" {
+		t.Fatalf("expected summarised what_changed, got %q", exp.WhatChanged)
+	}
 	if len(exp.Ingredients) != 2 || exp.Ingredients[0].Item != "brown butter" || *exp.Ingredients[1].Qty != 4 {
 		t.Fatalf("expected AI-edited ingredients on experiment, got %+v", exp.Ingredients)
 	}
 
-	// 2. Iterate Experiment via PATCH with what_changed
+	// 2. Iterate Experiment via PATCH with a new tweak ("add flaky sea salt"):
+	//    Verify BaseVersion passed to ExperimentEditor is the current Experiment version (NOT Active),
+	//    preserving prior experiment edits, timings, notes, and combining WhatChanged.
 	iterRec := httptest.NewRecorder()
 	srv.ServeHTTP(iterRec, httptest.NewRequest(http.MethodPatch, "/api/recipes/"+rec.ID+"/versions/"+exp.ID, bytes.NewBufferString(`{
-		"what_changed": "swap butter for brown butter, double the garlic, cut bake time by 5 mins, add flaky sea salt"
+		"what_changed": "add flaky sea salt"
 	}`)))
 	if iterRec.Code != http.StatusOK {
 		t.Fatalf("expected 200 from iterating experiment via PATCH, got %d: %s", iterRec.Code, iterRec.Body.String())
 	}
 	if editorCalls != 2 {
 		t.Fatalf("expected ExperimentEditor to be called twice (create + iterate), got %d", editorCalls)
+	}
+	if capturedInputs[1].BaseVersion.ID != exp.ID {
+		t.Fatalf("expected iterate BaseVersion to be current experiment %q, got %q", exp.ID, capturedInputs[1].BaseVersion.ID)
+	}
+	var iterated store.RecipeVersion
+	if err := json.Unmarshal(iterRec.Body.Bytes(), &iterated); err != nil {
+		t.Fatalf("decode iterated experiment: %v", err)
+	}
+	if len(iterated.Ingredients) != 3 || iterated.Ingredients[0].Item != "brown butter" || *iterated.Ingredients[1].Qty != 4 || iterated.Ingredients[2].Item != "flaky sea salt" {
+		t.Fatalf("expected iterated experiment to preserve prior edits and add flaky sea salt, got %+v", iterated.Ingredients)
+	}
+	if iterated.WhatChanged != "Browned butter, doubled garlic, 10m bake; Added flaky sea salt" {
+		t.Fatalf("expected combined what_changed history, got %q", iterated.WhatChanged)
+	}
+	if iterated.PrepTimeMin == nil || *iterated.PrepTimeMin != 15 || iterated.CookTimeMin == nil || *iterated.CookTimeMin != 10 {
+		t.Fatalf("expected prep=15 and cook=10 preserved on iterate, got prep=%v cook=%v", iterated.PrepTimeMin, iterated.CookTimeMin)
+	}
+	if iterated.Notes != "Base flatbread note" {
+		t.Fatalf("expected notes preserved on iterate, got %q", iterated.Notes)
+	}
+
+	// Verify undocumented status=in_lab alias is rejected with 400 Bad Request.
+	badStatusRec := httptest.NewRecorder()
+	srv.ServeHTTP(badStatusRec, httptest.NewRequest(http.MethodGet, "/api/recipes?status=in_lab", nil))
+	if badStatusRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for removed status=in_lab alias, got %d", badStatusRec.Code)
 	}
 
 	// 3. Upstream AI failure returns 502 Bad Gateway

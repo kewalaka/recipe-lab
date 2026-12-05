@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,18 +16,19 @@ import (
 )
 
 type createRecipeRequest struct {
-	Title        string                    `json:"title"`
-	Description  string                    `json:"description"`
-	Servings     float64                   `json:"servings"`
-	ServingsUnit string                    `json:"servings_unit"`
-	PrepTimeMin  *int                      `json:"prep_time_min"`
-	CookTimeMin  *int                      `json:"cook_time_min"`
-	Ingredients  []store.Ingredient        `json:"ingredients"`
-	Steps        []store.Step              `json:"steps"`
-	Notes        string                    `json:"notes"`
-	Sources      []store.RecipeSourceInput `json:"sources"`
-	Tags         []string                  `json:"tags"`
-	InCookNext   bool                      `json:"in_cook_next"`
+	Title             string                    `json:"title"`
+	Description       string                    `json:"description"`
+	Servings          float64                   `json:"servings"`
+	ServingsUnit      string                    `json:"servings_unit"`
+	PrepTimeMin       *int                      `json:"prep_time_min"`
+	CookTimeMin       *int                      `json:"cook_time_min"`
+	Ingredients       []store.Ingredient        `json:"ingredients"`
+	Steps             []store.Step              `json:"steps"`
+	Notes             string                    `json:"notes"`
+	Sources           []store.RecipeSourceInput `json:"sources"`
+	Tags              []string                  `json:"tags"`
+	InCookNext        bool                      `json:"in_cook_next"`
+	CandidateImageURL string                    `json:"candidate_image_url"`
 }
 
 type patchRecipeRequest struct {
@@ -108,7 +110,75 @@ func (s *Server) handleCreateRecipe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if candidateImageURL := strings.TrimSpace(req.CandidateImageURL); candidateImageURL != "" && s.cfg.Media != nil {
+		if updated, ok := s.attachCandidateHeroImage(r.Context(), recipe.ID, candidateImageURL); ok {
+			recipe = updated
+		}
+	}
+
 	writeJSON(w, http.StatusCreated, recipe)
+}
+
+func (s *Server) attachCandidateHeroImage(ctx context.Context, recipeID, imageURL string) (store.Recipe, bool) {
+	select {
+	case s.imageSem <- struct{}{}:
+		defer func() { <-s.imageSem }()
+	case <-ctx.Done():
+		s.logger.Warn("candidate hero image skipped due to canceled context", "recipe_id", recipeID, "image_url", imageURL)
+		return store.Recipe{}, false
+	}
+
+	rawBytes, err := importer.FetchImage(ctx, s.httpClient, imageURL, media.MaxUploadBytes)
+	if err != nil {
+		s.logger.Warn("candidate hero image fetch failed; saving recipe without hero photo",
+			"recipe_id", recipeID,
+			"image_url", imageURL,
+			"error", err,
+		)
+		return store.Recipe{}, false
+	}
+
+	jpegBytes, err := media.ProcessHeroImage(bytes.NewReader(rawBytes))
+	if err != nil {
+		s.logger.Warn("candidate hero image processing failed; saving recipe without hero photo",
+			"recipe_id", recipeID,
+			"image_url", imageURL,
+			"error", err,
+		)
+		return store.Recipe{}, false
+	}
+
+	key := fmt.Sprintf("recipes/%s/%s.jpg", recipeID, uuid.NewString())
+	if err := s.cfg.Media.Put(ctx, key, jpegBytes); err != nil {
+		s.logger.Warn("candidate hero image storage failed; saving recipe without hero photo",
+			"recipe_id", recipeID,
+			"image_url", imageURL,
+			"error", err,
+		)
+		return store.Recipe{}, false
+	}
+
+	if _, err := s.store.SetRecipeHeroImage(ctx, recipeID, &key); err != nil {
+		_ = s.cfg.Media.Delete(context.Background(), key)
+		s.logger.Warn("candidate hero image db update failed; saving recipe without hero photo",
+			"recipe_id", recipeID,
+			"image_url", imageURL,
+			"error", err,
+		)
+		return store.Recipe{}, false
+	}
+
+	s.ReconcilePendingMediaDeletions(ctx)
+
+	updated, err := s.store.GetRecipe(ctx, recipeID)
+	if err != nil {
+		s.logger.Warn("failed to reload recipe after candidate hero image update",
+			"recipe_id", recipeID,
+			"error", err,
+		)
+		return store.Recipe{}, false
+	}
+	return updated, true
 }
 
 func (s *Server) handleListRecipes(w http.ResponseWriter, r *http.Request) {
@@ -261,14 +331,9 @@ func (s *Server) handlePatchRecipeVersion(w http.ResponseWriter, r *http.Request
 	}
 
 	// When iterating an open Experiment via its freeform what_changed text box
-	// (without manual ingredient/step arrays), derive the updated structured
-	// version from the Experiment's base version using the AI editor.
-	if req.WhatChanged != nil &&
-		req.Ingredients == nil &&
-		req.Steps == nil &&
-		req.Servings == nil &&
-		!req.PrepTimeMin.Set &&
-		!req.CookTimeMin.Set {
+	// (without manual ingredient/step arrays), apply the new tweak directly
+	// to the current Experiment version using the AI editor.
+	if req.WhatChanged != nil && req.Ingredients == nil && req.Steps == nil {
 		recipe, err := s.store.GetRecipe(r.Context(), recipeID)
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "recipe version not found")
@@ -302,18 +367,9 @@ func (s *Server) handlePatchRecipeVersion(w http.ResponseWriter, r *http.Request
 				writeError(w, http.StatusServiceUnavailable, "experiment AI editor is not configured")
 				return
 			}
-			baseVersion := recipe.ActiveVersion
-			if target.ParentVersionID != nil {
-				for _, v := range recipe.Versions {
-					if v.ID == *target.ParentVersionID {
-						baseVersion = v
-						break
-					}
-				}
-			}
 			edited, err := s.experimentEditor.EditExperiment(r.Context(), importer.ExperimentEditInput{
 				RecipeTitle: recipe.Title,
-				BaseVersion: baseVersion,
+				BaseVersion: *target,
 				WhatChanged: *req.WhatChanged,
 			})
 			if err != nil {
@@ -325,17 +381,32 @@ func (s *Server) handlePatchRecipeVersion(w http.ResponseWriter, r *http.Request
 				writeError(w, http.StatusBadGateway, "failed to apply experiment changes")
 				return
 			}
-			req.Servings = &edited.Servings
-			req.ServingsUnit = &edited.ServingsUnit
-			req.PrepTimeMin = store.OptionalInt{Set: true, Value: edited.PrepTimeMin}
-			req.CookTimeMin = store.OptionalInt{Set: true, Value: edited.CookTimeMin}
+			if req.Servings == nil && edited.Servings > 0 {
+				req.Servings = &edited.Servings
+			}
+			if req.ServingsUnit == nil && strings.TrimSpace(edited.ServingsUnit) != "" {
+				req.ServingsUnit = &edited.ServingsUnit
+			}
+			if !req.PrepTimeMin.Set && edited.PrepTimeMin != nil {
+				req.PrepTimeMin = store.OptionalInt{Set: true, Value: edited.PrepTimeMin}
+			}
+			if !req.CookTimeMin.Set && edited.CookTimeMin != nil {
+				req.CookTimeMin = store.OptionalInt{Set: true, Value: edited.CookTimeMin}
+			}
 			req.Ingredients = &edited.Ingredients
 			req.Steps = &edited.Steps
-			req.WhatChanged = &edited.WhatChanged
-			if req.Notes == nil {
+			combinedWhatChanged := strings.TrimSpace(edited.WhatChanged)
+			if combinedWhatChanged == "" {
+				combinedWhatChanged = strings.TrimSpace(*req.WhatChanged)
+			}
+			if prev := strings.TrimSpace(target.WhatChanged); prev != "" && !strings.Contains(strings.ToLower(combinedWhatChanged), strings.ToLower(prev)) {
+				combinedWhatChanged = prev + "; " + combinedWhatChanged
+			}
+			req.WhatChanged = &combinedWhatChanged
+			if req.Notes == nil && strings.TrimSpace(edited.Notes) != "" {
 				req.Notes = &edited.Notes
 			}
-			if req.Name == nil && target.Name == store.GenerateExperimentTitle(target.WhatChanged) {
+			if req.Name == nil && strings.TrimSpace(target.Name) == "" {
 				req.Name = &edited.Name
 			}
 		}

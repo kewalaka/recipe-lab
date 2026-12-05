@@ -291,8 +291,9 @@ Creates a new **Recipe** (starting **Untried**, `is_tried: false`) with its **Ac
 - `title` (required): non-empty string.
 - `servings` (optional): defaults to `4` when omitted or `0`; must not be negative.
 - `in_cook_next` (optional): boolean, pins the newly created **Recipe** to the **Cook Next** queue when `true`.
+- `candidate_image_url` (optional): candidate hero photo URL from `POST /api/import`. When provided, the server fetches the image via the shared SSRF-safe HTTP client (up to 10 MB), normalizes EXIF orientation, resizes to `1600px` max width, encodes as JPEG, and attaches `hero_image_key`. Any fetch, SSRF, decode, or storage failure is logged and never blocks saving the **Recipe**.
 - `ingredients[].original_text` (optional): original source text preserved when an imported ingredient was converted to NZ/UK metric units or terminology.
-- `sources[].kind`: one of `url`, `wayback`, `book`, `person`; `sources[].label` is required.
+- `sources[].kind`: one of `url`, `wayback`, `book`, `person`; `sources[].label` is required. `sources[].canonical_url` is computed automatically for `url`/`wayback` **Sources** when omitted.
 
 **Response (`201 Created`)**
 
@@ -606,14 +607,29 @@ Fetches a recipe URL (via an SSRF-safe HTTP client blocking loopback, RFC 1918 p
 {
   "url": "https://example.com/coriander-chicken-tacos",
   "text": "",
-  "retry_smarter": false
+  "retry_smarter": false,
+  "ignore_duplicate": false,
+  "try_wayback": false,
+  "attached_source": {
+    "kind": "url",
+    "label": "example.com",
+    "url": "https://example.com/coriander-chicken-tacos",
+    "canonical_url": "https://example.com/coriander-chicken-tacos"
+  }
 }
 ```
 
 - Provide either `url` (`http://` or `https://`) or `text` (non-empty pasted recipe text).
 - `retry_smarter` (optional): when `true` (triggered by the user clicking **"Try again"** in the review UI), skips `gpt-5.4-nano` and runs the extraction directly with `gpt-5.4-mini`.
+- `ignore_duplicate` (optional): when `true`, bypasses the Stage 1 pre-fetch canonical URL duplicate check and extracts the recipe anyway.
+- `try_wayback` (optional): when `true`, queries the Wayback Machine availability/CDX API via the SSRF-safe HTTP client, fetches the closest archived HTTP 200 snapshot, extracts the recipe, and attaches both the original `url` **Source** and the archived `wayback` **Source** to `draft.sources`.
+- `attached_source` (optional): preserves the original URL **Source** on the resulting `draft.sources` when extracting pasted recipe text after a `blocked`, `dead`, or `not_recipe` URL outcome.
 
-**Response (`200 OK`)**
+**Discriminated Domain Outcomes (`200 OK`)**
+
+All 5 domain outcomes return `200 OK` discriminated by `status`:
+
+1. **`status: "ok"`** — Structured recipe draft ready for review, with optional Stage 2 normalized-title `possible_duplicate` warning (`{ "id": "...", "title": "..." } | null`) and optional `draft.candidate_image_url`:
 
 ```json
 {
@@ -667,7 +683,62 @@ Fetches a recipe URL (via an SSRF-safe HTTP client blocking loopback, RFC 1918 p
 }
 ```
 
-**Errors**: `400` on missing/invalid input or SSRF-blocked non-public URL, `401` when unauthenticated, `413` when the upstream response body exceeds the 5 MB limit, `422` when no complete recipe is found (`ErrNoRecipeFound`), `502` when upstream URL fetch or AI extraction fails, `503` when recipe import is not configured.
+2. **`status: "duplicate"`** — Stage 1 pre-fetch canonical URL match against an existing non-**Retired** **Recipe** (normalized across `http`/`https`, `www.`, trailing `/`, tracking query params `utm_*`/`fbclid`/`gclid`, and `#wprm`/`#tasty`/`#recipe` fragments) with zero upstream HTTP fetch and zero AI cost:
+
+```json
+{
+  "status": "duplicate",
+  "existing_recipe": {
+    "id": "uuid",
+    "title": "Coriander Lime Chicken Tacos"
+  }
+}
+```
+
+3. **`status: "dead"`** — Upstream `404`/`410`/`5xx`/DNS/timeout failure, closed storefront notice, or soft-dead redirect (deep recipe URL redirecting to `/`, a generic category/hub page, or `/search`):
+
+```json
+{
+  "status": "dead",
+  "url": "https://example.com/recipes/old-tacos",
+  "reason": "That recipe link redirected to a generic landing or search page instead of a recipe.",
+  "can_try_wayback": true
+}
+```
+
+4. **`status: "blocked"`** — Upstream `401`/`402`/`403`/`202`/`429` paywall, WAF/Cloudflare challenge, or JS-only shell. Returns `attached_source` so the client can transition straight to **"Paste recipe text"** with the original URL pre-attached:
+
+```json
+{
+  "status": "blocked",
+  "url": "https://example.com/recipes/paywalled-tacos",
+  "reason": "This site blocked automated access (paywall or bot protection). Copy and paste the recipe text below — we have already attached the original link as a Source.",
+  "attached_source": {
+    "kind": "url",
+    "label": "example.com",
+    "url": "https://example.com/recipes/paywalled-tacos",
+    "canonical_url": "https://example.com/recipes/paywalled-tacos"
+  }
+}
+```
+
+5. **`status: "not_recipe"`** — Extractor determined `is_recipe == false` (or no structured recipe could be extracted):
+
+```json
+{
+  "status": "not_recipe",
+  "url": "https://example.com/articles/cast-iron-seasoning",
+  "reason": "This looks like an article about cast-iron seasoning rather than a recipe.",
+  "attached_source": {
+    "kind": "url",
+    "label": "How to Season Cast Iron",
+    "url": "https://example.com/articles/cast-iron-seasoning",
+    "canonical_url": "https://example.com/articles/cast-iron-seasoning"
+  }
+}
+```
+
+**Errors**: `400` on missing/invalid input or SSRF-blocked non-public URL, `401` when unauthenticated, `413` when the upstream response body exceeds the 5 MB limit, `502` when AI extraction fails unexpectedly, `503` when recipe import is not configured.
 
 ## Meals & Ideas
 
