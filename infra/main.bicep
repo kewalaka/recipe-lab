@@ -103,10 +103,12 @@ var baseContainerEnv = [
   { name: 'AZURE_LITESTREAM_CONTAINER', value: litestreamContainerName }
   { name: 'AZURE_IMAGES_CONTAINER', value: heroImagesContainerName }
   { name: 'AZURE_OPENAI_ENDPOINT', value: aiGatewayOpenAiEndpoint }
-  { name: 'AZURE_OPENAI_MODEL_FAST', value: 'recipelab-fast' }
-  { name: 'AZURE_OPENAI_MODEL_SMART', value: 'recipelab-smart' }
+  { name: 'AZURE_OPENAI_MODEL_FAST', value: aiGatewayAliasNano.name }
+  { name: 'AZURE_OPENAI_MODEL_SMART', value: aiGatewayAliasMini.name }
   { name: 'OTEL_SERVICE_NAME', value: namePrefix }
   { name: 'OTEL_EXPORTER_OTLP_METRICS_ENDPOINT', value: otlpMetricsEndpoint }
+  { name: 'OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE', value: 'delta' }
+  { name: 'OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION', value: 'base2_exponential_bucket_histogram' }
   { name: 'OTEL_EXPORTER_OTLP_TRACES_ENDPOINT', value: otlpTracesEndpoint }
   { name: 'OTEL_EXPORTER_OTLP_LOGS_ENDPOINT', value: otlpLogsEndpoint }
   { name: 'APPLICATIONINSIGHTS_CONNECTION_STRING', value: appInsights.properties.ConnectionString }
