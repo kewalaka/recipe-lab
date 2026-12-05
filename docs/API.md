@@ -346,7 +346,40 @@ Creates a new **Recipe** (starting **Untried**, `is_tried: false`) with its **Ac
     "created_by": "stu@example.com",
     "created_at": "2026-01-01T00:00:00Z",
     "updated_at": "2026-01-01T00:00:00Z"
-  }
+  },
+  "versions": [
+    {
+      "id": "uuid",
+      "recipe_id": "uuid",
+      "role": "active",
+      "name": "",
+      "servings": 8,
+      "servings_unit": "slices",
+      "prep_time_min": 30,
+      "cook_time_min": 25,
+      "ingredients": [
+        {
+          "group": "Dough",
+          "qty": 500,
+          "unit": "g",
+          "item": "strong bread flour",
+          "note": "high protein"
+        }
+      ],
+      "steps": [
+        {
+          "section": "Mix",
+          "text": "Whisk flour, water, and starter until shaggy."
+        }
+      ],
+      "notes": "Finish with flaky sea salt.",
+      "what_changed": "",
+      "parent_version_id": null,
+      "created_by": "stu@example.com",
+      "created_at": "2026-01-01T00:00:00Z",
+      "updated_at": "2026-01-01T00:00:00Z"
+    }
+  ]
 }
 ```
 
@@ -354,7 +387,7 @@ Creates a new **Recipe** (starting **Untried**, `is_tried: false`) with its **Ac
 
 ### `GET /api/recipes/{id}`
 
-Returns a **Recipe** by ID with its **Active** **Recipe Version**, **Sources**, and `tags`.
+Returns a **Recipe** by ID with its **Active** **Recipe Version**, all **Recipe Versions** (`versions`, ordered with `active` first, then `variant`, `experiment`, `archived`), **Sources**, and `tags`.
 
 **Response (`200 OK`)**: Same JSON shape as `POST /api/recipes`.
 

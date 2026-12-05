@@ -465,8 +465,8 @@ func TestIdeasExcludesRetiredUpcomingPlannedAndCookNextAndSupportsScopes(t *test
 		return r
 	}
 
-	rEligibleUntried := create("Untried Pierogi", false, false, false, false)
-	rEligibleFavTried := create("Favourite Risotto", true, true, false, false)
+	_ = create("Untried Pierogi", false, false, false, false)
+	_ = create("Favourite Risotto", true, true, false, false)
 	rPastPlannedEligible := create("Past Planned Gnocchi", false, true, false, false)
 	rExcludedCookNext := create("Cook Next Ramen", false, true, false, true)
 	rExcludedUpcoming := create("Upcoming Paella", false, true, false, false)
@@ -548,9 +548,143 @@ func TestIdeasExcludesRetiredUpcomingPlannedAndCookNextAndSupportsScopes(t *test
 	if badScope.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for invalid ideas scope, got %d", badScope.Code)
 	}
+}
 
-	_ = rEligibleUntried
-	_ = rEligibleFavTried
+func TestCookedByDisplayNameResolutionAndRecipeVersionsInGetRecipe(t *testing.T) {
+	s := newTestStore(t, "stu@example.com", "pete@example.com")
+	ctx := context.Background()
+
+	if _, err := s.DB().ExecContext(ctx, `UPDATE household_members SET display_name = 'Pete' WHERE email = 'pete@example.com'`); err != nil {
+		t.Fatalf("update pete display_name: %v", err)
+	}
+
+	srv, err := server.New(s, server.Config{
+		AppEnv:       "dev",
+		DevUserEmail: "stu@example.com",
+	}, nil)
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/recipes", bytes.NewBufferString(`{"title":"Dan Dan Noodles","servings":4}`)))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create recipe failed (%d): %s", rec.Code, rec.Body.String())
+	}
+	var created store.Recipe
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode created recipe: %v", err)
+	}
+
+	// Insert a variant Recipe Version and verify GET /api/recipes/{id} returns both active and variant in versions[].
+	if _, err := s.DB().ExecContext(ctx, `
+		INSERT INTO recipe_versions (
+			id, recipe_id, role, name, servings, servings_unit,
+			ingredients_json, steps_json, notes, what_changed,
+			parent_version_id, created_by, created_at, updated_at
+		) VALUES (
+			'var-spicy-1', ?, 'variant', 'Extra Mala', 2, 'bowls',
+			'[{"qty":2,"unit":"tbsp","item":"chili oil"}]',
+			'[{"text":"Toss noodles with chili oil."}]',
+			'Double Sichuan peppercorn', 'Added extra mala oil',
+			?, 'stu@example.com', '2026-03-01T00:00:00Z', '2026-03-01T00:00:00Z'
+		)
+	`, created.ID, created.ActiveVersion.ID); err != nil {
+		t.Fatalf("insert variant version: %v", err)
+	}
+
+	getRec := httptest.NewRecorder()
+	srv.ServeHTTP(getRec, httptest.NewRequest(http.MethodGet, "/api/recipes/"+created.ID, nil))
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/recipes/%s failed (%d): %s", created.ID, getRec.Code, getRec.Body.String())
+	}
+	var loaded store.Recipe
+	if err := json.Unmarshal(getRec.Body.Bytes(), &loaded); err != nil {
+		t.Fatalf("decode loaded recipe: %v", err)
+	}
+	if len(loaded.Versions) != 2 {
+		t.Fatalf("expected 2 versions in GET /api/recipes/{id}, got %d: %+v", len(loaded.Versions), loaded.Versions)
+	}
+	if loaded.Versions[0].ID != created.ActiveVersion.ID || loaded.Versions[1].ID != "var-spicy-1" {
+		t.Fatalf("expected [active, variant] versions order, got [%s, %s]", loaded.Versions[0].ID, loaded.Versions[1].ID)
+	}
+
+	// Verify POST /api/meals with display_name ("Pete") resolves cooked_by to pete@example.com.
+	cookByDisplayRec := httptest.NewRecorder()
+	srv.ServeHTTP(cookByDisplayRec, httptest.NewRequest(http.MethodPost, "/api/meals", bytes.NewBufferString(`{
+		"meal_date": "2026-03-20",
+		"recipe_id": "`+created.ID+`",
+		"version_id": "var-spicy-1",
+		"status": "cooked",
+		"cooked_by": "Pete"
+	}`)))
+	if cookByDisplayRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 logging cook by display_name, got %d: %s", cookByDisplayRec.Code, cookByDisplayRec.Body.String())
+	}
+	var mealByDisplay store.MealEntry
+	if err := json.Unmarshal(cookByDisplayRec.Body.Bytes(), &mealByDisplay); err != nil {
+		t.Fatalf("decode meal by display: %v", err)
+	}
+	if mealByDisplay.CookedBy == nil || *mealByDisplay.CookedBy != "pete@example.com" || mealByDisplay.CookedByName != "Pete" {
+		t.Fatalf("expected cooked_by resolved to pete@example.com ('Pete'), got %+v", mealByDisplay)
+	}
+	if mealByDisplay.VersionID != "var-spicy-1" {
+		t.Fatalf("expected version_id 'var-spicy-1', got %q", mealByDisplay.VersionID)
+	}
+
+	// Verify custom cook string (e.g., "Stu & Pete") preserves casing in both cooked_by and cooked_by_name.
+	patchCustomCookRec := httptest.NewRecorder()
+	srv.ServeHTTP(patchCustomCookRec, httptest.NewRequest(http.MethodPatch, "/api/meals/"+mealByDisplay.ID, bytes.NewBufferString(`{
+		"cooked_by": "Stu & Pete"
+	}`)))
+	if patchCustomCookRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 patching custom cooked_by, got %d: %s", patchCustomCookRec.Code, patchCustomCookRec.Body.String())
+	}
+	var customCookMeal store.MealEntry
+	if err := json.Unmarshal(patchCustomCookRec.Body.Bytes(), &customCookMeal); err != nil {
+		t.Fatalf("decode custom cook meal: %v", err)
+	}
+	if customCookMeal.CookedBy == nil || *customCookMeal.CookedBy != "Stu & Pete" || customCookMeal.CookedByName != "Stu & Pete" {
+		t.Fatalf("expected custom cooked_by 'Stu & Pete' preserved, got %+v", customCookMeal)
+	}
+
+	// Verify lowercase/multibyte custom names ("de Silva", "Élodie") are returned verbatim without defaultDisplayName corruption.
+	for _, customName := range []string{"de Silva", "Élodie"} {
+		patchNameRec := httptest.NewRecorder()
+		srv.ServeHTTP(patchNameRec, httptest.NewRequest(http.MethodPatch, "/api/meals/"+mealByDisplay.ID, bytes.NewBufferString(`{
+			"cooked_by": "`+customName+`"
+		}`)))
+		if patchNameRec.Code != http.StatusOK {
+			t.Fatalf("expected 200 patching custom cooked_by %q, got %d: %s", customName, patchNameRec.Code, patchNameRec.Body.String())
+		}
+		var namedMeal store.MealEntry
+		if err := json.Unmarshal(patchNameRec.Body.Bytes(), &namedMeal); err != nil {
+			t.Fatalf("decode named meal: %v", err)
+		}
+		if namedMeal.CookedBy == nil || *namedMeal.CookedBy != customName || namedMeal.CookedByName != customName {
+			t.Fatalf("expected custom cooked_by %q preserved verbatim, got cooked_by=%v cooked_by_name=%q",
+				customName, namedMeal.CookedBy, namedMeal.CookedByName)
+		}
+	}
+
+	// Verify duplicate display_name across members does not arbitrarily resolve to the wrong member's email.
+	if _, err := s.DB().ExecContext(ctx, `UPDATE household_members SET display_name = 'Alex' WHERE email IN ('stu@example.com', 'pete@example.com')`); err != nil {
+		t.Fatalf("update duplicate display_name: %v", err)
+	}
+	dupRec := httptest.NewRecorder()
+	srv.ServeHTTP(dupRec, httptest.NewRequest(http.MethodPatch, "/api/meals/"+mealByDisplay.ID, bytes.NewBufferString(`{
+		"cooked_by": "Alex"
+	}`)))
+	if dupRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 patching ambiguous display_name, got %d: %s", dupRec.Code, dupRec.Body.String())
+	}
+	var dupMeal store.MealEntry
+	if err := json.Unmarshal(dupRec.Body.Bytes(), &dupMeal); err != nil {
+		t.Fatalf("decode dupMeal: %v", err)
+	}
+	if dupMeal.CookedBy == nil || *dupMeal.CookedBy != "Alex" || dupMeal.CookedByName != "Alex" {
+		t.Fatalf("expected ambiguous display_name 'Alex' to stay 'Alex' instead of guessing a member email, got %+v", dupMeal)
+	}
 }
 
 func TestLibraryCookedRecencySorts(t *testing.T) {
