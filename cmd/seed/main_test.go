@@ -62,6 +62,11 @@ func (f *fixtureExtractor) ExtractWithModel(_ context.Context, _ string, input i
 			Steps:        []store.Step{{Text: "Sear the beef fillet."}, {Text: "Wrap in pastry and bake until golden."}},
 			Notes:        "Rest 10 minutes before carving.",
 			Tags:         []string{"beef", "dinner", "british"},
+			Model:        "gpt-5.4-mini",
+			InputTokens:  410,
+			OutputTokens: 185,
+			FinishReason: "stop",
+			LatencyMs:    120,
 		}, nil
 
 	case strings.Contains(targetURL, "dead-404-dauphinoise") || strings.Contains(targetURL, "potato dauphinoise"):
@@ -986,3 +991,157 @@ func TestRunCLISubcommands(t *testing.T) {
 		t.Fatalf("unexpected load CLI run 2 output: %q", out.String())
 	}
 }
+
+func TestRunPrepareTraceJSONLCapture(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Host == "archive.example.com" && r.URL.Path == "/wayback/available":
+			q := r.URL.Query().Get("url")
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(q, "dead-404-dauphinoise") {
+				_, _ = fmt.Fprintf(w, `{"archived_snapshots":{"closest":{"available":true,"status":"200","timestamp":"20230501120000","url":"http://archive.example.com/web/20230501120000id_/%s"}}}`, q)
+				return
+			}
+			_, _ = io.WriteString(w, `{"archived_snapshots":{}}`)
+
+		case r.Host == "archive.example.com" && strings.HasPrefix(r.URL.Path, "/web/"):
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, `<!doctype html><html><head><title>Potato Dauphinoise</title></head><body><h1>Potato Dauphinoise</h1><p>1 kg potatoes, 300 ml double cream. Bake until tender.</p></body></html>`)
+
+		case r.URL.Path == "/beef-wellington":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, `<!doctype html><html><head><title>Classic Beef Wellington</title><script type="application/ld+json">{"@context":"https://schema.org","@type":"Recipe","name":"Classic Beef Wellington","recipeIngredient":["1 kg beef fillet","500 g puff pastry"],"recipeInstructions":["Sear the beef fillet.","Wrap in pastry and bake until golden."]}</script></head><body><h1>Classic Beef Wellington</h1></body></html>`)
+
+		case r.URL.Path == "/le-gourmet":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, `<!doctype html><html><head><title>Le Gourmet Restaurant Directory</title></head><body><p>Book a table tonight.</p></body></html>`)
+
+		default:
+			http.Error(w, "404 Not Found", http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	httpClient := newSeedFixtureClient(t, srv)
+	imp := importer.New(importer.ImporterOptions{
+		HTTPClient:     httpClient,
+		Extractor:      &fixtureExtractor{},
+		WaybackBaseURL: "http://archive.example.com",
+	})
+
+	tmpDir := t.TempDir()
+	csvPath := filepath.Join(tmpDir, "bookmarks.csv")
+	jsonPath := filepath.Join(tmpDir, "out.json")
+	tracePath := filepath.Join(tmpDir, "traces", "prepare-eval.jsonl")
+
+	csvLines := strings.Join([]string{
+		"group_key,title,url,description",
+		"dinner,Classic Beef Wellington,http://recipes.example.com/beef-wellington,",
+		"dinner,Wellington Duplicate,http://www.recipes.example.com/beef-wellington/?utm_source=test,",
+		"sides,Potato Dauphinoise,http://recipes.example.com/dead-404-dauphinoise,",
+		"places,Le Gourmet Bistro,http://places.example.com/le-gourmet,",
+		"gone,Forever Gone Tart,http://recipes.example.com/gone-forever-404,",
+	}, "\n") + "\n"
+	if err := os.WriteFile(csvPath, []byte(csvLines), 0o644); err != nil {
+		t.Fatalf("write csv: %v", err)
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	if _, err := RunPrepare(context.Background(), PrepareConfig{
+		InputCSV:       csvPath,
+		OutputJSON:     jsonPath,
+		TraceJSONL:     tracePath,
+		Concurrency:    3,
+		WaybackBaseURL: "http://archive.example.com",
+		Importer:       imp,
+		Logger:         logger,
+	}); err != nil {
+		t.Fatalf("RunPrepare with TraceJSONL failed: %v", err)
+	}
+
+	rawTrace, err := os.ReadFile(tracePath)
+	if err != nil {
+		t.Fatalf("read trace jsonl %q: %v", tracePath, err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(rawTrace)), "\n")
+	if len(lines) != 5 {
+		t.Fatalf("expected 5 JSONL records (one per bookmark row), got %d:\n%s", len(lines), string(rawTrace))
+	}
+
+	byURL := make(map[string]PrepareTraceRecord, len(lines))
+	for i, line := range lines {
+		var rec PrepareTraceRecord
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("unmarshal line %d: %v (%s)", i, err, line)
+		}
+		byURL[rec.URL] = rec
+	}
+
+	wellington := byURL["http://recipes.example.com/beef-wellington"]
+	if wellington.Outcome != "prepared" || wellington.Recipe == nil || wellington.Recipe.Title != "Classic Beef Wellington" {
+		t.Fatalf("unexpected wellington trace record: %+v", wellington)
+	}
+	if !wellington.HasJSONLD || wellington.HTTPStatus != http.StatusOK || !strings.Contains(wellington.InputText, "--- schema.org/Recipe JSON-LD ---") {
+		t.Fatalf("expected frozen InputText and HasJSONLD=true on wellington trace, got %+v", wellington)
+	}
+	if wellington.Model != "gpt-5.4-mini" || wellington.InputTokens != 410 || wellington.OutputTokens != 185 || wellington.FinishReason != "stop" || wellington.LatencyMs <= 0 {
+		t.Fatalf("expected model/token/latency/finish_reason metadata on wellington trace, got %+v", wellington)
+	}
+
+	dup := byURL["http://www.recipes.example.com/beef-wellington/?utm_source=test"]
+	if dup.Outcome != "duplicate" || dup.ErrorReason == "" {
+		t.Fatalf("expected duplicate trace record, got %+v", dup)
+	}
+
+	dauphinoise := byURL["http://recipes.example.com/dead-404-dauphinoise"]
+	if dauphinoise.Outcome != "prepared" || !dauphinoise.ViaWayback || !strings.Contains(dauphinoise.WaybackURL, "archive.example.com/web/20230501120000id_") {
+		t.Fatalf("expected Wayback-recovered trace record for dauphinoise, got %+v", dauphinoise)
+	}
+	if !strings.Contains(dauphinoise.InputText, "1 kg potatoes") {
+		t.Fatalf("expected frozen Wayback InputText on dauphinoise trace, got %q", dauphinoise.InputText)
+	}
+
+	notRec := byURL["http://places.example.com/le-gourmet"]
+	if notRec.Outcome != "not_recipe" || !strings.Contains(notRec.ErrorReason, "restaurant") {
+		t.Fatalf("expected not_recipe trace record, got %+v", notRec)
+	}
+
+	gone := byURL["http://recipes.example.com/gone-forever-404"]
+	if gone.Outcome != "unrecoverable" || gone.HTTPStatus != http.StatusNotFound {
+		t.Fatalf("expected unrecoverable trace record with HTTPStatus=404, got %+v", gone)
+	}
+
+	// Resume RunPrepare without --force and verify replayable trace metadata (InputText, Model, tokens) is preserved
+	if _, err := RunPrepare(context.Background(), PrepareConfig{
+		InputCSV:       csvPath,
+		OutputJSON:     jsonPath,
+		TraceJSONL:     tracePath,
+		Concurrency:    3,
+		WaybackBaseURL: "http://archive.example.com",
+		Importer:       imp,
+		Logger:         logger,
+	}); err != nil {
+		t.Fatalf("resumed RunPrepare with TraceJSONL failed: %v", err)
+	}
+	resumedRaw, err := os.ReadFile(tracePath)
+	if err != nil {
+		t.Fatalf("read resumed trace jsonl: %v", err)
+	}
+	resumedLines := strings.Split(strings.TrimSpace(string(resumedRaw)), "\n")
+	if len(resumedLines) != 5 {
+		t.Fatalf("expected 5 JSONL records after resume, got %d", len(resumedLines))
+	}
+	resumedByURL := make(map[string]PrepareTraceRecord, len(resumedLines))
+	for _, line := range resumedLines {
+		var rec PrepareTraceRecord
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("unmarshal resumed line: %v", err)
+		}
+		resumedByURL[rec.URL] = rec
+	}
+	resumedWellington := resumedByURL["http://recipes.example.com/beef-wellington"]
+	if !resumedWellington.HasJSONLD || resumedWellington.Model != "gpt-5.4-mini" || resumedWellington.InputTokens != 410 || !strings.Contains(resumedWellington.InputText, "--- schema.org/Recipe JSON-LD ---") {
+		t.Fatalf("expected resumed trace record to preserve frozen InputText and model/token metadata, got %+v", resumedWellington)
+	}
+}
+

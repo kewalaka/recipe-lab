@@ -17,6 +17,10 @@ import (
 	"github.com/kewalaka/recipe-lab/internal/importer"
 	"github.com/kewalaka/recipe-lab/internal/media"
 	"github.com/kewalaka/recipe-lab/internal/store"
+	"github.com/kewalaka/recipe-lab/internal/telemetry"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type RecipeImporter interface {
@@ -173,7 +177,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	s.mux.ServeHTTP(w, r)
+	handler := otelhttp.NewHandler(
+		s.mux,
+		r.Method+" "+r.URL.Path,
+		otelhttp.WithTracerProvider(otel.GetTracerProvider()),
+		otelhttp.WithMeterProvider(otel.GetMeterProvider()),
+		otelhttp.WithPropagators(otel.GetTextMapPropagator()),
+	)
+	handler.ServeHTTP(w, r)
 }
 
 func (s *Server) registerRoutes() {
@@ -304,13 +315,16 @@ func (s *Server) authenticateBearer(ctx context.Context, authHeader string) (sto
 }
 
 func (s *Server) serveAuthenticated(w http.ResponseWriter, r *http.Request, next http.Handler, member store.HouseholdMember, authMethod string) {
-	s.logger.Info("authenticated request",
+	opaqueID := member.OpaqueID()
+	telemetry.SetEndUserIDOnSpan(trace.SpanFromContext(r.Context()), opaqueID)
+	ctx := telemetry.WithEndUserID(r.Context(), opaqueID)
+	ctx = context.WithValue(ctx, userContextKey, member)
+	s.logger.InfoContext(ctx, "authenticated request",
 		"method", r.Method,
 		"path", r.URL.Path,
 		"auth_method", authMethod,
-		"user_email", member.Email,
+		"enduser.id", opaqueID,
 	)
-	ctx := context.WithValue(r.Context(), userContextKey, member)
 	next.ServeHTTP(w, r.WithContext(ctx))
 }
 

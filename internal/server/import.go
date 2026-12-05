@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/kewalaka/recipe-lab/internal/importer"
+	"github.com/kewalaka/recipe-lab/internal/telemetry"
 )
 
 func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
@@ -25,7 +26,8 @@ func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp, err := s.importer.Import(r.Context(), req)
+	ctx := telemetry.WithOperation(r.Context(), telemetry.OperationImport)
+	resp, err := s.importer.Import(ctx, req)
 	if err != nil {
 		switch {
 		case errors.Is(err, importer.ErrEmptyImportInput), errors.Is(err, importer.ErrInvalidURL):

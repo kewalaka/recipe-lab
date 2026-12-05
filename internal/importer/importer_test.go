@@ -18,6 +18,14 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/kewalaka/recipe-lab/internal/importer"
 	"github.com/kewalaka/recipe-lab/internal/store"
+	"github.com/kewalaka/recipe-lab/internal/telemetry"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/propagation"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
 func TestIsBlockedAddr(t *testing.T) {
@@ -1003,4 +1011,210 @@ func (fn extractorFunc) ExtractWithModel(ctx context.Context, model string, inpu
 func (fn extractorFunc) EditExperimentWithModel(ctx context.Context, model string, input importer.ExperimentEditInput) (importer.ExperimentEditResult, error) {
 	return (&importer.DevExtractor{}).EditExperimentWithModel(ctx, model, input)
 }
+
+func TestFoundryExtractorGenAISpansTraceparentAndMetrics(t *testing.T) {
+	spanExp := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(spanExp))
+	metricReader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(metricReader))
+
+	prevTP := otel.GetTracerProvider()
+	prevMP := otel.GetMeterProvider()
+	prevProp := otel.GetTextMapPropagator()
+	otel.SetTracerProvider(tp)
+	otel.SetMeterProvider(mp)
+	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
+		propagation.TraceContext{},
+		propagation.Baggage{},
+	))
+	t.Cleanup(func() {
+		_ = tp.Shutdown(context.Background())
+		_ = mp.Shutdown(context.Background())
+		otel.SetTracerProvider(prevTP)
+		otel.SetMeterProvider(prevMP)
+		otel.SetTextMapPropagator(prevProp)
+	})
+
+	var receivedTraceparent atomic.Value
+	aiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		receivedTraceparent.Store(r.Header.Get("Traceparent"))
+		w.Header().Set("Content-Type", "application/json")
+		resp := map[string]any{
+			"model": "gpt-5.4-mini-2026-03-01",
+			"choices": []map[string]any{
+				{
+					"finish_reason": "stop",
+					"message": map[string]any{
+						"content": `{
+							"is_recipe": true,
+							"not_recipe_reason": "",
+							"title": "ANZAC Biscuits",
+							"description": "Crisp golden oat biscuits.",
+							"servings": 12,
+							"servings_unit": "biscuits",
+							"prep_time_min": 15,
+							"cook_time_min": 12,
+							"ingredients": [
+								{"group": "", "qty": 1, "unit": "cup", "item": "rolled oats", "note": ""},
+								{"group": "", "qty": 100, "unit": "g", "item": "butter", "note": "melted"}
+							],
+							"steps": [
+								{"section": "", "text": "Mix dry ingredients."},
+								{"section": "", "text": "Fold in melted butter and golden syrup, then bake at 160°C for 12 minutes."}
+							],
+							"notes": "",
+							"tags": ["baking", "anzac"],
+							"what_changed": "Doubled golden syrup"
+						}`,
+					},
+				},
+			},
+			"usage": map[string]any{
+				"prompt_tokens":     312,
+				"completion_tokens": 148,
+			},
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer aiServer.Close()
+
+	pageServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<!doctype html><html><head><title>ANZAC Biscuits</title><script type="application/ld+json">{"@context":"https://schema.org","@type":"Recipe","name":"ANZAC Biscuits","recipeIngredient":["1 cup rolled oats","100 g butter"],"recipeInstructions":["Mix dry ingredients.","Bake at 160C."]}</script></head><body><h1>ANZAC Biscuits</h1></body></html>`))
+	}))
+	defer pageServer.Close()
+	pageAddr := pageServer.Listener.Addr().String()
+
+	safeClient := importer.NewSafeHTTPClient(&importer.SafeHTTPClientOptions{
+		Timeout: 5 * time.Second,
+		LookupNetIP: func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+		},
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "tcp", pageAddr)
+		},
+	})
+
+	ext, err := importer.NewFoundryExtractor(importer.FoundryConfig{
+		Endpoint:   aiServer.URL,
+		APIKey:     "secret-foundry-api-key",
+		FastModel:  "gpt-5.4-mini",
+		SmartModel: "gpt-5.4",
+		HTTPClient: aiServer.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewFoundryExtractor: %v", err)
+	}
+
+	imp := importer.New(importer.ImporterOptions{
+		HTTPClient: safeClient,
+		Extractor:  ext,
+		FastModel:  "gpt-5.4-mini",
+		SmartModel: "gpt-5.4",
+	})
+
+	opaqueUserUUID := "a59268eb-4c93-5c0c-85a1-8bf4488e2541"
+	ctx := telemetry.WithEndUserID(context.Background(), opaqueUserUUID)
+	ctx = telemetry.WithOperation(ctx, telemetry.OperationImport)
+
+	importResp, err := imp.Import(ctx, importer.Request{
+		URL: "http://recipes.example.com/anzac-biscuits",
+	})
+	if err != nil {
+		t.Fatalf("imp.Import failed: %v", err)
+	}
+	if importResp.Status != "ok" {
+		t.Fatalf("expected status='ok', got %+v", importResp)
+	}
+	if importResp.Model != "gpt-5.4-mini-2026-03-01" || importResp.InputTokens != 312 || importResp.OutputTokens != 148 || importResp.FinishReason != "stop" {
+		t.Fatalf("expected extraction metadata on importer.Response, got model=%q in=%d out=%d finish=%q",
+			importResp.Model, importResp.InputTokens, importResp.OutputTokens, importResp.FinishReason)
+	}
+	if !importResp.HasJSONLD || importResp.HTTPStatus != http.StatusOK || !strings.Contains(importResp.InputText, "--- schema.org/Recipe JSON-LD ---") {
+		t.Fatalf("expected HasJSONLD=true, HTTPStatus=200, and frozen InputText, got has_json_ld=%v status=%d input=%q",
+			importResp.HasJSONLD, importResp.HTTPStatus, importResp.InputText)
+	}
+
+	tpHeader, _ := receivedTraceparent.Load().(string)
+	if !strings.HasPrefix(tpHeader, "00-") {
+		t.Fatalf("expected outgoing Foundry HTTP request to carry W3C traceparent header, got %q", tpHeader)
+	}
+
+	spans := spanExp.GetSpans()
+	var genAISpan *tracetest.SpanStub
+	for i := range spans {
+		if strings.HasPrefix(spans[i].Name, "chat ") {
+			genAISpan = &spans[i]
+			break
+		}
+	}
+	if genAISpan == nil {
+		t.Fatalf("expected GenAI 'chat <model>' span, got spans: %+v", spans)
+	}
+
+	attrMap := make(map[string]attribute.Value, len(genAISpan.Attributes))
+	for _, kv := range genAISpan.Attributes {
+		attrMap[string(kv.Key)] = kv.Value
+	}
+
+	if got := attrMap["gen_ai.system"].AsString(); got != "azure.ai.openai" {
+		t.Fatalf("gen_ai.system = %q, want azure.ai.openai", got)
+	}
+	if got := attrMap["gen_ai.operation.name"].AsString(); got != "chat" {
+		t.Fatalf("gen_ai.operation.name = %q, want chat", got)
+	}
+	if got := attrMap["gen_ai.request.model"].AsString(); got != "gpt-5.4-mini" {
+		t.Fatalf("gen_ai.request.model = %q, want gpt-5.4-mini", got)
+	}
+	if got := attrMap["gen_ai.response.model"].AsString(); got != "gpt-5.4-mini-2026-03-01" {
+		t.Fatalf("gen_ai.response.model = %q, want gpt-5.4-mini-2026-03-01", got)
+	}
+	if got := attrMap["gen_ai.usage.input_tokens"].AsInt64(); got != 312 {
+		t.Fatalf("gen_ai.usage.input_tokens = %d, want 312", got)
+	}
+	if got := attrMap["gen_ai.usage.output_tokens"].AsInt64(); got != 148 {
+		t.Fatalf("gen_ai.usage.output_tokens = %d, want 148", got)
+	}
+	if reasons := attrMap["gen_ai.response.finish_reasons"].AsStringSlice(); len(reasons) != 1 || reasons[0] != "stop" {
+		t.Fatalf("gen_ai.response.finish_reasons = %v, want [stop]", reasons)
+	}
+	if got := attrMap["enduser.id"].AsString(); got != opaqueUserUUID {
+		t.Fatalf("enduser.id = %q, want %q", got, opaqueUserUUID)
+	}
+
+	// Verify low-cardinality metrics do NOT contain enduser.id
+	var rm metricdata.ResourceMetrics
+	if err := metricReader.Collect(context.Background(), &rm); err != nil {
+		t.Fatalf("metricReader.Collect: %v", err)
+	}
+	var metricCount int
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			metricCount++
+			switch data := m.Data.(type) {
+			case metricdata.Sum[int64]:
+				for _, dp := range data.DataPoints {
+					for _, kv := range dp.Attributes.ToSlice() {
+						if string(kv.Key) == "enduser.id" {
+							t.Fatalf("high-cardinality enduser.id leaked onto metric %s", m.Name)
+						}
+					}
+				}
+			case metricdata.Histogram[float64]:
+				for _, dp := range data.DataPoints {
+					for _, kv := range dp.Attributes.ToSlice() {
+						if string(kv.Key) == "enduser.id" {
+							t.Fatalf("high-cardinality enduser.id leaked onto metric %s", m.Name)
+						}
+					}
+				}
+			}
+		}
+	}
+	if metricCount == 0 {
+		t.Fatalf("expected GenAI metrics to be recorded")
+	}
+}
+
 

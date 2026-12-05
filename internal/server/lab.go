@@ -9,6 +9,7 @@ import (
 
 	"github.com/kewalaka/recipe-lab/internal/importer"
 	"github.com/kewalaka/recipe-lab/internal/store"
+	"github.com/kewalaka/recipe-lab/internal/telemetry"
 )
 
 type createExperimentRequest struct {
@@ -86,7 +87,8 @@ func (s *Server) handleCreateExperiment(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	edited, err := s.experimentEditor.EditExperiment(r.Context(), importer.ExperimentEditInput{
+	ctx := telemetry.WithOperation(r.Context(), telemetry.OperationExperiment)
+	edited, err := s.experimentEditor.EditExperiment(ctx, importer.ExperimentEditInput{
 		RecipeTitle: recipe.Title,
 		BaseVersion: parentVersion,
 		WhatChanged: req.WhatChanged,

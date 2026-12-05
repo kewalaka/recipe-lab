@@ -14,10 +14,15 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/kewalaka/recipe-lab/internal/store"
+	"github.com/kewalaka/recipe-lab/internal/telemetry"
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
 	"github.com/openai/openai-go/v3/packages/param"
 	"github.com/openai/openai-go/v3/shared"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -39,7 +44,14 @@ var ErrNoRecipeFound = errors.New("could not find a complete recipe in the provi
 // NotRecipeError indicates that the extractor determined the provided source is not a recipe
 // and includes a plain-English explanation suitable for the UI.
 type NotRecipeError struct {
-	Reason string
+	Reason       string
+	Model        string
+	InputTokens  int64
+	OutputTokens int64
+	FinishReason string
+	LatencyMs    int64
+	HasJSONLD    bool
+	InputText    string
 }
 
 func (e *NotRecipeError) Error() string {
@@ -75,6 +87,14 @@ type ExtractionResult struct {
 	Notes        string             `json:"notes"`
 	Tags         []string           `json:"tags"`
 	SourceLabel  string             `json:"source_label"`
+	Model        string             `json:"model,omitempty"`
+	InputTokens  int64              `json:"input_tokens,omitempty"`
+	OutputTokens int64              `json:"output_tokens,omitempty"`
+	FinishReason string             `json:"finish_reason,omitempty"`
+	LatencyMs    int64              `json:"latency_ms,omitempty"`
+	HasJSONLD    bool               `json:"has_json_ld,omitempty"`
+	HTTPStatus   int                `json:"http_status,omitempty"`
+	InputText    string             `json:"input_text,omitempty"`
 }
 
 // Validate checks that the extracted recipe has a non-empty title, at least one ingredient, and at least one step.
@@ -187,10 +207,7 @@ func NewFoundryExtractor(cfg FoundryConfig) (*FoundryExtractor, error) {
 		smartModel = DefaultSmartModel
 	}
 
-	httpClient := cfg.HTTPClient
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: defaultFoundryTimeout}
-	}
+	httpClient := wrapHTTPClientWithOTel(cfg.HTTPClient, defaultFoundryTimeout)
 
 	opts := []option.RequestOption{
 		option.WithBaseURL(baseURL),
@@ -256,6 +273,43 @@ func (f *FoundryExtractor) FastModel() string { return f.fastModel }
 
 // SmartModel returns the configured smart model name (default gpt-5.4-mini).
 func (f *FoundryExtractor) SmartModel() string { return f.smartModel }
+
+// ExtractRecipe extracts a structured recipe using the default fast model.
+func (f *FoundryExtractor) ExtractRecipe(ctx context.Context, input ExtractionInput) (ExtractionResult, error) {
+	return f.ExtractWithModel(ctx, f.fastModel, input)
+}
+
+func wrapHTTPClientWithOTel(base *http.Client, defaultTimeout time.Duration) *http.Client {
+	var clientCopy http.Client
+	if base != nil {
+		clientCopy = *base
+	}
+	if clientCopy.Timeout <= 0 {
+		clientCopy.Timeout = defaultTimeout
+	}
+	var baseTransport http.RoundTripper = http.DefaultTransport
+	if clientCopy.Transport != nil {
+		baseTransport = clientCopy.Transport
+	}
+	clientCopy.Transport = &dynamicOTelTransport{
+		base: baseTransport,
+	}
+	return &clientCopy
+}
+
+type dynamicOTelTransport struct {
+	base http.RoundTripper
+}
+
+func (t *dynamicOTelTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	rt := otelhttp.NewTransport(
+		t.base,
+		otelhttp.WithTracerProvider(otel.GetTracerProvider()),
+		otelhttp.WithMeterProvider(otel.GetMeterProvider()),
+		otelhttp.WithPropagators(telemetry.NewPropagator()),
+	)
+	return rt.RoundTrip(req)
+}
 
 type foundrySchemaOutput struct {
 	IsRecipe        bool                     `json:"is_recipe"`
@@ -444,6 +498,43 @@ func (f *FoundryExtractor) ExtractWithModel(ctx context.Context, model string, i
 	}
 
 	userPrompt := buildExtractionUserPrompt(input)
+	hasJSONLD := strings.TrimSpace(input.JSONLD) != ""
+	start := time.Now()
+
+	tracer := otel.GetTracerProvider().Tracer(telemetry.DefaultServiceName)
+	spanCtx, span := tracer.Start(
+		ctx,
+		"chat "+model,
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(
+			telemetry.AttrGenAISystem.String("azure.ai.openai"),
+			telemetry.AttrGenAIOperationName.String("chat"),
+			telemetry.AttrGenAIRequestModel.String(model),
+		),
+	)
+	defer span.End()
+
+	if endUserID := telemetry.EndUserIDFromContext(spanCtx); endUserID != "" {
+		telemetry.SetEndUserIDOnSpan(span, endUserID)
+	}
+
+	var (
+		respModel    = model
+		inputTokens  int64
+		outputTokens int64
+		finishReason string
+		metricStatus = telemetry.StatusOK
+	)
+	defer func() {
+		telemetry.RecordGenAIMetrics(spanCtx, otel.GetMeterProvider().Meter(telemetry.DefaultServiceName), telemetry.GenAIMetricRecord{
+			Model:           respModel,
+			Operation:       telemetry.OperationFromContext(spanCtx, telemetry.OperationImport),
+			Status:          metricStatus,
+			InputTokens:     inputTokens,
+			OutputTokens:    outputTokens,
+			DurationSeconds: time.Since(start).Seconds(),
+		})
+	}()
 
 	params := openai.ChatCompletionNewParams{
 		Model:           shared.ChatModel(model),
@@ -464,21 +555,71 @@ func (f *FoundryExtractor) ExtractWithModel(ctx context.Context, model string, i
 		},
 	}
 
-	completion, err := f.client.Chat.Completions.New(ctx, params)
+	completion, err := f.client.Chat.Completions.New(spanCtx, params)
+	latencyMs := time.Since(start).Milliseconds()
 	if err != nil {
-		return ExtractionResult{}, fmt.Errorf("foundry completion (%s): %w", model, err)
+		metricStatus = telemetry.StatusError
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return ExtractionResult{
+			Model:     respModel,
+			LatencyMs: latencyMs,
+			HasJSONLD: hasJSONLD,
+			InputText: userPrompt,
+		}, fmt.Errorf("foundry completion (%s): %w", model, err)
 	}
+
+	if trimmedModel := strings.TrimSpace(completion.Model); trimmedModel != "" {
+		respModel = trimmedModel
+	}
+	inputTokens = completion.Usage.PromptTokens
+	outputTokens = completion.Usage.CompletionTokens
+	if len(completion.Choices) > 0 {
+		finishReason = strings.TrimSpace(string(completion.Choices[0].FinishReason))
+	}
+
+	span.SetAttributes(
+		telemetry.AttrGenAIResponseModel.String(respModel),
+		telemetry.AttrGenAIUsageInputTokens.Int64(inputTokens),
+		telemetry.AttrGenAIUsageOutputTokens.Int64(outputTokens),
+	)
+	if finishReason != "" {
+		span.SetAttributes(telemetry.AttrGenAIResponseFinishReasons.StringSlice([]string{finishReason}))
+	}
+
+	baseMeta := ExtractionResult{
+		Model:        respModel,
+		InputTokens:  inputTokens,
+		OutputTokens: outputTokens,
+		FinishReason: finishReason,
+		LatencyMs:    latencyMs,
+		HasJSONLD:    hasJSONLD,
+		InputText:    userPrompt,
+	}
+
 	if len(completion.Choices) == 0 {
-		return ExtractionResult{}, fmt.Errorf("foundry completion (%s): empty choices", model)
+		metricStatus = telemetry.StatusError
+		err := fmt.Errorf("foundry completion (%s): empty choices", model)
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return baseMeta, err
 	}
 	rawJSON := strings.TrimSpace(completion.Choices[0].Message.Content)
 	if rawJSON == "" {
-		return ExtractionResult{}, fmt.Errorf("foundry completion (%s): empty message content", model)
+		metricStatus = telemetry.StatusError
+		err := fmt.Errorf("foundry completion (%s): empty message content", model)
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return baseMeta, err
 	}
 
 	var parsed foundrySchemaOutput
 	if err := json.Unmarshal([]byte(rawJSON), &parsed); err != nil {
-		return ExtractionResult{}, fmt.Errorf("foundry completion (%s): invalid schema JSON: %w", model, err)
+		metricStatus = telemetry.StatusError
+		wrappedErr := fmt.Errorf("foundry completion (%s): invalid schema JSON: %w", model, err)
+		span.RecordError(wrappedErr)
+		span.SetStatus(codes.Error, wrappedErr.Error())
+		return baseMeta, wrappedErr
 	}
 	if !parsed.IsRecipe {
 		reason := strings.TrimSpace(parsed.NotRecipeReason)
@@ -488,7 +629,16 @@ func (f *FoundryExtractor) ExtractWithModel(ctx context.Context, model string, i
 		if reason == "" {
 			reason = "This page looks like an article or non-recipe page rather than a recipe with ingredients and instructions."
 		}
-		return ExtractionResult{}, &NotRecipeError{Reason: reason}
+		return baseMeta, &NotRecipeError{
+			Reason:       reason,
+			Model:        respModel,
+			InputTokens:  inputTokens,
+			OutputTokens: outputTokens,
+			FinishReason: finishReason,
+			LatencyMs:    latencyMs,
+			HasJSONLD:    hasJSONLD,
+			InputText:    userPrompt,
+		}
 	}
 
 	ingredients := make([]store.Ingredient, 0, len(parsed.Ingredients))
@@ -540,12 +690,27 @@ func (f *FoundryExtractor) ExtractWithModel(ctx context.Context, model string, i
 		Notes:        strings.TrimSpace(parsed.Notes),
 		Tags:         filterStarterTags(parsed.Tags),
 		SourceLabel:  strings.TrimSpace(parsed.SourceLabel),
+		Model:        respModel,
+		InputTokens:  inputTokens,
+		OutputTokens: outputTokens,
+		FinishReason: finishReason,
+		LatencyMs:    latencyMs,
+		HasJSONLD:    hasJSONLD,
+		InputText:    userPrompt,
 	}
 
 	if err := res.Validate(); err != nil {
-		return ExtractionResult{}, err
+		metricStatus = telemetry.StatusError
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return res, err
 	}
 	return res, nil
+}
+
+// BuildExtractionInputText returns the frozen prompt text sent to the LLM for a given ExtractionInput.
+func BuildExtractionInputText(input ExtractionInput) string {
+	return buildExtractionUserPrompt(input)
 }
 
 func buildExtractionUserPrompt(input ExtractionInput) string {
