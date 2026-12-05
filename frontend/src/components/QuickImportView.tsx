@@ -1,20 +1,29 @@
-import { FormEvent, useState } from 'react';
+import { FormEvent, useRef, useState } from 'react';
 import {
+  AlertTriangle,
+  Archive,
+  ArrowLeft,
   ChevronDown,
   ChevronRight,
+  Copy,
+  ExternalLink,
   FileText,
+  Image as ImageIcon,
   Link2,
   Loader2,
   Pin,
-  Plus,
   RefreshCw,
+  ShieldAlert,
   Sparkles,
   Trash2,
+  X,
 } from 'lucide-react';
 import {
   createRecipe,
+  DuplicateRecipeMatch,
   ImportDraft,
   importRecipe,
+  ImportSourceDraft,
   Recipe,
   SourceKind,
 } from '../api';
@@ -22,7 +31,8 @@ import { InlineTagEditor } from './InlineTagEditor';
 
 interface QuickImportViewProps {
   onRecipeSaved: (recipe: Recipe) => void;
-  onManualEntry: () => void;
+  onOpenRecipe?: (id: string) => void;
+  onBack?: () => void;
 }
 
 interface EditableIngredientRow {
@@ -46,18 +56,53 @@ interface EditableSourceRow {
   canonical_url?: string;
 }
 
-export function QuickImportView({ onRecipeSaved, onManualEntry }: QuickImportViewProps) {
+interface ExtractionRunOptions {
+  retrySmarter?: boolean;
+  ignoreDuplicate?: boolean;
+  tryWayback?: boolean;
+  overrideUrl?: string;
+}
+
+export function QuickImportView({
+  onRecipeSaved,
+  onOpenRecipe,
+  onBack,
+}: QuickImportViewProps) {
+  const textInputRef = useRef<HTMLTextAreaElement | null>(null);
+
   // Capture inputs
   const [urlInput, setUrlInput] = useState('');
   const [textInput, setTextInput] = useState('');
+  const [attachedSource, setAttachedSource] = useState<ImportSourceDraft | null>(null);
   const [extracting, setExtracting] = useState(false);
   const [retryingSmarter, setRetryingSmarter] = useState(false);
+  const [tryingWayback, setTryingWayback] = useState(false);
   const [extractError, setExtractError] = useState<string | null>(null);
 
-  // Ephemeral review state (populated after POST /api/import)
+  // Discriminated non-ok outcome banners
+  const [duplicateMatch, setDuplicateMatch] = useState<DuplicateRecipeMatch | null>(null);
+  const [deadOutcome, setDeadOutcome] = useState<{
+    url: string;
+    reason: string;
+    canTryWayback: boolean;
+  } | null>(null);
+  const [blockedNotice, setBlockedNotice] = useState<{
+    url: string;
+    reason: string;
+  } | null>(null);
+  const [notRecipeOutcome, setNotRecipeOutcome] = useState<{
+    url?: string;
+    reason: string;
+    attachedSource?: ImportSourceDraft;
+  } | null>(null);
+
+  // Ephemeral review state (populated after POST /api/import returns status="ok")
   const [hasDraft, setHasDraft] = useState(false);
   const [rawSource, setRawSource] = useState('');
   const [retriedSmarterPass, setRetriedSmarterPass] = useState(false);
+  const [possibleDuplicate, setPossibleDuplicate] = useState<DuplicateRecipeMatch | null>(null);
+  const [candidateImageUrl, setCandidateImageUrl] = useState('');
+  const [keepCandidateImage, setKeepCandidateImage] = useState(true);
   const [sourceDrawerOpen, setSourceDrawerOpen] = useState(false);
 
   // Editable draft fields
@@ -77,7 +122,38 @@ export function QuickImportView({ onRecipeSaved, onManualEntry }: QuickImportVie
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
 
-  const populateDraft = (draft: ImportDraft, raw: string, retried: boolean) => {
+  const clearOutcomeBanners = () => {
+    setDuplicateMatch(null);
+    setDeadOutcome(null);
+    setBlockedNotice(null);
+    setNotRecipeOutcome(null);
+  };
+
+  const switchToPasteWithSource = (source?: ImportSourceDraft | null, fallbackUrl?: string) => {
+    const resolvedSource: ImportSourceDraft | null =
+      source ||
+      (fallbackUrl
+        ? {
+            kind: 'url',
+            label: 'Web Import',
+            url: fallbackUrl,
+          }
+        : null);
+    if (resolvedSource) {
+      setAttachedSource(resolvedSource);
+    }
+    setUrlInput('');
+    setTimeout(() => {
+      textInputRef.current?.focus();
+    }, 0);
+  };
+
+  const populateDraft = (
+    draft: ImportDraft,
+    raw: string,
+    retried: boolean,
+    possibleDup: DuplicateRecipeMatch | null
+  ) => {
     setTitle(draft.title || '');
     setDescription(draft.description || '');
     setServings(String(draft.servings > 0 ? draft.servings : 4));
@@ -114,20 +190,32 @@ export function QuickImportView({ onRecipeSaved, onManualEntry }: QuickImportVie
             url: src.url,
             canonical_url: src.canonical_url,
           }))
-        : urlInput.trim()
-          ? [{ kind: 'url', label: 'Web Import', url: urlInput.trim() }]
-          : []
+        : attachedSource
+          ? [attachedSource]
+          : urlInput.trim()
+            ? [{ kind: 'url', label: 'Web Import', url: urlInput.trim() }]
+            : []
     );
     setRawSource(raw || '');
     setRetriedSmarterPass(Boolean(retried));
+    setPossibleDuplicate(possibleDup || null);
+    const nextCandidateImg = (draft.candidate_image_url || '').trim();
+    setCandidateImageUrl(nextCandidateImg);
+    setKeepCandidateImage(Boolean(nextCandidateImg));
     setSourceDrawerOpen(false);
     setHasDraft(true);
     setSaveError(null);
   };
 
-  const runExtraction = async (retrySmarter: boolean) => {
-    const trimmedUrl = urlInput.trim();
+  const runExtraction = async (options: ExtractionRunOptions = {}) => {
+    const retrySmarter = Boolean(options.retrySmarter);
+    const ignoreDuplicate = Boolean(options.ignoreDuplicate);
+    const tryWayback = Boolean(options.tryWayback);
+    const trimmedUrl = (options.overrideUrl ?? urlInput).trim();
     const trimmedText = textInput.trim();
+
+    const useTextExtraction = Boolean(trimmedText) && (!trimmedUrl || Boolean(attachedSource));
+
     if (!trimmedUrl && !trimmedText) {
       setExtractError('Paste a recipe URL or recipe text to get started.');
       return;
@@ -135,14 +223,65 @@ export function QuickImportView({ onRecipeSaved, onManualEntry }: QuickImportVie
 
     setExtracting(true);
     setRetryingSmarter(retrySmarter);
+    setTryingWayback(tryWayback);
     setExtractError(null);
+    if (!useTextExtraction) {
+      clearOutcomeBanners();
+    } else {
+      setDuplicateMatch(null);
+      setDeadOutcome(null);
+      setNotRecipeOutcome(null);
+    }
+
     try {
       const res = await importRecipe({
-        url: trimmedUrl || undefined,
-        text: trimmedUrl ? undefined : trimmedText,
-        retry_smarter: retrySmarter,
+        url: useTextExtraction ? undefined : trimmedUrl || undefined,
+        text: useTextExtraction ? trimmedText : undefined,
+        retry_smarter: retrySmarter || undefined,
+        ignore_duplicate: ignoreDuplicate || undefined,
+        try_wayback: tryWayback || undefined,
+        attached_source: useTextExtraction && attachedSource ? attachedSource : undefined,
       });
-      populateDraft(res.draft, res.raw_source, res.retried_smarter_pass);
+
+      switch (res.status) {
+        case 'ok':
+          clearOutcomeBanners();
+          populateDraft(
+            res.draft,
+            res.raw_source,
+            res.retried_smarter_pass,
+            res.possible_duplicate
+          );
+          break;
+        case 'duplicate':
+          setHasDraft(false);
+          setDuplicateMatch(res.existing_recipe);
+          break;
+        case 'dead':
+          setHasDraft(false);
+          setDeadOutcome({
+            url: res.url || trimmedUrl,
+            reason: res.reason,
+            canTryWayback: res.can_try_wayback,
+          });
+          break;
+        case 'blocked':
+          setHasDraft(false);
+          setBlockedNotice({
+            url: res.url || trimmedUrl,
+            reason: res.reason,
+          });
+          switchToPasteWithSource(res.attached_source, res.url || trimmedUrl);
+          break;
+        case 'not_recipe':
+          setHasDraft(false);
+          setNotRecipeOutcome({
+            url: res.url,
+            reason: res.reason,
+            attachedSource: res.attached_source,
+          });
+          break;
+      }
     } catch (err: unknown) {
       setExtractError(
         err instanceof Error ? err.message : 'Could not extract a recipe from that source.'
@@ -150,12 +289,13 @@ export function QuickImportView({ onRecipeSaved, onManualEntry }: QuickImportVie
     } finally {
       setExtracting(false);
       setRetryingSmarter(false);
+      setTryingWayback(false);
     }
   };
 
   const handleExtractSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    await runExtraction(false);
+    await runExtraction();
   };
 
   const handleSaveDraft = async (e: FormEvent) => {
@@ -207,6 +347,9 @@ export function QuickImportView({ onRecipeSaved, onManualEntry }: QuickImportVie
         sources: cleanSources,
         tags,
         in_cook_next: pinToCookNext,
+        ...(keepCandidateImage && candidateImageUrl
+          ? { candidate_image_url: candidateImageUrl }
+          : {}),
       });
 
       onRecipeSaved(created);
@@ -219,22 +362,174 @@ export function QuickImportView({ onRecipeSaved, onManualEntry }: QuickImportVie
 
   return (
     <section className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="space-y-2">
+        {onBack && (
+          <button
+            type="button"
+            onClick={onBack}
+            className="inline-flex items-center gap-1.5 text-sm font-medium text-stone-600 hover:text-stone-900 cursor-pointer"
+          >
+            <ArrowLeft className="w-4 h-4" />
+            Back to Library
+          </button>
+        )}
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-stone-900">Quick Import</h1>
           <p className="text-sm text-stone-500">
             Paste a recipe link or raw text — measurements and terms are converted to NZ/UK metric for review before saving.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={onManualEntry}
-          className="inline-flex items-center gap-1.5 rounded-full border border-stone-200 bg-white px-4 py-2 text-xs font-medium text-stone-700 hover:bg-stone-100 cursor-pointer"
-        >
-          <Plus className="w-3.5 h-3.5" />
-          Blank Recipe Form
-        </button>
       </div>
+
+      {/* Stage 1 Pre-Fetch Duplicate Card */}
+      {duplicateMatch && (
+        <div
+          data-testid="import-duplicate-banner"
+          role="region"
+          aria-label="Duplicate recipe found"
+          className="rounded-2xl border border-amber-200 bg-amber-50/90 p-5 space-y-3"
+        >
+          <div className="flex items-start gap-3">
+            <Copy className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <h2 className="text-sm font-semibold text-amber-950">
+                Already in your Library
+              </h2>
+              <p className="text-sm text-amber-900">
+                This URL matches{' '}
+                <span className="font-semibold">{duplicateMatch.title}</span>.
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2.5 pl-8">
+            {onOpenRecipe && (
+              <button
+                type="button"
+                onClick={() => onOpenRecipe(duplicateMatch.id)}
+                className="inline-flex items-center gap-1.5 rounded-full bg-stone-900 px-4 py-2 text-xs font-semibold text-white hover:bg-stone-800 cursor-pointer"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                Open existing recipe
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={extracting}
+              onClick={() => void runExtraction({ ignoreDuplicate: true })}
+              className="inline-flex items-center gap-1.5 rounded-full border border-amber-300 bg-white px-4 py-2 text-xs font-semibold text-amber-950 hover:bg-amber-100/60 disabled:opacity-50 cursor-pointer"
+            >
+              Import anyway
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Dead Link / Soft-Dead Redirect Card with Wayback Recovery */}
+      {deadOutcome && (
+        <div
+          data-testid="import-dead-banner"
+          role="region"
+          aria-label="Dead recipe link"
+          className="rounded-2xl border border-stone-200 bg-white p-5 ring-1 ring-stone-200/80 space-y-3"
+        >
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <h2 className="text-sm font-semibold text-stone-900">
+                Recipe page unavailable
+              </h2>
+              <p className="text-sm text-stone-600">{deadOutcome.reason}</p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2.5 pl-8">
+            {deadOutcome.canTryWayback && (
+              <button
+                type="button"
+                disabled={extracting}
+                onClick={() =>
+                  void runExtraction({
+                    tryWayback: true,
+                    overrideUrl: deadOutcome.url,
+                  })
+                }
+                className="inline-flex items-center gap-1.5 rounded-full bg-stone-900 px-4 py-2 text-xs font-semibold text-white hover:bg-stone-800 disabled:opacity-50 cursor-pointer"
+              >
+                <Archive className="w-3.5 h-3.5" />
+                Try Wayback Machine
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setDeadOutcome(null);
+                switchToPasteWithSource(null, deadOutcome.url);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-full border border-stone-200 bg-white px-4 py-2 text-xs font-semibold text-stone-700 hover:bg-stone-50 cursor-pointer"
+            >
+              <FileText className="w-3.5 h-3.5" />
+              Paste recipe text
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Blocked Site Banner (auto-switched to Paste recipe text with pre-attached Source) */}
+      {blockedNotice && (
+        <div
+          data-testid="import-blocked-banner"
+          role="region"
+          aria-label="Site blocked automated fetch"
+          className="rounded-2xl border border-amber-200 bg-amber-50/90 p-5 space-y-2"
+        >
+          <div className="flex items-start gap-3">
+            <ShieldAlert className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <h2 className="text-sm font-semibold text-amber-950">
+                Site blocked automated fetch — paste the recipe text below
+              </h2>
+              <p className="text-sm text-amber-900">{blockedNotice.reason}</p>
+              <p className="text-xs text-amber-800">
+                Original link attached as a Source: <span className="font-medium">{blockedNotice.url}</span>
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Not a Recipe Card */}
+      {notRecipeOutcome && (
+        <div
+          data-testid="import-not-recipe-banner"
+          role="region"
+          aria-label="Not a recipe"
+          className="rounded-2xl border border-stone-200 bg-white p-5 ring-1 ring-stone-200/80 space-y-3"
+        >
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="w-5 h-5 text-stone-600 shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <h2 className="text-sm font-semibold text-stone-900">
+                Doesn&apos;t look like a recipe
+              </h2>
+              <p className="text-sm text-stone-600">{notRecipeOutcome.reason}</p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2.5 pl-8">
+            <button
+              type="button"
+              onClick={() => {
+                const src = notRecipeOutcome.attachedSource;
+                const url = notRecipeOutcome.url;
+                setNotRecipeOutcome(null);
+                switchToPasteWithSource(src, url);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-full bg-stone-900 px-4 py-2 text-xs font-semibold text-white hover:bg-stone-800 cursor-pointer"
+            >
+              <FileText className="w-3.5 h-3.5" />
+              Paste recipe text
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Capture Input Card */}
       <form
@@ -268,6 +563,10 @@ export function QuickImportView({ onRecipeSaved, onManualEntry }: QuickImportVie
               onChange={(e) => {
                 setUrlInput(e.target.value);
                 if (extractError) setExtractError(null);
+                if (e.target.value.trim()) {
+                  setAttachedSource(null);
+                  setBlockedNotice(null);
+                }
               }}
               placeholder="https://example.com/recipes/crispy-potatoes"
               className="w-full rounded-xl border border-stone-200 px-3.5 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-stone-900/15 disabled:bg-stone-50"
@@ -283,14 +582,35 @@ export function QuickImportView({ onRecipeSaved, onManualEntry }: QuickImportVie
           </div>
 
           <div>
-            <label
-              htmlFor="import-text-input"
-              className="inline-flex items-center gap-1.5 text-sm font-medium text-stone-700 mb-1.5"
-            >
-              <FileText className="w-4 h-4 text-stone-400" />
-              Paste recipe text
-            </label>
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+              <label
+                htmlFor="import-text-input"
+                className="inline-flex items-center gap-1.5 text-sm font-medium text-stone-700"
+              >
+                <FileText className="w-4 h-4 text-stone-400" />
+                Paste recipe text
+              </label>
+
+              {attachedSource && (
+                <span
+                  data-testid="attached-source-pill"
+                  className="inline-flex items-center gap-1.5 rounded-full bg-stone-100 px-3 py-1 text-xs font-medium text-stone-700"
+                >
+                  <Link2 className="w-3 h-3 text-stone-500" />
+                  Source attached: {attachedSource.label} ({attachedSource.url})
+                  <button
+                    type="button"
+                    aria-label="Remove attached source"
+                    onClick={() => setAttachedSource(null)}
+                    className="text-stone-400 hover:text-stone-700 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </span>
+              )}
+            </div>
             <textarea
+              ref={textInputRef}
               id="import-text-input"
               rows={6}
               value={textInput}
@@ -313,9 +633,11 @@ export function QuickImportView({ onRecipeSaved, onManualEntry }: QuickImportVie
               className="inline-flex items-center gap-2 text-sm font-medium text-stone-600"
             >
               <Loader2 className="w-4 h-4 animate-spin text-stone-900" />
-              {retryingSmarter
-                ? 'Taking a closer look at the recipe structure…'
-                : 'Reading recipe and converting measurements to NZ/UK metric…'}
+              {tryingWayback
+                ? 'Checking the Wayback Machine for an archived snapshot…'
+                : retryingSmarter
+                  ? 'Taking a closer look at the recipe structure…'
+                  : 'Reading recipe and converting measurements to NZ/UK metric…'}
             </div>
           ) : (
             <span className="text-xs text-stone-400">
@@ -356,7 +678,7 @@ export function QuickImportView({ onRecipeSaved, onManualEntry }: QuickImportVie
             <button
               type="button"
               disabled={extracting}
-              onClick={() => void runExtraction(true)}
+              onClick={() => void runExtraction({ retrySmarter: true })}
               className="inline-flex items-center gap-1.5 rounded-full border border-stone-200 px-3.5 py-1.5 text-xs font-medium text-stone-700 hover:bg-stone-50 disabled:opacity-50 cursor-pointer"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${extracting ? 'animate-spin' : ''}`} />
@@ -364,12 +686,84 @@ export function QuickImportView({ onRecipeSaved, onManualEntry }: QuickImportVie
             </button>
           </div>
 
+          {/* Stage 2 Post-Extract Non-Blocking Possible Duplicate Warning */}
+          {possibleDuplicate && (
+            <div
+              data-testid="possible-duplicate-banner"
+              role="status"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50/80 px-4 py-3 text-sm text-amber-950"
+            >
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
+                <span>
+                  Possible duplicate: <span className="font-semibold">{possibleDuplicate.title}</span> is already in your Library.
+                </span>
+              </div>
+              {onOpenRecipe && (
+                <button
+                  type="button"
+                  onClick={() => onOpenRecipe(possibleDuplicate.id)}
+                  className="inline-flex items-center gap-1 text-xs font-semibold text-amber-950 underline hover:text-amber-800 cursor-pointer"
+                >
+                  View existing recipe
+                  <ExternalLink className="w-3 h-3" />
+                </button>
+              )}
+            </div>
+          )}
+
           {saveError && (
             <div
               role="alert"
               className="rounded-xl bg-red-50 border border-red-200 px-4 py-3 text-sm text-red-800"
             >
               {saveError}
+            </div>
+          )}
+
+          {/* Candidate Hero Photo Preview & Keep/Discard Toggle */}
+          {candidateImageUrl && (
+            <div
+              data-testid="candidate-hero-photo"
+              className="rounded-xl border border-stone-200/80 bg-stone-50/60 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+            >
+              <div className="flex items-center gap-3.5">
+                {keepCandidateImage ? (
+                  <img
+                    src={candidateImageUrl}
+                    alt="Candidate hero preview"
+                    className="w-20 h-14 object-cover rounded-lg border border-stone-200 bg-stone-100 shrink-0"
+                  />
+                ) : (
+                  <div className="w-20 h-14 rounded-lg border border-dashed border-stone-300 bg-stone-100 flex items-center justify-center text-stone-400 shrink-0">
+                    <ImageIcon className="w-5 h-5" />
+                  </div>
+                )}
+                <div className="space-y-0.5 min-w-0">
+                  <p className="text-sm font-medium text-stone-800">
+                    {keepCandidateImage ? 'Hero photo from source' : 'Hero photo discarded'}
+                  </p>
+                  <p className="text-xs text-stone-500 truncate max-w-md">
+                    {keepCandidateImage
+                      ? 'Downloaded and resized when you save this recipe.'
+                      : 'This recipe will be saved without the source photo.'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                data-testid="toggle-candidate-image"
+                aria-pressed={keepCandidateImage}
+                onClick={() => setKeepCandidateImage((prev) => !prev)}
+                className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold border transition-colors cursor-pointer shrink-0 ${
+                  keepCandidateImage
+                    ? 'border-stone-200 bg-white text-stone-700 hover:bg-stone-100'
+                    : 'border-stone-900 bg-stone-900 text-white hover:bg-stone-800'
+                }`}
+              >
+                <ImageIcon className="w-3.5 h-3.5" />
+                {keepCandidateImage ? 'Discard photo' : 'Keep photo'}
+              </button>
             </div>
           )}
 

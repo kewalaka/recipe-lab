@@ -6,8 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
+	"regexp"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/google/uuid"
 )
@@ -205,6 +209,11 @@ func (s *Store) CreateRecipe(ctx context.Context, in CreateRecipeInput) (Recipe,
 		label := strings.TrimSpace(src.Label)
 		rawURL := strings.TrimSpace(src.URL)
 		canonicalURL := strings.TrimSpace(src.CanonicalURL)
+		if canonicalURL == "" && rawURL != "" {
+			canonicalURL = CanonicalizeURL(rawURL)
+		} else if canonicalURL != "" {
+			canonicalURL = CanonicalizeURL(canonicalURL)
+		}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO recipe_sources (id, recipe_id, kind, label, url, canonical_url, sort_order)
 			VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -476,10 +485,17 @@ func (s *Store) UpdateRecipe(ctx context.Context, id string, in UpdateRecipeInpu
 		}
 		for i, src := range *in.Sources {
 			srcID := uuid.NewString()
+			rawURL := strings.TrimSpace(src.URL)
+			canonicalURL := strings.TrimSpace(src.CanonicalURL)
+			if canonicalURL == "" && rawURL != "" {
+				canonicalURL = CanonicalizeURL(rawURL)
+			} else if canonicalURL != "" {
+				canonicalURL = CanonicalizeURL(canonicalURL)
+			}
 			if _, err := tx.ExecContext(ctx, `
 				INSERT INTO recipe_sources (id, recipe_id, kind, label, url, canonical_url, sort_order)
 				VALUES (?, ?, ?, ?, ?, ?, ?)
-			`, srcID, id, strings.TrimSpace(src.Kind), strings.TrimSpace(src.Label), strings.TrimSpace(src.URL), strings.TrimSpace(src.CanonicalURL), i); err != nil {
+			`, srcID, id, strings.TrimSpace(src.Kind), strings.TrimSpace(src.Label), rawURL, canonicalURL, i); err != nil {
 				return Recipe{}, fmt.Errorf("insert recipe source: %w", err)
 			}
 		}
@@ -908,3 +924,220 @@ func (s *Store) tagsForRecipes(ctx context.Context, recipeIDs []string) (map[str
 	}
 	return out, nil
 }
+
+// DuplicateRecipe identifies an existing Recipe matched during Stage 1 or Stage 2 duplicate checks.
+type DuplicateRecipe struct {
+	ID    string `json:"id"`
+	Title string `json:"title"`
+}
+
+var trackingQueryParams = map[string]bool{
+	"fbclid":  true,
+	"gclid":   true,
+	"dclid":   true,
+	"gbraid":  true,
+	"wbraid":  true,
+	"msclkid": true,
+	"twclid":  true,
+	"yclid":   true,
+	"igshid":  true,
+	"mc_cid":  true,
+	"mc_eid":  true,
+	"ref":     true,
+	"_ga":     true,
+	"_gl":     true,
+	"srsltid": true,
+}
+
+// CanonicalizeURL normalizes a recipe URL for attribution and Stage 1 deduplication:
+// normalizes http/https scheme to https, lowercases host, strips default ports and leading "www.",
+// removes URL fragments (including #wprm, #tasty, #recipe) and tracking query parameters,
+// and strips trailing slashes.
+func CanonicalizeURL(rawURL string) string {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return trimmed
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if (scheme != "http" && scheme != "https") || u.Host == "" {
+		return trimmed
+	}
+
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	port := strings.TrimSpace(u.Port())
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		port = ""
+	}
+	host = strings.TrimPrefix(host, "www.")
+	if port != "" {
+		u.Host = net.JoinHostPort(host, port)
+	} else {
+		u.Host = host
+	}
+	u.Scheme = "https"
+	u.Fragment = ""
+	u.RawFragment = ""
+
+	if u.RawQuery != "" {
+		q := u.Query()
+		for k := range q {
+			lk := strings.ToLower(k)
+			if strings.HasPrefix(lk, "utm_") || trackingQueryParams[lk] {
+				q.Del(k)
+			}
+		}
+		u.RawQuery = q.Encode()
+	}
+
+	u.Path = strings.TrimRight(u.Path, "/")
+	u.RawPath = ""
+	return u.String()
+}
+
+var titleTermNormalizers = []struct {
+	re          *regexp.Regexp
+	replacement string
+}{
+	{regexp.MustCompile(`(?i)\bcilantro\b`), "coriander"},
+	{regexp.MustCompile(`(?i)\bscallions?\b`), "spring onions"},
+	{regexp.MustCompile(`(?i)\bgreen onions?\b`), "spring onions"},
+	{regexp.MustCompile(`(?i)\ball[- ]purpose flour\b`), "plain flour"},
+	{regexp.MustCompile(`(?i)\bheavy(?:\s+whipping)?\s+cream\b`), "cream"},
+	{regexp.MustCompile(`(?i)\b(?:powdered|confectioners'?)\s+sugar\b`), "icing sugar"},
+	{regexp.MustCompile(`(?i)\bbell peppers?\b`), "capsicum"},
+	{regexp.MustCompile(`(?i)\bzucchinis?\b`), "courgette"},
+	{regexp.MustCompile(`(?i)\beggplants?\b`), "aubergine"},
+	{regexp.MustCompile(`(?i)\barugula\b`), "rocket"},
+	{regexp.MustCompile(`(?i)\bcornstarch\b`), "cornflour"},
+	{regexp.MustCompile(`(?i)\bground beef\b`), "beef mince"},
+	{regexp.MustCompile(`(?i)\bground pork\b`), "pork mince"},
+	{regexp.MustCompile(`(?i)\bground lamb\b`), "lamb mince"},
+}
+
+// NormalizeRecipeTitle normalizes a recipe title for Stage 2 duplicate comparison:
+// lowercases, normalizes US culinary terms to NZ/UK equivalents, replaces punctuation with spaces,
+// collapses whitespace, and strips a trailing "recipe" suffix.
+func NormalizeRecipeTitle(title string) string {
+	s := strings.ToLower(strings.TrimSpace(title))
+	if s == "" {
+		return ""
+	}
+	s = strings.ReplaceAll(s, "&", " and ")
+	for _, rule := range titleTermNormalizers {
+		s = rule.re.ReplaceAllString(s, rule.replacement)
+	}
+	var b strings.Builder
+	inSpace := false
+	for _, r := range s {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune(r)
+			inSpace = false
+		} else if !inSpace {
+			b.WriteByte(' ')
+			inSpace = true
+		}
+	}
+	norm := strings.TrimSpace(b.String())
+	if strings.HasSuffix(norm, " recipe") && len(norm) > len(" recipe") {
+		norm = strings.TrimSpace(strings.TrimSuffix(norm, " recipe"))
+	}
+	return norm
+}
+
+// FindRecipeByCanonicalURL looks up an existing non-Retired Recipe whose Source matches
+// the canonicalized form of rawOrCanonicalURL (Stage 1 pre-fetch duplicate check).
+func (s *Store) FindRecipeByCanonicalURL(ctx context.Context, rawOrCanonicalURL string) (*DuplicateRecipe, error) {
+	canonical := CanonicalizeURL(rawOrCanonicalURL)
+	if canonical == "" {
+		return nil, nil
+	}
+
+	httpVariant := "http://" + strings.TrimPrefix(canonical, "https://")
+	schemeless := strings.TrimPrefix(canonical, "https://")
+
+	var dup DuplicateRecipe
+	err := s.db.QueryRowContext(ctx, `
+		SELECT r.id, r.title
+		FROM recipe_sources rs
+		JOIN recipes r ON r.id = rs.recipe_id
+		WHERE r.is_retired = 0
+		  AND rs.canonical_url != ''
+		  AND rs.canonical_url IN (?, ?, ?)
+		ORDER BY r.created_at DESC, r.id ASC
+		LIMIT 1
+	`, canonical, httpVariant, schemeless).Scan(&dup.ID, &dup.Title)
+	if err == nil {
+		return &dup, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("find recipe by canonical url: %w", err)
+	}
+
+	// Fallback scan for any source stored with an uncanonicalized URL or legacy canonical_url.
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT r.id, r.title, rs.url, rs.canonical_url
+		FROM recipe_sources rs
+		JOIN recipes r ON r.id = rs.recipe_id
+		WHERE r.is_retired = 0
+		  AND (rs.url != '' OR rs.canonical_url != '')
+		ORDER BY r.created_at DESC, r.id ASC
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("scan recipe sources for duplicate url: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var id, title, rawURL, storedCanonical string
+		if err := rows.Scan(&id, &title, &rawURL, &storedCanonical); err != nil {
+			return nil, fmt.Errorf("scan recipe source duplicate row: %w", err)
+		}
+		if (storedCanonical != "" && CanonicalizeURL(storedCanonical) == canonical) ||
+			(rawURL != "" && CanonicalizeURL(rawURL) == canonical) {
+			return &DuplicateRecipe{ID: id, Title: title}, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate recipe source duplicate rows: %w", err)
+	}
+	return nil, nil
+}
+
+// FindRecipeByNormalizedTitle looks up an existing non-Retired Recipe whose normalized
+// title matches the normalized form of title (Stage 2 post-extract duplicate check).
+func (s *Store) FindRecipeByNormalizedTitle(ctx context.Context, title string) (*DuplicateRecipe, error) {
+	target := NormalizeRecipeTitle(title)
+	if target == "" {
+		return nil, nil
+	}
+
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, title
+		FROM recipes
+		WHERE is_retired = 0
+		ORDER BY created_at DESC, id ASC
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("query recipes for title duplicate check: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var id, existingTitle string
+		if err := rows.Scan(&id, &existingTitle); err != nil {
+			return nil, fmt.Errorf("scan recipe for title duplicate check: %w", err)
+		}
+		if NormalizeRecipeTitle(existingTitle) == target {
+			return &DuplicateRecipe{ID: id, Title: existingTitle}, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate recipes for title duplicate check: %w", err)
+	}
+	return nil, nil
+}
+

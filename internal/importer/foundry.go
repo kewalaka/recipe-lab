@@ -34,6 +34,23 @@ const (
 // ErrNoRecipeFound indicates that the extractor could not identify a valid recipe with ingredients and steps.
 var ErrNoRecipeFound = errors.New("could not find a complete recipe in the provided source")
 
+// NotRecipeError indicates that the extractor determined the provided source is not a recipe
+// and includes a plain-English explanation suitable for the UI.
+type NotRecipeError struct {
+	Reason string
+}
+
+func (e *NotRecipeError) Error() string {
+	if strings.TrimSpace(e.Reason) != "" {
+		return e.Reason
+	}
+	return ErrNoRecipeFound.Error()
+}
+
+func (e *NotRecipeError) Unwrap() error {
+	return ErrNoRecipeFound
+}
+
 // ExtractionInput is the input passed to an Extractor.
 type ExtractionInput struct {
 	SourceURL    string
@@ -208,18 +225,19 @@ func (f *FoundryExtractor) FastModel() string { return f.fastModel }
 func (f *FoundryExtractor) SmartModel() string { return f.smartModel }
 
 type foundrySchemaOutput struct {
-	IsRecipe     bool                     `json:"is_recipe"`
-	Title        string                   `json:"title"`
-	Description  string                   `json:"description"`
-	Servings     float64                  `json:"servings"`
-	ServingsUnit string                   `json:"servings_unit"`
-	PrepTimeMin  *int                     `json:"prep_time_min"`
-	CookTimeMin  *int                     `json:"cook_time_min"`
-	Ingredients  []foundryIngredientEntry `json:"ingredients"`
-	Steps        []foundryStepEntry       `json:"steps"`
-	Notes        string                   `json:"notes"`
-	Tags         []string                 `json:"tags"`
-	SourceLabel  string                   `json:"source_label"`
+	IsRecipe        bool                     `json:"is_recipe"`
+	NotRecipeReason string                   `json:"not_recipe_reason"`
+	Title           string                   `json:"title"`
+	Description     string                   `json:"description"`
+	Servings        float64                  `json:"servings"`
+	ServingsUnit    string                   `json:"servings_unit"`
+	PrepTimeMin     *int                     `json:"prep_time_min"`
+	CookTimeMin     *int                     `json:"cook_time_min"`
+	Ingredients     []foundryIngredientEntry `json:"ingredients"`
+	Steps           []foundryStepEntry       `json:"steps"`
+	Notes           string                   `json:"notes"`
+	Tags            []string                 `json:"tags"`
+	SourceLabel     string                   `json:"source_label"`
 }
 
 type foundryIngredientEntry struct {
@@ -370,7 +388,7 @@ func buildRecipeExtractionSchema() map[string]any {
 
 const extractionSystemPrompt = `You are Recipe Lab's culinary extraction engine for a New Zealand / UK household kitchen.
 Extract a structured recipe from the provided source content and follow these rules strictly:
-1. If the content does not contain a recipe with ingredients and instructions, set "is_recipe": false and leave arrays empty.
+1. If the content does not contain a recipe with ingredients and instructions, set "is_recipe": false, set "description" to a friendly 1-sentence explanation of what the page is instead (e.g. "This page looks like a kitchen gear review rather than a recipe."), and leave arrays empty.
 2. NZ/UK Metric & Unit Normalization:
    - Convert imperial weights (oz, lb, sticks of butter) to grams (g) or kilograms (kg), rounded to clean kitchen increments (nearest 5g or 10g; 1 stick butter = 115g).
    - Convert imperial liquid volumes (fl oz, pint, quart) and US liquid cups to millilitres (ml) or litres (L), rounded to nearest 5ml or 10ml (1 US cup liquid = 240ml).
@@ -430,7 +448,14 @@ func (f *FoundryExtractor) ExtractWithModel(ctx context.Context, model string, i
 		return ExtractionResult{}, fmt.Errorf("foundry completion (%s): invalid schema JSON: %w", model, err)
 	}
 	if !parsed.IsRecipe {
-		return ExtractionResult{}, ErrNoRecipeFound
+		reason := strings.TrimSpace(parsed.NotRecipeReason)
+		if reason == "" {
+			reason = strings.TrimSpace(parsed.Description)
+		}
+		if reason == "" {
+			reason = "This page looks like an article or non-recipe page rather than a recipe with ingredients and instructions."
+		}
+		return ExtractionResult{}, &NotRecipeError{Reason: reason}
 	}
 
 	ingredients := make([]store.Ingredient, 0, len(parsed.Ingredients))

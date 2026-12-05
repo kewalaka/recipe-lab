@@ -17,6 +17,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/kewalaka/recipe-lab/internal/importer"
+	"github.com/kewalaka/recipe-lab/internal/store"
 )
 
 func TestIsBlockedAddr(t *testing.T) {
@@ -131,12 +132,12 @@ func TestSafeHTTPClientBlocksInitialAndRedirectSSRF(t *testing.T) {
 		},
 	})
 
-	// 1. Public hostname succeeds and canonicalizes tracking params.
-	page, err := importer.FetchPage(ctx, client, "http://recipes.example.com/ok?utm_source=newsletter&keep=1#section")
+	// 1. Public hostname succeeds and canonicalizes scheme, www., tracking params, and fragments.
+	page, err := importer.FetchPage(ctx, client, "http://recipes.example.com/ok?utm_source=newsletter&keep=1#wprm-recipe-container-42")
 	if err != nil {
 		t.Fatalf("expected public fetch to succeed, got error: %v", err)
 	}
-	if page.CanonicalURL != "http://recipes.example.com/ok?keep=1" {
+	if page.CanonicalURL != "https://recipes.example.com/ok?keep=1" {
 		t.Fatalf("expected canonical URL without utm_source/fragment, got %q", page.CanonicalURL)
 	}
 
@@ -495,5 +496,297 @@ func TestDevExtractorUnitsAndHTMLContainerFiltering(t *testing.T) {
 	if !strings.Contains(parsed.ReadableText, "Visible step text") {
 		t.Fatalf("expected visible article text included, got %q", parsed.ReadableText)
 	}
+}
+
+type fakeDuplicateFinder struct {
+	byURL   map[string]*store.DuplicateRecipe
+	byTitle map[string]*store.DuplicateRecipe
+}
+
+func (f *fakeDuplicateFinder) FindRecipeByCanonicalURL(_ context.Context, canonicalURL string) (*store.DuplicateRecipe, error) {
+	if f == nil || f.byURL == nil {
+		return nil, nil
+	}
+	return f.byURL[importer.CanonicalizeURL(canonicalURL)], nil
+}
+
+func (f *fakeDuplicateFinder) FindRecipeByNormalizedTitle(_ context.Context, title string) (*store.DuplicateRecipe, error) {
+	if f == nil || f.byTitle == nil {
+		return nil, nil
+	}
+	return f.byTitle[store.NormalizeRecipeTitle(title)], nil
+}
+
+func TestCanonicalizeURLAndNormalizeRecipeTitle(t *testing.T) {
+	base := "https://seriouseats.com/crispy-roast-potatoes"
+	variants := []string{
+		"http://www.seriouseats.com/crispy-roast-potatoes/",
+		"https://WWW.SeriousEats.com:443/crispy-roast-potatoes/?utm_source=ig&utm_medium=social&fbclid=abc123&gclid=xyz#wprm-recipe-container-99",
+		"http://seriouseats.com:80/crispy-roast-potatoes#tasty-recipes-1234",
+		"https://seriouseats.com/crispy-roast-potatoes/#recipe",
+	}
+	for _, v := range variants {
+		if got := importer.CanonicalizeURL(v); got != base {
+			t.Fatalf("CanonicalizeURL(%q) = %q, want %q", v, got, base)
+		}
+	}
+
+	if got1, got2 := store.NormalizeRecipeTitle("Spiced Zucchini & Cilantro Fritters Recipe!"), store.NormalizeRecipeTitle("spiced courgette and coriander fritters"); got1 != got2 {
+		t.Fatalf("expected normalized US and NZ titles to match: %q vs %q", got1, got2)
+	}
+}
+
+func TestImporterDiscriminatedOutcomesWaybackAndDuplicates(t *testing.T) {
+	ctx := context.Background()
+
+	var upstreamHits atomic.Int32
+	var aiHits atomic.Int32
+
+	var mux http.ServeMux
+	mux.HandleFunc("/recipes/existing-pavlova", func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<html><head><title>Pavlova</title></head><body><h1>Pavlova</h1><h2>Ingredients</h2><ul><li>4 egg whites</li><li>200 g caster sugar</li></ul><h2>Method</h2><p>1. Bake at 150°C.</p></body></html>`))
+	})
+	mux.HandleFunc("/recipes/missing-404", func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		http.Error(w, "not found", http.StatusNotFound)
+	})
+	mux.HandleFunc("/recipes/gone-410", func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		http.Error(w, "gone", http.StatusGone)
+	})
+	mux.HandleFunc("/recipes/redirect-home", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/", http.StatusMovedPermanently)
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<html><head><title>NZ Food Magazine</title></head><body><h1>Welcome to NZ Food Magazine</h1></body></html>`))
+	})
+	mux.HandleFunc("/recipes/redirect-hub", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/eatwell", http.StatusFound)
+	})
+	mux.HandleFunc("/eatwell", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<html><head><title>Eatwell Hub</title></head><body><h1>Browse Recipes</h1></body></html>`))
+	})
+	mux.HandleFunc("/recipes/redirect-search", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/search?keyword=lamingtons", http.StatusFound)
+	})
+	mux.HandleFunc("/search", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<html><head><title>Search Results</title></head><body><h1>Search Results for lamingtons</h1></body></html>`))
+	})
+	mux.HandleFunc("/recipes/closed-storefront", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<html><head><title>This website is closed</title></head><body><p>This website is closed.</p></body></html>`))
+	})
+	mux.HandleFunc("/recipes/paywalled-403", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`<html><body>Forbidden</body></html>`))
+	})
+	mux.HandleFunc("/recipes/waf-202", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+	})
+	mux.HandleFunc("/articles/cast-iron-seasoning", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<html><head><title>How to Season Cast Iron</title></head><body><article><h1>How to Season Cast Iron</h1><p>Polymerized oil protects your skillet from rust.</p></article></body></html>`))
+	})
+	mux.HandleFunc("/wayback/available", func(w http.ResponseWriter, r *http.Request) {
+		target := r.URL.Query().Get("url")
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(target, "missing-404") || strings.Contains(target, "redirect-hub") {
+			_, _ = w.Write([]byte(`{
+				"archived_snapshots": {
+					"closest": {
+						"available": true,
+						"status": "200",
+						"timestamp": "20230615120000",
+						"url": "http://web.archive.org/web/20230615120000id_/http://recipes.example.com/recipes/missing-404"
+					}
+				}
+			}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"archived_snapshots":{}}`))
+	})
+	mux.HandleFunc("/web/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<!doctype html><html><head><title>Archived Ginger Crunch</title><meta property="og:image" content="http://recipes.example.com/images/ginger-crunch.jpg"></head><body><article><h1>Ginger Crunch</h1><h2>Ingredients</h2><ul><li>150 g butter</li><li>1 cup plain flour</li></ul><h2>Method</h2><p>1. Bake base at 350°F for 20 minutes and pour over hot ginger icing.</p></article></body></html>`))
+	})
+
+	ts := httptest.NewServer(&mux)
+	defer ts.Close()
+	tsAddr := ts.Listener.Addr().String()
+
+	safeClient := importer.NewSafeHTTPClient(&importer.SafeHTTPClientOptions{
+		Timeout: 5 * time.Second,
+		LookupNetIP: func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+			switch host {
+			case "recipes.example.com", "www.recipes.example.com", "archive.org", "web.archive.org":
+				return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+			default:
+				return nil, errors.New("unknown host: " + host)
+			}
+		},
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "tcp", tsAddr)
+		},
+	})
+
+	dups := &fakeDuplicateFinder{
+		byURL: map[string]*store.DuplicateRecipe{
+			"https://recipes.example.com/recipes/existing-pavlova": {
+				ID:    "rec-pavlova-1",
+				Title: "Kiwi Pavlova",
+			},
+		},
+		byTitle: map[string]*store.DuplicateRecipe{
+			store.NormalizeRecipeTitle("Ginger Crunch"): {
+				ID:    "rec-ginger-1",
+				Title: "Nana's Ginger Crunch",
+			},
+		},
+	}
+
+	// Custom extractor that delegates to DevExtractor while counting AI calls and returning NotRecipeError on the cast-iron article.
+	devExt := importer.NewDevExtractor()
+	countingExt := extractorFunc(func(ctx context.Context, model string, input importer.ExtractionInput) (importer.ExtractionResult, error) {
+		aiHits.Add(1)
+		if strings.Contains(input.PageTitle, "Cast Iron") {
+			return importer.ExtractionResult{}, &importer.NotRecipeError{
+				Reason: "This looks like an article about cast-iron seasoning rather than a recipe.",
+			}
+		}
+		return devExt.ExtractWithModel(ctx, model, input)
+	})
+
+	imp := importer.New(importer.ImporterOptions{
+		HTTPClient:     safeClient,
+		Extractor:      countingExt,
+		Duplicates:     dups,
+		WaybackBaseURL: "http://archive.org",
+	})
+
+	// 1. Stage 1 duplicate check matches across http/https, www., trailing /, tracking params, and #wprm fragment with ZERO HTTP fetch and ZERO AI calls.
+	dupResp, err := imp.Import(ctx, importer.Request{
+		URL: "https://www.recipes.example.com/recipes/existing-pavlova/?utm_source=pinterest&fbclid=xyz#wprm-recipe-container-77",
+	})
+	if err != nil {
+		t.Fatalf("Stage 1 duplicate Import failed: %v", err)
+	}
+	if dupResp.Status != "duplicate" || dupResp.ExistingRecipe == nil || dupResp.ExistingRecipe.ID != "rec-pavlova-1" {
+		t.Fatalf("expected status='duplicate' with existing_recipe='rec-pavlova-1', got %+v", dupResp)
+	}
+	if upstreamHits.Load() != 0 || aiHits.Load() != 0 {
+		t.Fatalf("expected 0 HTTP fetches and 0 AI calls on Stage 1 duplicate, got upstream=%d ai=%d", upstreamHits.Load(), aiHits.Load())
+	}
+
+	// 1b. ignore_duplicate: true bypasses Stage 1 duplicate check and extracts normally.
+	ignoreResp, err := imp.Import(ctx, importer.Request{
+		URL:             "http://recipes.example.com/recipes/existing-pavlova",
+		IgnoreDuplicate: true,
+	})
+	if err != nil {
+		t.Fatalf("IgnoreDuplicate Import failed: %v", err)
+	}
+	if ignoreResp.Status != "ok" || ignoreResp.Draft.Title != "Pavlova" {
+		t.Fatalf("expected status='ok' when ignore_duplicate=true, got %+v", ignoreResp)
+	}
+
+	// 2. Dead URLs: 404, 410, homepage redirect, generic hub redirect, search redirect, and closed storefront all return status="dead" with can_try_wayback=true.
+	deadURLs := []string{
+		"http://recipes.example.com/recipes/missing-404",
+		"http://recipes.example.com/recipes/gone-410",
+		"http://recipes.example.com/recipes/redirect-home",
+		"http://recipes.example.com/recipes/redirect-hub",
+		"http://recipes.example.com/recipes/redirect-search",
+		"http://recipes.example.com/recipes/closed-storefront",
+	}
+	for _, deadURL := range deadURLs {
+		resp, err := imp.Import(ctx, importer.Request{URL: deadURL})
+		if err != nil {
+			t.Fatalf("expected HTTP 200 domain outcome for dead URL %q, got error: %v", deadURL, err)
+		}
+		if resp.Status != "dead" || !resp.CanTryWayback || resp.Reason == "" {
+			t.Fatalf("expected status='dead' with can_try_wayback=true for %q, got %+v", deadURL, resp)
+		}
+	}
+
+	// 3. Wayback Machine recovery (try_wayback: true) recovers the recipe, attaches BOTH url and wayback sources, and runs Stage 2 title duplicate check.
+	waybackResp, err := imp.Import(ctx, importer.Request{
+		URL:        "http://recipes.example.com/recipes/missing-404",
+		TryWayback: true,
+	})
+	if err != nil {
+		t.Fatalf("Wayback recovery failed: %v", err)
+	}
+	if waybackResp.Status != "ok" {
+		t.Fatalf("expected status='ok' from Wayback recovery, got %+v", waybackResp)
+	}
+	if len(waybackResp.Draft.Sources) != 2 {
+		t.Fatalf("expected 2 sources (url + wayback) on Wayback draft, got %+v", waybackResp.Draft.Sources)
+	}
+	if waybackResp.Draft.Sources[0].Kind != "url" || waybackResp.Draft.Sources[0].URL != "http://recipes.example.com/recipes/missing-404" {
+		t.Fatalf("expected first source to be original URL, got %+v", waybackResp.Draft.Sources[0])
+	}
+	if waybackResp.Draft.Sources[1].Kind != "wayback" || !strings.Contains(waybackResp.Draft.Sources[1].URL, "web.archive.org/web/20230615120000id_") {
+		t.Fatalf("expected second source to be wayback snapshot URL, got %+v", waybackResp.Draft.Sources[1])
+	}
+	if waybackResp.PossibleDuplicate == nil || waybackResp.PossibleDuplicate.ID != "rec-ginger-1" {
+		t.Fatalf("expected Stage 2 possible_duplicate warning for 'Ginger Crunch', got %+v", waybackResp.PossibleDuplicate)
+	}
+
+	// 4. Blocked URLs (403 and 202 WAF) return status="blocked" with pre-attached Source, and subsequent paste-text import preserves that Source.
+	for _, blockedURL := range []string{
+		"http://recipes.example.com/recipes/paywalled-403?utm_source=email",
+		"http://recipes.example.com/recipes/waf-202",
+	} {
+		bResp, err := imp.Import(ctx, importer.Request{URL: blockedURL})
+		if err != nil {
+			t.Fatalf("blocked URL %q returned error: %v", blockedURL, err)
+		}
+		if bResp.Status != "blocked" || bResp.AttachedSource == nil || bResp.AttachedSource.Kind != "url" {
+			t.Fatalf("expected status='blocked' with attached_source for %q, got %+v", blockedURL, bResp)
+		}
+	}
+
+	blockedResp, _ := imp.Import(ctx, importer.Request{URL: "http://recipes.example.com/recipes/paywalled-403?utm_source=email"})
+	pasteAfterBlocked, err := imp.Import(ctx, importer.Request{
+		Text:           "Paywalled Roast Chicken\nIngredients:\n- 1.5 kg whole chicken\n- 2 tbsp olive oil\nMethod:\n1. Roast at 400°F for 60 minutes.",
+		AttachedSource: blockedResp.AttachedSource,
+	})
+	if err != nil {
+		t.Fatalf("paste after blocked failed: %v", err)
+	}
+	if pasteAfterBlocked.Status != "ok" || len(pasteAfterBlocked.Draft.Sources) != 1 || pasteAfterBlocked.Draft.Sources[0].CanonicalURL != "https://recipes.example.com/recipes/paywalled-403" {
+		t.Fatalf("expected pasted draft to preserve pre-attached URL source, got %+v", pasteAfterBlocked.Draft.Sources)
+	}
+
+	// 5. Not-a-recipe (is_recipe == false) returns status="not_recipe" with plain-English reason and does NOT retry smart model.
+	beforeAI := aiHits.Load()
+	notRecResp, err := imp.Import(ctx, importer.Request{
+		URL: "http://recipes.example.com/articles/cast-iron-seasoning",
+	})
+	if err != nil {
+		t.Fatalf("not_recipe URL returned error: %v", err)
+	}
+	if notRecResp.Status != "not_recipe" || !strings.Contains(notRecResp.Reason, "cast-iron seasoning") {
+		t.Fatalf("expected status='not_recipe' with reason, got %+v", notRecResp)
+	}
+	if aiHits.Load()-beforeAI != 1 {
+		t.Fatalf("expected NotRecipeError to not retry smart model (1 AI call), got %d calls", aiHits.Load()-beforeAI)
+	}
+}
+
+type extractorFunc func(ctx context.Context, model string, input importer.ExtractionInput) (importer.ExtractionResult, error)
+
+func (fn extractorFunc) ExtractWithModel(ctx context.Context, model string, input importer.ExtractionInput) (importer.ExtractionResult, error) {
+	return fn(ctx, model, input)
 }
 

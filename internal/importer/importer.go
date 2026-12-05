@@ -19,11 +19,21 @@ import (
 // ErrEmptyImportInput indicates neither a URL nor pasted text was supplied.
 var ErrEmptyImportInput = errors.New("either url or text is required")
 
+// DuplicateFinder looks up existing non-retired recipes for Stage 1 (canonical URL)
+// and Stage 2 (normalized title) duplicate detection.
+type DuplicateFinder interface {
+	FindRecipeByCanonicalURL(ctx context.Context, canonicalURL string) (*store.DuplicateRecipe, error)
+	FindRecipeByNormalizedTitle(ctx context.Context, title string) (*store.DuplicateRecipe, error)
+}
+
 // Request represents a POST /api/import request payload.
 type Request struct {
-	URL          string `json:"url"`
-	Text         string `json:"text"`
-	RetrySmarter bool   `json:"retry_smarter"`
+	URL             string                   `json:"url"`
+	Text            string                   `json:"text"`
+	RetrySmarter    bool                     `json:"retry_smarter"`
+	IgnoreDuplicate bool                     `json:"ignore_duplicate"`
+	TryWayback      bool                     `json:"try_wayback"`
+	AttachedSource  *store.RecipeSourceInput `json:"attached_source,omitempty"`
 }
 
 // Draft represents the ephemeral recipe draft returned by POST /api/import.
@@ -43,30 +53,110 @@ type Draft struct {
 	CandidateImageURL string                    `json:"candidate_image_url,omitempty"`
 }
 
-// Response represents the JSON response from POST /api/import.
+// Response represents the discriminated JSON response from POST /api/import.
+// Status is one of: "ok", "duplicate", "dead", "blocked", or "not_recipe".
 type Response struct {
-	Status             string `json:"status"`
-	Draft              Draft  `json:"draft"`
-	RawSource          string `json:"raw_source"`
-	RetriedSmarterPass bool   `json:"retried_smarter_pass"`
-	PossibleDuplicate  any    `json:"possible_duplicate"`
+	Status             string                   `json:"status"`
+	Draft              Draft                    `json:"draft"`
+	RawSource          string                   `json:"raw_source"`
+	RetriedSmarterPass bool                     `json:"retried_smarter_pass"`
+	PossibleDuplicate  *store.DuplicateRecipe   `json:"possible_duplicate"`
+	ExistingRecipe     *store.DuplicateRecipe   `json:"existing_recipe,omitempty"`
+	URL                string                   `json:"url,omitempty"`
+	Reason             string                   `json:"reason,omitempty"`
+	CanTryWayback      bool                     `json:"can_try_wayback,omitempty"`
+	AttachedSource     *store.RecipeSourceInput `json:"attached_source,omitempty"`
 }
 
-// Importer coordinates SSRF-safe URL fetching, HTML/JSON-LD parsing, and
-// two-tier AI extraction (gpt-5.4-nano with automatic fallback to gpt-5.4-mini).
+// MarshalJSON serializes only the fields belonging to the active Status variant
+// while keeping full struct unmarshaling ergonomics for callers and tests.
+func (r Response) MarshalJSON() ([]byte, error) {
+	switch r.Status {
+	case "duplicate":
+		return json.Marshal(struct {
+			Status         string                 `json:"status"`
+			ExistingRecipe *store.DuplicateRecipe `json:"existing_recipe"`
+		}{
+			Status:         r.Status,
+			ExistingRecipe: r.ExistingRecipe,
+		})
+	case "dead":
+		return json.Marshal(struct {
+			Status        string `json:"status"`
+			URL           string `json:"url"`
+			Reason        string `json:"reason"`
+			CanTryWayback bool   `json:"can_try_wayback"`
+		}{
+			Status:        r.Status,
+			URL:           r.URL,
+			Reason:        r.Reason,
+			CanTryWayback: r.CanTryWayback,
+		})
+	case "blocked":
+		return json.Marshal(struct {
+			Status         string                   `json:"status"`
+			URL            string                   `json:"url"`
+			Reason         string                   `json:"reason"`
+			AttachedSource *store.RecipeSourceInput `json:"attached_source"`
+		}{
+			Status:         r.Status,
+			URL:            r.URL,
+			Reason:         r.Reason,
+			AttachedSource: r.AttachedSource,
+		})
+	case "not_recipe":
+		return json.Marshal(struct {
+			Status         string                   `json:"status"`
+			URL            string                   `json:"url,omitempty"`
+			Reason         string                   `json:"reason"`
+			AttachedSource *store.RecipeSourceInput `json:"attached_source,omitempty"`
+		}{
+			Status:         r.Status,
+			URL:            r.URL,
+			Reason:         r.Reason,
+			AttachedSource: r.AttachedSource,
+		})
+	default:
+		status := r.Status
+		if status == "" {
+			status = "ok"
+		}
+		return json.Marshal(struct {
+			Status             string                 `json:"status"`
+			Draft              Draft                  `json:"draft"`
+			RawSource          string                 `json:"raw_source"`
+			RetriedSmarterPass bool                   `json:"retried_smarter_pass"`
+			PossibleDuplicate  *store.DuplicateRecipe `json:"possible_duplicate"`
+		}{
+			Status:             status,
+			Draft:              r.Draft,
+			RawSource:          r.RawSource,
+			RetriedSmarterPass: r.RetriedSmarterPass,
+			PossibleDuplicate:  r.PossibleDuplicate,
+		})
+	}
+}
+
+// Importer coordinates SSRF-safe URL fetching, HTML/JSON-LD parsing,
+// duplicate checks, Wayback Machine recovery, and two-tier AI extraction
+// (gpt-5.4-nano with automatic fallback to gpt-5.4-mini).
 type Importer struct {
-	httpClient *http.Client
-	extractor  ModelExtractor
-	fastModel  string
-	smartModel string
+	httpClient     *http.Client
+	extractor      ModelExtractor
+	duplicates     DuplicateFinder
+	waybackBaseURL string
+	fastModel      string
+	smartModel     string
 }
 
 // ImporterOptions configures an Importer instance.
 type ImporterOptions struct {
-	HTTPClient *http.Client
-	Extractor  ModelExtractor
-	FastModel  string
-	SmartModel string
+	HTTPClient     *http.Client
+	Extractor      ModelExtractor
+	Duplicates     DuplicateFinder
+	WaybackBaseURL string
+	FastModel      string
+	SmartModel     string
 }
 
 // New constructs an Importer with the given SSRF-safe HTTP client and ModelExtractor.
@@ -87,20 +177,38 @@ func New(opts ImporterOptions) *Importer {
 	if extractor == nil {
 		extractor = NewDevExtractor()
 	}
+	waybackBase := strings.TrimRight(strings.TrimSpace(opts.WaybackBaseURL), "/")
+	if waybackBase == "" {
+		waybackBase = DefaultWaybackBaseURL
+	}
 	return &Importer{
-		httpClient: httpClient,
-		extractor:  extractor,
-		fastModel:  fastModel,
-		smartModel: smartModel,
+		httpClient:     httpClient,
+		extractor:      extractor,
+		duplicates:     opts.Duplicates,
+		waybackBaseURL: waybackBase,
+		fastModel:      fastModel,
+		smartModel:     smartModel,
 	}
 }
 
-// Import processes a URL or pasted text into an ephemeral recipe Draft.
-// On URL imports, it fetches the HTML via the SSRF-safe client and extracts
-// schema.org/Recipe JSON-LD + cleaned readable text.
-// On AI extraction, it calls FastModel (gpt-5.4-nano) first unless RetrySmarter
-// is true; if FastModel errors or returns invalid/empty output, it automatically
-// retries once with SmartModel (gpt-5.4-mini) and sets RetriedSmarterPass=true.
+// HTTPClient returns the SSRF-safe HTTP client configured on the Importer.
+func (imp *Importer) HTTPClient() *http.Client {
+	return imp.httpClient
+}
+
+// SetDuplicates configures the DuplicateFinder if none was set at construction time.
+func (imp *Importer) SetDuplicates(d DuplicateFinder) {
+	if imp.duplicates == nil {
+		imp.duplicates = d
+	}
+}
+
+// Import processes a URL or pasted text into one of 5 discriminated domain outcomes:
+//   - "ok": structured recipe Draft ready for user review (with optional PossibleDuplicate warning)
+//   - "duplicate": Stage 1 pre-fetch canonical URL match (zero HTTP fetch, zero AI cost)
+//   - "dead": 404/410/5xx/network error or soft-dead redirect to homepage/hub/search/closed site
+//   - "blocked": 401/402/403/202/429 WAF/paywall/JS challenge with pre-attached Source for paste fallback
+//   - "not_recipe": AI or parser determined the content is not a recipe
 func (imp *Importer) Import(ctx context.Context, req Request) (Response, error) {
 	rawURL := strings.TrimSpace(req.URL)
 	rawText := strings.TrimSpace(req.Text)
@@ -114,27 +222,141 @@ func (imp *Importer) Import(ctx context.Context, req Request) (Response, error) 
 		candidateImageURL string
 		finalURL          string
 		canonicalURL      string
+		waybackURL        string
 	)
 
 	if rawURL != "" {
-		fetched, err := FetchPage(ctx, imp.httpClient, rawURL)
+		u, err := url.Parse(rawURL)
 		if err != nil {
+			return Response{}, fmt.Errorf("%w: %v", ErrInvalidURL, err)
+		}
+		if err := validateHTTPURL(u); err != nil {
 			return Response{}, err
 		}
-		finalURL = fetched.FinalURL
-		canonicalURL = fetched.CanonicalURL
-		parsed, err := ParseHTML(bytes.NewReader(fetched.Body), fetched.FinalURL)
-		if err != nil {
-			return Response{}, fmt.Errorf("%w: failed to parse HTML: %v", ErrFetchFailed, err)
+		reqCanonical := CanonicalizeURL(rawURL)
+
+		// Stage 1 pre-fetch duplicate check (unless ignore_duplicate or try_wayback is set).
+		if !req.IgnoreDuplicate && !req.TryWayback && imp.duplicates != nil && reqCanonical != "" {
+			if dup, err := imp.duplicates.FindRecipeByCanonicalURL(ctx, reqCanonical); err == nil && dup != nil {
+				return Response{
+					Status:         "duplicate",
+					ExistingRecipe: dup,
+				}, nil
+			}
 		}
-		candidateImageURL = parsed.CandidateImageURL
-		extInput = ExtractionInput{
-			SourceURL:    fetched.FinalURL,
-			PageTitle:    parsed.Title,
-			JSONLD:       parsed.JSONLD,
-			ReadableText: parsed.ReadableText,
+
+		if req.TryWayback {
+			snapURL, err := LookupWaybackSnapshot(ctx, imp.httpClient, imp.waybackBaseURL, rawURL)
+			if err != nil {
+				if errors.Is(err, ErrBlockedAddress) || errors.Is(err, ErrInvalidURL) {
+					return Response{}, err
+				}
+				return Response{
+					Status:        "dead",
+					URL:           rawURL,
+					Reason:        "No archived snapshot was found on the Wayback Machine for this URL.",
+					CanTryWayback: false,
+				}, nil
+			}
+			fetched, err := FetchPage(ctx, imp.httpClient, snapURL)
+			if err != nil {
+				if errors.Is(err, ErrBlockedAddress) || errors.Is(err, ErrInvalidURL) || errors.Is(err, ErrBodyTooLarge) {
+					return Response{}, err
+				}
+				return Response{
+					Status:        "dead",
+					URL:           rawURL,
+					Reason:        "Found a Wayback Machine snapshot, but fetching the archived page failed.",
+					CanTryWayback: false,
+				}, nil
+			}
+			finalURL = rawURL
+			canonicalURL = reqCanonical
+			waybackURL = snapURL
+			parsed, err := ParseHTML(bytes.NewReader(fetched.Body), fetched.FinalURL)
+			if err != nil {
+				return Response{}, fmt.Errorf("%w: failed to parse Wayback HTML: %v", ErrFetchFailed, err)
+			}
+			candidateImageURL = parsed.CandidateImageURL
+			extInput = ExtractionInput{
+				SourceURL:    rawURL,
+				PageTitle:    parsed.Title,
+				JSONLD:       parsed.JSONLD,
+				ReadableText: parsed.ReadableText,
+			}
+			rawSource = buildRawSourceDisplay(snapURL, parsed)
+		} else {
+			fetched, err := FetchPage(ctx, imp.httpClient, rawURL)
+			if err != nil {
+				if errors.Is(err, ErrBlockedAddress) || errors.Is(err, ErrInvalidURL) || errors.Is(err, ErrBodyTooLarge) {
+					return Response{}, err
+				}
+				var statusErr *HTTPStatusError
+				if errors.As(err, &statusErr) && isBlockedHTTPStatus(statusErr.StatusCode) {
+					attached := buildSingleURLSource(rawURL, reqCanonical, "")
+					return Response{
+						Status:         "blocked",
+						URL:            rawURL,
+						Reason:         blockedReasonForStatus(statusErr.StatusCode),
+						AttachedSource: &attached,
+					}, nil
+				}
+				return Response{
+					Status:        "dead",
+					URL:           rawURL,
+					Reason:        deadReasonForError(err),
+					CanTryWayback: true,
+				}, nil
+			}
+
+			finalURL = fetched.FinalURL
+			canonicalURL = fetched.CanonicalURL
+
+			// If the URL redirected to a different canonical URL, check Stage 1 duplicates before AI extraction.
+			if !req.IgnoreDuplicate && imp.duplicates != nil && canonicalURL != "" && canonicalURL != reqCanonical {
+				if dup, err := imp.duplicates.FindRecipeByCanonicalURL(ctx, canonicalURL); err == nil && dup != nil {
+					return Response{
+						Status:         "duplicate",
+						ExistingRecipe: dup,
+					}, nil
+				}
+			}
+
+			parsed, err := ParseHTML(bytes.NewReader(fetched.Body), fetched.FinalURL)
+			if err != nil {
+				return Response{}, fmt.Errorf("%w: failed to parse HTML: %v", ErrFetchFailed, err)
+			}
+
+			// Detect HTTP 200 JS/WAF bot-challenge pages.
+			if parsed.JSONLD == "" && isBlockedChallengePage(parsed.Title, parsed.ReadableText, string(fetched.Body)) {
+				attached := buildSingleURLSource(rawURL, reqCanonical, "")
+				return Response{
+					Status:         "blocked",
+					URL:            rawURL,
+					Reason:         "This site presented a JavaScript or bot-protection challenge that blocked automated reading.",
+					AttachedSource: &attached,
+				}, nil
+			}
+
+			// Detect HTTP 200 soft-dead redirects and closed storefronts.
+			if softDeadReason, isDead := detectSoftDeadPage(fetched.RequestedURL, fetched.FinalURL, parsed); isDead {
+				return Response{
+					Status:        "dead",
+					URL:           rawURL,
+					Reason:        softDeadReason,
+					CanTryWayback: true,
+				}, nil
+			}
+
+			candidateImageURL = parsed.CandidateImageURL
+			extInput = ExtractionInput{
+				SourceURL:    fetched.FinalURL,
+				PageTitle:    parsed.Title,
+				JSONLD:       parsed.JSONLD,
+				ReadableText: parsed.ReadableText,
+			}
+			rawSource = buildRawSourceDisplay(fetched.FinalURL, parsed)
 		}
-		rawSource = buildRawSourceDisplay(fetched.FinalURL, parsed)
 	} else {
 		extInput = ExtractionInput{
 			RawText: rawText,
@@ -151,28 +373,43 @@ func (imp *Importer) Import(ctx context.Context, req Request) (Response, error) 
 	if req.RetrySmarter {
 		retriedSmarter = true
 		extracted, err = imp.extractor.ExtractWithModel(ctx, imp.smartModel, extInput)
-		if err != nil {
-			return Response{}, err
-		}
-		if err := extracted.Validate(); err != nil {
-			return Response{}, err
+		if err == nil {
+			err = extracted.Validate()
 		}
 	} else {
 		extracted, err = imp.extractor.ExtractWithModel(ctx, imp.fastModel, extInput)
 		if err == nil {
 			err = extracted.Validate()
 		}
-		if err != nil {
+		var notRecipeErr *NotRecipeError
+		if err != nil && !errors.As(err, &notRecipeErr) {
 			// Automatic retry once with gpt-5.4-mini on schema failure, error, or empty ingredients/steps.
 			retriedSmarter = true
 			extracted, err = imp.extractor.ExtractWithModel(ctx, imp.smartModel, extInput)
-			if err != nil {
-				return Response{}, err
-			}
-			if err := extracted.Validate(); err != nil {
-				return Response{}, err
+			if err == nil {
+				err = extracted.Validate()
 			}
 		}
+	}
+
+	if err != nil {
+		if errors.Is(err, ErrNoRecipeFound) {
+			var attached *store.RecipeSourceInput
+			if rawURL != "" {
+				src := buildSingleURLSource(rawURL, CanonicalizeURL(rawURL), "")
+				attached = &src
+			} else if req.AttachedSource != nil && strings.TrimSpace(req.AttachedSource.URL) != "" {
+				src := normalizeAttachedSource(*req.AttachedSource)
+				attached = &src
+			}
+			return Response{
+				Status:         "not_recipe",
+				URL:            rawURL,
+				Reason:         notRecipeReason(err, extInput.PageTitle),
+				AttachedSource: attached,
+			}, nil
+		}
+		return Response{}, err
 	}
 
 	if extracted.Servings <= 0 {
@@ -189,7 +426,15 @@ func (imp *Importer) Import(ctx context.Context, req Request) (Response, error) 
 	}
 	extracted.Tags = filterStarterTags(extracted.Tags)
 
-	sources := buildDraftSources(finalURL, canonicalURL, extracted.SourceLabel)
+	sources := buildDraftSourcesWithExtras(finalURL, canonicalURL, waybackURL, extracted.SourceLabel, req.AttachedSource)
+
+	// Stage 2 post-extract duplicate check by normalized title against non-retired recipes.
+	var possibleDuplicate *store.DuplicateRecipe
+	if imp.duplicates != nil && strings.TrimSpace(extracted.Title) != "" {
+		if dup, dupErr := imp.duplicates.FindRecipeByNormalizedTitle(ctx, extracted.Title); dupErr == nil && dup != nil {
+			possibleDuplicate = dup
+		}
+	}
 
 	return Response{
 		Status: "ok",
@@ -209,8 +454,257 @@ func (imp *Importer) Import(ctx context.Context, req Request) (Response, error) 
 		},
 		RawSource:          rawSource,
 		RetriedSmarterPass: retriedSmarter,
-		PossibleDuplicate:  nil,
+		PossibleDuplicate:  possibleDuplicate,
 	}, nil
+}
+
+func isBlockedHTTPStatus(code int) bool {
+	switch code {
+	case http.StatusUnauthorized,
+		http.StatusPaymentRequired,
+		http.StatusForbidden,
+		http.StatusAccepted,
+		http.StatusTooManyRequests,
+		http.StatusUnavailableForLegalReasons:
+		return true
+	default:
+		return false
+	}
+}
+
+func blockedReasonForStatus(code int) string {
+	switch code {
+	case http.StatusPaymentRequired:
+		return "This page is behind a paywall (HTTP 402). Copy and paste the recipe text below and we'll keep the source link attached."
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return fmt.Sprintf("This site blocked automated reading (HTTP %d). Copy and paste the recipe text below and we'll keep the source link attached.", code)
+	case http.StatusAccepted:
+		return "This site requires an interactive browser challenge (HTTP 202 WAF). Copy and paste the recipe text below and we'll keep the source link attached."
+	case http.StatusTooManyRequests:
+		return "This site rate-limited automated requests (HTTP 429). Copy and paste the recipe text below and we'll keep the source link attached."
+	default:
+		return fmt.Sprintf("This site restricted automated access (HTTP %d). Copy and paste the recipe text below and we'll keep the source link attached.", code)
+	}
+}
+
+func deadReasonForError(err error) string {
+	var statusErr *HTTPStatusError
+	if errors.As(err, &statusErr) {
+		switch statusErr.StatusCode {
+		case http.StatusNotFound:
+			return "That recipe link returned 404 Not Found — the page may have moved or been deleted."
+		case http.StatusGone:
+			return "That recipe link returned 410 Gone — the page has been permanently removed."
+		default:
+			return fmt.Sprintf("That recipe site returned an error (HTTP %d).", statusErr.StatusCode)
+		}
+	}
+	return "Could not reach that recipe link (the domain may be offline or timed out)."
+}
+
+func isBlockedChallengePage(title, readableText, rawHTML string) bool {
+	lowerTitle := strings.ToLower(strings.TrimSpace(title))
+	lowerText := strings.ToLower(strings.TrimSpace(readableText))
+	lowerHTML := strings.ToLower(rawHTML)
+
+	challengeTitles := []string{
+		"just a moment...",
+		"attention required!",
+		"access denied",
+		"pardon our interruption",
+		"robot or human?",
+		"security check",
+	}
+	for _, ct := range challengeTitles {
+		if strings.Contains(lowerTitle, ct) {
+			return true
+		}
+	}
+	if len(lowerText) < 400 {
+		challengePhrases := []string{
+			"please enable javascript and cookies to continue",
+			"verify you are human",
+			"checking if the site connection is secure",
+			"cf-browser-verification",
+			"cf-chl-bypass",
+		}
+		for _, cp := range challengePhrases {
+			if strings.Contains(lowerText, cp) || strings.Contains(lowerHTML, cp) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func detectSoftDeadPage(requestedURL, finalURL string, parsed ParsedHTML) (string, bool) {
+	if strings.TrimSpace(parsed.JSONLD) != "" {
+		return "", false
+	}
+
+	lowerTitle := strings.ToLower(strings.TrimSpace(parsed.Title))
+	lowerText := strings.ToLower(strings.TrimSpace(parsed.ReadableText))
+
+	closedIndicators := []string{
+		"this website is closed",
+		"website is closed",
+		"this site is closed",
+		"this store is closed",
+		"domain is for sale",
+		"this domain is parked",
+		"page not found",
+		"404 not found",
+		"error 404",
+		"sorry, we couldn't find that page",
+	}
+	for _, indicator := range closedIndicators {
+		if strings.Contains(lowerTitle, indicator) || (len(lowerText) < 600 && strings.Contains(lowerText, indicator)) {
+			return "That recipe page is no longer available (the site appears closed or returned a not-found page).", true
+		}
+	}
+
+	reqU, err1 := url.Parse(strings.TrimSpace(requestedURL))
+	finU, err2 := url.Parse(strings.TrimSpace(finalURL))
+	if err1 != nil || err2 != nil {
+		return "", false
+	}
+
+	if CanonicalizeURL(requestedURL) == CanonicalizeURL(finalURL) {
+		return "", false
+	}
+
+	reqPath := strings.Trim(reqU.Path, "/")
+	finPath := strings.Trim(finU.Path, "/")
+	if reqPath == "" {
+		return "", false
+	}
+
+	lowerFinPath := strings.ToLower(finPath)
+
+	// 1. Redirect from a specific path to the site homepage/root.
+	if lowerFinPath == "" || lowerFinPath == "home" || lowerFinPath == "index.html" || lowerFinPath == "index.php" {
+		return "That recipe link redirected to the site's homepage — the original recipe appears to have been removed.", true
+	}
+
+	// 2. Redirect to a search page when the requested URL was not a search page.
+	finQuery := finU.Query()
+	reqQuery := reqU.Query()
+	isSearchRedirect := lowerFinPath == "search" ||
+		strings.HasSuffix(lowerFinPath, "/search") ||
+		(finQuery.Get("q") != "" && reqQuery.Get("q") == "") ||
+		(finQuery.Get("s") != "" && reqQuery.Get("s") == "") ||
+		(finQuery.Get("search") != "" && reqQuery.Get("search") == "") ||
+		(finQuery.Get("keyword") != "" && reqQuery.Get("keyword") == "")
+	if isSearchRedirect {
+		return "That recipe link redirected to a site search page — the original recipe appears to have been removed.", true
+	}
+
+	// 3. Redirect to a generic recipe hub/category index with no Recipe JSON-LD.
+	genericHubPaths := map[string]bool{
+		"recipes":        true,
+		"recipe":         true,
+		"recipe-book":    true,
+		"eatwell":        true,
+		"food":           true,
+		"food-and-drink": true,
+		"life/food":      true,
+		"food/recipes":   true,
+		"blog":           true,
+		"articles":       true,
+		"category":       true,
+		"categories":     true,
+		"collections":    true,
+		"archive":        true,
+		"archives":       true,
+	}
+	reqSegments := countNonEmptySegments(reqPath)
+	finSegments := countNonEmptySegments(finPath)
+	lastFinSegment := lowerFinPath
+	if idx := strings.LastIndex(lowerFinPath, "/"); idx >= 0 {
+		lastFinSegment = lowerFinPath[idx+1:]
+	}
+
+	if genericHubPaths[lowerFinPath] ||
+		strings.HasSuffix(lastFinSegment, "-recipes") ||
+		(reqSegments >= 2 && finSegments < reqSegments) {
+		return "That recipe link redirected to a general category page instead of a specific recipe.", true
+	}
+
+	return "", false
+}
+
+func countNonEmptySegments(path string) int {
+	count := 0
+	for _, seg := range strings.Split(path, "/") {
+		if strings.TrimSpace(seg) != "" {
+			count++
+		}
+	}
+	return count
+}
+
+func notRecipeReason(err error, pageTitle string) string {
+	var nrErr *NotRecipeError
+	if errors.As(err, &nrErr) && strings.TrimSpace(nrErr.Reason) != "" {
+		return strings.TrimSpace(nrErr.Reason)
+	}
+	if title := strings.TrimSpace(pageTitle); title != "" {
+		return fmt.Sprintf("This page (%q) looks like an article or general page rather than a recipe with ingredients and instructions.", title)
+	}
+	return "We couldn't find a structured recipe with ingredients and instructions in what you provided."
+}
+
+func buildSingleURLSource(rawURL, canonicalURL, sourceLabel string) store.RecipeSourceInput {
+	label := strings.TrimSpace(sourceLabel)
+	if label == "" {
+		label = hostLabel(rawURL)
+	}
+	if label == "" {
+		label = "Web Import"
+	}
+	if strings.TrimSpace(canonicalURL) == "" {
+		canonicalURL = CanonicalizeURL(rawURL)
+	}
+	return store.RecipeSourceInput{
+		Kind:         "url",
+		Label:        label,
+		URL:          strings.TrimSpace(rawURL),
+		CanonicalURL: canonicalURL,
+	}
+}
+
+func normalizeAttachedSource(src store.RecipeSourceInput) store.RecipeSourceInput {
+	src.URL = strings.TrimSpace(src.URL)
+	if strings.TrimSpace(src.Kind) == "" {
+		src.Kind = "url"
+	}
+	if strings.TrimSpace(src.Label) == "" {
+		src.Label = hostLabel(src.URL)
+		if src.Label == "" {
+			src.Label = "Web Import"
+		}
+	}
+	if strings.TrimSpace(src.CanonicalURL) == "" && src.URL != "" {
+		src.CanonicalURL = CanonicalizeURL(src.URL)
+	}
+	return src
+}
+
+func buildDraftSourcesWithExtras(finalURL, canonicalURL, waybackURL, sourceLabel string, attached *store.RecipeSourceInput) []store.RecipeSourceInput {
+	sources := buildDraftSources(finalURL, canonicalURL, sourceLabel)
+	if strings.TrimSpace(waybackURL) != "" {
+		sources = append(sources, store.RecipeSourceInput{
+			Kind:         "wayback",
+			Label:        "Wayback Machine",
+			URL:          strings.TrimSpace(waybackURL),
+			CanonicalURL: CanonicalizeURL(waybackURL),
+		})
+		return sources
+	}
+	if finalURL == "" && attached != nil && strings.TrimSpace(attached.URL) != "" {
+		return []store.RecipeSourceInput{normalizeAttachedSource(*attached)}
+	}
+	return sources
 }
 
 func buildRawSourceDisplay(sourceURL string, parsed ParsedHTML) string {
@@ -525,9 +1019,7 @@ var (
 
 func looksLikeIngredientLine(s string) bool {
 	trimmed := strings.TrimSpace(s)
-	if leadingBulletRe.MatchString(trimmed) {
-		return true
-	}
+	trimmed = strings.TrimSpace(leadingBulletRe.ReplaceAllString(trimmed, ""))
 	return ingredientQtyRe.MatchString(trimmed)
 }
 

@@ -147,6 +147,7 @@ export interface CreateRecipePayload {
   sources: Array<{ kind: SourceKind; label: string; url: string; canonical_url?: string }>;
   tags?: string[];
   in_cook_next?: boolean;
+  candidate_image_url?: string;
 }
 
 export interface PatchRecipePayload {
@@ -155,6 +156,18 @@ export interface PatchRecipePayload {
   is_tried?: boolean;
   in_cook_next?: boolean;
   tags?: string[];
+}
+
+export interface ImportSourceDraft {
+  kind: SourceKind;
+  label: string;
+  url: string;
+  canonical_url?: string;
+}
+
+export interface DuplicateRecipeMatch {
+  id: string;
+  title: string;
 }
 
 export interface ImportDraft {
@@ -168,7 +181,7 @@ export interface ImportDraft {
   steps: Step[];
   notes: string;
   tags: string[];
-  sources: Array<{ kind: SourceKind; label: string; url: string; canonical_url?: string }>;
+  sources: ImportSourceDraft[];
   candidate_image_url?: string;
 }
 
@@ -176,15 +189,51 @@ export interface ImportRequest {
   url?: string;
   text?: string;
   retry_smarter?: boolean;
+  ignore_duplicate?: boolean;
+  try_wayback?: boolean;
+  attached_source?: ImportSourceDraft;
 }
 
-export interface ImportResponse {
+export interface ImportOkResponse {
   status: 'ok';
   draft: ImportDraft;
   raw_source: string;
   retried_smarter_pass: boolean;
-  possible_duplicate: unknown | null;
+  possible_duplicate: DuplicateRecipeMatch | null;
 }
+
+export interface ImportDuplicateResponse {
+  status: 'duplicate';
+  existing_recipe: DuplicateRecipeMatch;
+}
+
+export interface ImportDeadResponse {
+  status: 'dead';
+  url: string;
+  reason: string;
+  can_try_wayback: boolean;
+}
+
+export interface ImportBlockedResponse {
+  status: 'blocked';
+  url: string;
+  reason: string;
+  attached_source: ImportSourceDraft;
+}
+
+export interface ImportNotRecipeResponse {
+  status: 'not_recipe';
+  url?: string;
+  reason: string;
+  attached_source?: ImportSourceDraft;
+}
+
+export type ImportResponse =
+  | ImportOkResponse
+  | ImportDuplicateResponse
+  | ImportDeadResponse
+  | ImportBlockedResponse
+  | ImportNotRecipeResponse;
 
 export interface UpdateRecipePayload {
   title?: string;

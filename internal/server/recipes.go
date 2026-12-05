@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,18 +16,19 @@ import (
 )
 
 type createRecipeRequest struct {
-	Title        string                    `json:"title"`
-	Description  string                    `json:"description"`
-	Servings     float64                   `json:"servings"`
-	ServingsUnit string                    `json:"servings_unit"`
-	PrepTimeMin  *int                      `json:"prep_time_min"`
-	CookTimeMin  *int                      `json:"cook_time_min"`
-	Ingredients  []store.Ingredient        `json:"ingredients"`
-	Steps        []store.Step              `json:"steps"`
-	Notes        string                    `json:"notes"`
-	Sources      []store.RecipeSourceInput `json:"sources"`
-	Tags         []string                  `json:"tags"`
-	InCookNext   bool                      `json:"in_cook_next"`
+	Title             string                    `json:"title"`
+	Description       string                    `json:"description"`
+	Servings          float64                   `json:"servings"`
+	ServingsUnit      string                    `json:"servings_unit"`
+	PrepTimeMin       *int                      `json:"prep_time_min"`
+	CookTimeMin       *int                      `json:"cook_time_min"`
+	Ingredients       []store.Ingredient        `json:"ingredients"`
+	Steps             []store.Step              `json:"steps"`
+	Notes             string                    `json:"notes"`
+	Sources           []store.RecipeSourceInput `json:"sources"`
+	Tags              []string                  `json:"tags"`
+	InCookNext        bool                      `json:"in_cook_next"`
+	CandidateImageURL string                    `json:"candidate_image_url"`
 }
 
 type patchRecipeRequest struct {
@@ -108,7 +110,75 @@ func (s *Server) handleCreateRecipe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if candidateImageURL := strings.TrimSpace(req.CandidateImageURL); candidateImageURL != "" && s.cfg.Media != nil {
+		if updated, ok := s.attachCandidateHeroImage(r.Context(), recipe.ID, candidateImageURL); ok {
+			recipe = updated
+		}
+	}
+
 	writeJSON(w, http.StatusCreated, recipe)
+}
+
+func (s *Server) attachCandidateHeroImage(ctx context.Context, recipeID, imageURL string) (store.Recipe, bool) {
+	select {
+	case s.imageSem <- struct{}{}:
+		defer func() { <-s.imageSem }()
+	case <-ctx.Done():
+		s.logger.Warn("candidate hero image skipped due to canceled context", "recipe_id", recipeID, "image_url", imageURL)
+		return store.Recipe{}, false
+	}
+
+	rawBytes, err := importer.FetchImage(ctx, s.httpClient, imageURL, media.MaxUploadBytes)
+	if err != nil {
+		s.logger.Warn("candidate hero image fetch failed; saving recipe without hero photo",
+			"recipe_id", recipeID,
+			"image_url", imageURL,
+			"error", err,
+		)
+		return store.Recipe{}, false
+	}
+
+	jpegBytes, err := media.ProcessHeroImage(bytes.NewReader(rawBytes))
+	if err != nil {
+		s.logger.Warn("candidate hero image processing failed; saving recipe without hero photo",
+			"recipe_id", recipeID,
+			"image_url", imageURL,
+			"error", err,
+		)
+		return store.Recipe{}, false
+	}
+
+	key := fmt.Sprintf("recipes/%s/%s.jpg", recipeID, uuid.NewString())
+	if err := s.cfg.Media.Put(ctx, key, jpegBytes); err != nil {
+		s.logger.Warn("candidate hero image storage failed; saving recipe without hero photo",
+			"recipe_id", recipeID,
+			"image_url", imageURL,
+			"error", err,
+		)
+		return store.Recipe{}, false
+	}
+
+	if _, err := s.store.SetRecipeHeroImage(ctx, recipeID, &key); err != nil {
+		_ = s.cfg.Media.Delete(context.Background(), key)
+		s.logger.Warn("candidate hero image db update failed; saving recipe without hero photo",
+			"recipe_id", recipeID,
+			"image_url", imageURL,
+			"error", err,
+		)
+		return store.Recipe{}, false
+	}
+
+	s.ReconcilePendingMediaDeletions(ctx)
+
+	updated, err := s.store.GetRecipe(ctx, recipeID)
+	if err != nil {
+		s.logger.Warn("failed to reload recipe after candidate hero image update",
+			"recipe_id", recipeID,
+			"error", err,
+		)
+		return store.Recipe{}, false
+	}
+	return updated, true
 }
 
 func (s *Server) handleListRecipes(w http.ResponseWriter, r *http.Request) {
