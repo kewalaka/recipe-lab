@@ -1,0 +1,1490 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/csv"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/kewalaka/recipe-lab/internal/importer"
+	"github.com/kewalaka/recipe-lab/internal/media"
+	"github.com/kewalaka/recipe-lab/internal/store"
+)
+
+const (
+	defaultInputCSV   = "seed/recipes_from_bookmarks.csv"
+	defaultOutputJSON = "seed/prepared_recipes.json"
+	defaultReportPath = "seed/prepare_report.md"
+	defaultDBPath     = "./recipelab.db"
+	defaultImagesDir  = "./data/images"
+	defaultCreatedBy  = "seed-migration"
+	tempFilePrefix    = ".seed-"
+)
+
+// SeedVariant represents an optional alternative Recipe Version merged during interactive rationalization.
+type SeedVariant struct {
+	Name         string             `json:"name"`
+	Servings     float64            `json:"servings"`
+	ServingsUnit string             `json:"servings_unit"`
+	PrepTimeMin  *int               `json:"prep_time_min"`
+	CookTimeMin  *int               `json:"cook_time_min"`
+	Ingredients  []store.Ingredient `json:"ingredients"`
+	Steps        []store.Step       `json:"steps"`
+	Notes        string             `json:"notes"`
+	WhatChanged  string             `json:"what_changed,omitempty"`
+}
+
+// SeedRecipe represents a single extracted and normalized recipe in the intermediate JSON file.
+type SeedRecipe struct {
+	Title                string                    `json:"title"`
+	NormalizedTitle      string                    `json:"normalized_title,omitempty"`
+	Description          string                    `json:"description"`
+	Servings             float64                   `json:"servings"`
+	ServingsUnit         string                    `json:"servings_unit"`
+	PrepTimeMin          *int                      `json:"prep_time_min"`
+	CookTimeMin          *int                      `json:"cook_time_min"`
+	Ingredients          []store.Ingredient        `json:"ingredients"`
+	Steps                []store.Step              `json:"steps"`
+	Notes                string                    `json:"notes"`
+	Tags                 []string                  `json:"tags"`
+	Sources              []store.RecipeSourceInput `json:"sources"`
+	CandidateImageURL    string                    `json:"candidate_image_url,omitempty"`
+	Variants             []SeedVariant             `json:"variants,omitempty"`
+	BookmarkTitle        string                    `json:"bookmark_title,omitempty"`
+	OriginalCanonicalURL string                    `json:"original_canonical_url,omitempty"`
+	RecoveredWayback     bool                      `json:"recovered_via_wayback,omitempty"`
+}
+
+// SkippedNonRecipe records a bookmark URL excluded because is_recipe == false.
+type SkippedNonRecipe struct {
+	URL           string `json:"url"`
+	CanonicalURL  string `json:"canonical_url"`
+	BookmarkTitle string `json:"bookmark_title,omitempty"`
+	Reason        string `json:"reason"`
+}
+
+// UnrecoverableURL records a dead/WAF/paywalled bookmark URL that could not be recovered via Wayback Machine.
+type UnrecoverableURL struct {
+	URL           string `json:"url"`
+	CanonicalURL  string `json:"canonical_url"`
+	BookmarkTitle string `json:"bookmark_title,omitempty"`
+	Reason        string `json:"reason"`
+}
+
+// DuplicateURLEntry records a bookmark row collapsed due to pre-fetch canonicalization or post-redirect final_url convergence.
+type DuplicateURLEntry struct {
+	URL                 string `json:"url"`
+	CanonicalURL        string `json:"canonical_url"`
+	MatchedCanonicalURL string `json:"matched_canonical_url"`
+	BookmarkTitle       string `json:"bookmark_title,omitempty"`
+	Stage               string `json:"stage"`
+}
+
+// SameDishClusterItem represents one recipe inside a cross-site same-dish cluster.
+type SameDishClusterItem struct {
+	Title        string `json:"title"`
+	URL          string `json:"url"`
+	CanonicalURL string `json:"canonical_url"`
+	SourceLabel  string `json:"source_label"`
+}
+
+// SameDishCluster groups 2 or more prepared recipes that share the same NormalizeRecipeTitle.
+type SameDishCluster struct {
+	NormalizedTitle string                `json:"normalized_title"`
+	Recipes         []SameDishClusterItem `json:"recipes"`
+}
+
+// PrepareStats summarizes counts from a prepare run.
+type PrepareStats struct {
+	TotalCSVRows         int `json:"total_csv_rows"`
+	UniqueCandidateURLs  int `json:"unique_candidate_urls"`
+	DuplicateURLs        int `json:"duplicate_urls"`
+	PreparedRecipes      int `json:"prepared_recipes"`
+	RecoveredViaWayback  int `json:"recovered_via_wayback"`
+	SkippedNonRecipes    int `json:"skipped_non_recipes"`
+	UnrecoverableURLs    int `json:"unrecoverable_urls"`
+	SameDishClusterCount int `json:"same_dish_cluster_count"`
+}
+
+// PreparedSeedFile is the top-level JSON structure written by prepare and read by load.
+type PreparedSeedFile struct {
+	Stats             PrepareStats        `json:"stats"`
+	Recipes           []SeedRecipe        `json:"recipes"`
+	SameDishClusters  []SameDishCluster   `json:"same_dish_clusters"`
+	SkippedNonRecipes []SkippedNonRecipe  `json:"skipped_non_recipes"`
+	UnrecoverableURLs []UnrecoverableURL  `json:"unrecoverable_urls"`
+	DuplicateURLs     []DuplicateURLEntry `json:"duplicate_urls"`
+}
+
+// PrepareConfig configures the prepare subcommand.
+type PrepareConfig struct {
+	InputCSV       string
+	OutputJSON     string
+	ReportPath     string
+	Limit          int
+	Concurrency    int
+	WaybackBaseURL string
+	Importer       *importer.Importer
+	Logger         *slog.Logger
+}
+
+// LoadConfig configures the load subcommand.
+type LoadConfig struct {
+	InputJSON  string
+	DBPath     string
+	ImagesDir  string
+	CreatedBy  string
+	Store      *store.Store
+	Media      media.Store
+	HTTPClient *http.Client
+	Logger     *slog.Logger
+}
+
+// LoadResult reports the outcome of an idempotent load run.
+type LoadResult struct {
+	TotalInput      int      `json:"total_input"`
+	Inserted        int      `json:"inserted"`
+	SkippedExisting int      `json:"skipped_existing"`
+	ImagesSaved     int      `json:"images_saved"`
+	ImageFailures   int      `json:"image_failures"`
+	InsertedIDs     []string `json:"inserted_ids"`
+}
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	if err := runCLI(ctx, os.Args[1:], os.Stdout, logger); err != nil {
+		logger.Error("seed command failed", "error", err)
+		os.Exit(1)
+	}
+}
+
+func runCLI(ctx context.Context, args []string, stdout io.Writer, logger *slog.Logger) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage: seed <prepare|load> [flags]")
+	}
+
+	subcmd := strings.TrimSpace(args[0])
+	subArgs := args[1:]
+
+	switch subcmd {
+	case "prepare":
+		fs := flag.NewFlagSet("prepare", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		inputCSV := fs.String("input", defaultInputCSV, "Path to input bookmarks CSV")
+		outputJSON := fs.String("output", defaultOutputJSON, "Path to output prepared JSON file")
+		reportPath := fs.String("report", defaultReportPath, "Path to output Markdown summary report")
+		limit := fs.Int("limit", 0, "Optional maximum number of unique candidate URLs to process (0 = all)")
+		concurrency := fs.Int("concurrency", 4, "Number of concurrent extraction workers")
+		waybackURL := fs.String("wayback-url", envOrDefault("WAYBACK_BASE_URL", importer.DefaultWaybackBaseURL), "Wayback Machine base URL")
+		if err := fs.Parse(subArgs); err != nil {
+			return fmt.Errorf("parse prepare flags: %w", err)
+		}
+
+		imp, err := buildDefaultImporter(*waybackURL, logger)
+		if err != nil {
+			return err
+		}
+
+		res, err := RunPrepare(ctx, PrepareConfig{
+			InputCSV:       *inputCSV,
+			OutputJSON:     *outputJSON,
+			ReportPath:     *reportPath,
+			Limit:          *limit,
+			Concurrency:    *concurrency,
+			WaybackBaseURL: *waybackURL,
+			Importer:       imp,
+			Logger:         logger,
+		})
+		if err != nil {
+			return err
+		}
+
+		_, _ = fmt.Fprintf(stdout,
+			"prepare complete: %d recipes (%d via Wayback), %d duplicates collapsed, %d non-recipes skipped, %d unrecoverable, %d same-dish clusters\n",
+			res.Stats.PreparedRecipes,
+			res.Stats.RecoveredViaWayback,
+			res.Stats.DuplicateURLs,
+			res.Stats.SkippedNonRecipes,
+			res.Stats.UnrecoverableURLs,
+			res.Stats.SameDishClusterCount,
+		)
+		return nil
+
+	case "load":
+		fs := flag.NewFlagSet("load", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		inputJSON := fs.String("input", defaultOutputJSON, "Path to rationalized seed JSON file")
+		dbPath := fs.String("db", envOrDefault("DB_PATH", defaultDBPath), "Path to SQLite database")
+		defaultImgDir := envOrDefault("IMAGES_DIR", envOrDefault("LOCAL_IMAGES_DIR", defaultImagesDir))
+		imagesDir := fs.String("images-dir", defaultImgDir, "Path to local images directory")
+		createdBy := fs.String("created-by", defaultSeedCreatedBy(), "Creator email or label for imported recipes")
+		if err := fs.Parse(subArgs); err != nil {
+			return fmt.Errorf("parse load flags: %w", err)
+		}
+
+		var explicitImagesDir bool
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "images-dir" {
+				explicitImagesDir = true
+			}
+		})
+
+		mediaStore, err := buildSeedMediaStore(explicitImagesDir, *imagesDir)
+		if err != nil {
+			return err
+		}
+
+		res, err := RunLoad(ctx, LoadConfig{
+			InputJSON: *inputJSON,
+			DBPath:    *dbPath,
+			ImagesDir: *imagesDir,
+			CreatedBy: *createdBy,
+			Media:     mediaStore,
+			Logger:    logger,
+		})
+		if err != nil {
+			return err
+		}
+
+		_, _ = fmt.Fprintf(stdout,
+			"load complete: %d inserted, %d skipped (existing canonical URL), %d hero images saved, %d image failures\n",
+			res.Inserted,
+			res.SkippedExisting,
+			res.ImagesSaved,
+			res.ImageFailures,
+		)
+		return nil
+
+	default:
+		return fmt.Errorf("unknown subcommand %q (expected 'prepare' or 'load')", subcmd)
+	}
+}
+
+func buildDefaultImporter(waybackBaseURL string, logger *slog.Logger) (*importer.Importer, error) {
+	azureEndpoint := strings.TrimSpace(os.Getenv("AZURE_OPENAI_ENDPOINT"))
+	fastModel := envOrDefault("AZURE_OPENAI_MODEL_FAST", importer.DefaultFastModel)
+	smartModel := envOrDefault("AZURE_OPENAI_MODEL_SMART", importer.DefaultSmartModel)
+
+	if azureEndpoint != "" {
+		foundryExt, err := importer.NewFoundryExtractor(importer.FoundryConfig{
+			Endpoint:   azureEndpoint,
+			FastModel:  fastModel,
+			SmartModel: smartModel,
+			APIKey:     os.Getenv("AZURE_OPENAI_API_KEY"),
+			ClientID:   os.Getenv("AZURE_CLIENT_ID"),
+		})
+		if err != nil {
+			return nil, fmt.Errorf("initialize azure foundry extractor: %w", err)
+		}
+		return importer.New(importer.ImporterOptions{
+			Extractor:      foundryExt,
+			WaybackBaseURL: waybackBaseURL,
+			FastModel:      fastModel,
+			SmartModel:     smartModel,
+		}), nil
+	}
+
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("APP_ENV")), "prod") {
+		return nil, fmt.Errorf("AZURE_OPENAI_ENDPOINT is required when APP_ENV=prod")
+	}
+
+	if logger != nil {
+		logger.Info("AZURE_OPENAI_ENDPOINT not set; using deterministic DevExtractor")
+	}
+	return importer.New(importer.ImporterOptions{
+		WaybackBaseURL: waybackBaseURL,
+		FastModel:      fastModel,
+		SmartModel:     smartModel,
+	}), nil
+}
+
+func buildSeedMediaStore(explicitImagesDir bool, imagesDir string) (media.Store, error) {
+	azureAccount := strings.TrimSpace(os.Getenv("AZURE_STORAGE_ACCOUNT"))
+	if !explicitImagesDir && azureAccount != "" {
+		container := envOrDefault("AZURE_IMAGES_CONTAINER", "images")
+		clientID := os.Getenv("AZURE_CLIENT_ID")
+		return media.NewAzureBlobStore(azureAccount, container, clientID)
+	}
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("APP_ENV")), "prod") && !explicitImagesDir {
+		return nil, fmt.Errorf("AZURE_STORAGE_ACCOUNT or --images-dir is required when APP_ENV=prod")
+	}
+	return media.NewLocalStore(imagesDir)
+}
+
+func defaultSeedCreatedBy() string {
+	if v := strings.TrimSpace(os.Getenv("SEED_CREATED_BY")); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(os.Getenv("AGENT_USER_EMAIL")); v != "" {
+		return v
+	}
+	if emails := store.ParseAllowedEmails(os.Getenv("ALLOWED_EMAILS")); len(emails) > 0 {
+		return emails[0]
+	}
+	if v := strings.TrimSpace(os.Getenv("DEV_USER_EMAIL")); v != "" {
+		return v
+	}
+	return defaultCreatedBy
+}
+
+func envOrDefault(key, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
+}
+
+type csvBookmarkRow struct {
+	GroupKey     string
+	Title        string
+	URL          string
+	CanonicalURL string
+	Description  string
+}
+
+type prepareDuplicateTracker struct {
+	mu          sync.RWMutex
+	byCanonical map[string]*store.DuplicateRecipe
+}
+
+func newPrepareDuplicateTracker() *prepareDuplicateTracker {
+	return &prepareDuplicateTracker{
+		byCanonical: make(map[string]*store.DuplicateRecipe),
+	}
+}
+
+func (t *prepareDuplicateTracker) FindRecipeByCanonicalURL(_ context.Context, canonicalURL string) (*store.DuplicateRecipe, error) {
+	norm := importer.CanonicalizeURL(canonicalURL)
+	if norm == "" {
+		return nil, nil
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if dup, ok := t.byCanonical[norm]; ok {
+		cp := *dup
+		return &cp, nil
+	}
+	return nil, nil
+}
+
+func (t *prepareDuplicateTracker) FindRecipeByNormalizedTitle(_ context.Context, _ string) (*store.DuplicateRecipe, error) {
+	return nil, nil
+}
+
+func (t *prepareDuplicateTracker) Record(title string, canonicalURLs ...string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, raw := range canonicalURLs {
+		norm := importer.CanonicalizeURL(raw)
+		if norm == "" {
+			continue
+		}
+		if _, exists := t.byCanonical[norm]; !exists {
+			t.byCanonical[norm] = &store.DuplicateRecipe{
+				ID:    norm,
+				Title: title,
+			}
+		}
+	}
+}
+
+type candidateOutcome struct {
+	done           bool
+	row            csvBookmarkRow
+	kind           string // "recipe", "duplicate", "not_recipe", "unrecoverable"
+	recipe         SeedRecipe
+	duplicateMatch string
+	reason         string
+}
+
+// RunPrepare reads the bookmarks CSV, collapses pre-fetch and post-redirect URL duplicates,
+// excludes non-recipes, auto-recovers dead/WAF/paywalled links via Wayback Machine,
+// computes cross-site same-dish clusters, and atomically writes the JSON file and Markdown report.
+func RunPrepare(ctx context.Context, cfg PrepareConfig) (*PreparedSeedFile, error) {
+	if strings.TrimSpace(cfg.InputCSV) == "" {
+		cfg.InputCSV = defaultInputCSV
+	}
+	if strings.TrimSpace(cfg.OutputJSON) == "" {
+		cfg.OutputJSON = defaultOutputJSON
+	}
+	if cfg.Concurrency <= 0 {
+		cfg.Concurrency = 4
+	}
+	if cfg.Limit < 0 {
+		return nil, fmt.Errorf("limit must not be negative")
+	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+
+	imp := cfg.Importer
+	if imp == nil {
+		var err error
+		imp, err = buildDefaultImporter(cfg.WaybackBaseURL, logger)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if err := cleanupStaleTempFiles(cfg.OutputJSON); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(cfg.ReportPath) != "" {
+		if err := cleanupStaleTempFiles(cfg.ReportPath); err != nil {
+			return nil, err
+		}
+	}
+
+	resumeRecipes, resumeNonRecipes, err := loadExistingPrepareState(cfg.OutputJSON)
+	if err != nil {
+		return nil, err
+	}
+
+	rows, err := readBookmarksCSV(cfg.InputCSV)
+	if err != nil {
+		return nil, err
+	}
+
+	seenPreFetch := make(map[string]string, len(rows))
+	var candidates []csvBookmarkRow
+	var preFetchDuplicates []DuplicateURLEntry
+
+	for _, row := range rows {
+		if _, exists := seenPreFetch[row.CanonicalURL]; exists {
+			preFetchDuplicates = append(preFetchDuplicates, DuplicateURLEntry{
+				URL:                 row.URL,
+				CanonicalURL:        row.CanonicalURL,
+				MatchedCanonicalURL: row.CanonicalURL,
+				BookmarkTitle:       row.Title,
+				Stage:               "pre_fetch_canonical",
+			})
+			continue
+		}
+		seenPreFetch[row.CanonicalURL] = row.URL
+		if cfg.Limit > 0 && len(candidates) >= cfg.Limit {
+			continue
+		}
+		candidates = append(candidates, row)
+	}
+
+	dupTracker := newPrepareDuplicateTracker()
+	imp.SetDuplicates(dupTracker)
+
+	outcomes := make([]candidateOutcome, len(candidates))
+	var outcomesMu sync.Mutex
+
+	type workItem struct {
+		idx int
+		row csvBookmarkRow
+	}
+	workCh := make(chan workItem, len(candidates))
+	for i, cand := range candidates {
+		if existingRec, ok := resumeRecipes[cand.CanonicalURL]; ok {
+			recordRecipeInTracker(dupTracker, cand.CanonicalURL, existingRec)
+			outcomes[i] = candidateOutcome{
+				done:   true,
+				row:    cand,
+				kind:   "recipe",
+				recipe: existingRec,
+			}
+			continue
+		}
+		if existingSkip, ok := resumeNonRecipes[cand.CanonicalURL]; ok {
+			outcomes[i] = candidateOutcome{
+				done:   true,
+				row:    cand,
+				kind:   "not_recipe",
+				reason: existingSkip.Reason,
+			}
+			continue
+		}
+		workCh <- workItem{idx: i, row: cand}
+	}
+	close(workCh)
+
+	workers := min(cfg.Concurrency, max(1, len(candidates)))
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for item := range workCh {
+				if ctx.Err() != nil {
+					return
+				}
+				out := processCandidate(ctx, imp, dupTracker, item.row, resumeRecipes, resumeNonRecipes, logger)
+				out.done = true
+				outcomesMu.Lock()
+				outcomes[item.idx] = out
+				snapshot := assemblePreparedFile(len(rows), len(candidates), preFetchDuplicates, outcomes)
+				if cpErr := writePreparedJSONAtomically(cfg.OutputJSON, snapshot); cpErr != nil {
+					logger.Warn("checkpoint prepare state failed", "error", cpErr)
+				}
+				outcomesMu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("prepare interrupted: %w", err)
+	}
+
+	result := assemblePreparedFile(len(rows), len(candidates), preFetchDuplicates, outcomes)
+	if err := writePreparedJSONAtomically(cfg.OutputJSON, result); err != nil {
+		return nil, fmt.Errorf("write prepared seed JSON %q: %w", cfg.OutputJSON, err)
+	}
+
+	if strings.TrimSpace(cfg.ReportPath) != "" {
+		reportText := formatPrepareReport(result)
+		if err := writeFileAtomically(cfg.ReportPath, []byte(reportText)); err != nil {
+			return nil, fmt.Errorf("write prepare report %q: %w", cfg.ReportPath, err)
+		}
+	}
+
+	return result, nil
+}
+
+func assemblePreparedFile(
+	totalCSVRows int,
+	uniqueCandidateCount int,
+	preFetchDuplicates []DuplicateURLEntry,
+	outcomes []candidateOutcome,
+) *PreparedSeedFile {
+	duplicates := make([]DuplicateURLEntry, 0, len(preFetchDuplicates))
+	duplicates = append(duplicates, preFetchDuplicates...)
+
+	seenFinalCanonical := make(map[string]string, len(outcomes)*2)
+	recipes := make([]SeedRecipe, 0, len(outcomes))
+	skippedNonRecipes := make([]SkippedNonRecipe, 0)
+	unrecoverableURLs := make([]UnrecoverableURL, 0)
+	waybackRecoveredCount := 0
+
+	for _, out := range outcomes {
+		if !out.done {
+			continue
+		}
+		reqCan := out.row.CanonicalURL
+		switch out.kind {
+		case "duplicate":
+			matched := out.duplicateMatch
+			if matched == "" {
+				matched = reqCan
+			}
+			duplicates = append(duplicates, DuplicateURLEntry{
+				URL:                 out.row.URL,
+				CanonicalURL:        reqCan,
+				MatchedCanonicalURL: matched,
+				BookmarkTitle:       out.row.Title,
+				Stage:               "post_redirect_final_url",
+			})
+
+		case "not_recipe":
+			if _, exists := seenFinalCanonical[reqCan]; !exists {
+				seenFinalCanonical[reqCan] = out.row.URL
+			}
+			skippedNonRecipes = append(skippedNonRecipes, SkippedNonRecipe{
+				URL:           out.row.URL,
+				CanonicalURL:  reqCan,
+				BookmarkTitle: out.row.Title,
+				Reason:        out.reason,
+			})
+
+		case "unrecoverable":
+			unrecoverableURLs = append(unrecoverableURLs, UnrecoverableURL{
+				URL:           out.row.URL,
+				CanonicalURL:  reqCan,
+				BookmarkTitle: out.row.Title,
+				Reason:        out.reason,
+			})
+
+		case "recipe":
+			rec := out.recipe
+			var matchedCanonical string
+			if _, exists := seenFinalCanonical[reqCan]; exists {
+				matchedCanonical = reqCan
+			}
+			if matchedCanonical == "" {
+				for _, src := range rec.Sources {
+					can := src.CanonicalURL
+					if can == "" && src.URL != "" {
+						can = importer.CanonicalizeURL(src.URL)
+					}
+					if can != "" {
+						if _, exists := seenFinalCanonical[can]; exists {
+							matchedCanonical = can
+							break
+						}
+					}
+				}
+			}
+			if matchedCanonical != "" {
+				duplicates = append(duplicates, DuplicateURLEntry{
+					URL:                 out.row.URL,
+					CanonicalURL:        reqCan,
+					MatchedCanonicalURL: matchedCanonical,
+					BookmarkTitle:       out.row.Title,
+					Stage:               "post_redirect_final_url",
+				})
+				continue
+			}
+
+			seenFinalCanonical[reqCan] = out.row.URL
+			for _, src := range rec.Sources {
+				can := src.CanonicalURL
+				if can == "" && src.URL != "" {
+					can = importer.CanonicalizeURL(src.URL)
+				}
+				if can != "" {
+					seenFinalCanonical[can] = src.URL
+				}
+			}
+			if rec.RecoveredWayback {
+				waybackRecoveredCount++
+			}
+			recipes = append(recipes, rec)
+		}
+	}
+
+	clusters := buildSameDishClusters(recipes)
+
+	return &PreparedSeedFile{
+		Stats: PrepareStats{
+			TotalCSVRows:         totalCSVRows,
+			UniqueCandidateURLs:  uniqueCandidateCount,
+			DuplicateURLs:        len(duplicates),
+			PreparedRecipes:      len(recipes),
+			RecoveredViaWayback:  waybackRecoveredCount,
+			SkippedNonRecipes:    len(skippedNonRecipes),
+			UnrecoverableURLs:    len(unrecoverableURLs),
+			SameDishClusterCount: len(clusters),
+		},
+		Recipes:           recipes,
+		SameDishClusters:  clusters,
+		SkippedNonRecipes: skippedNonRecipes,
+		UnrecoverableURLs: unrecoverableURLs,
+		DuplicateURLs:     duplicates,
+	}
+}
+
+func writePreparedJSONAtomically(path string, file *PreparedSeedFile) error {
+	jsonBytes, err := json.MarshalIndent(file, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal prepared seed JSON: %w", err)
+	}
+	jsonBytes = append(jsonBytes, '\n')
+	return writeFileAtomically(path, jsonBytes)
+}
+
+func processCandidate(
+	ctx context.Context,
+	imp *importer.Importer,
+	dupTracker *prepareDuplicateTracker,
+	row csvBookmarkRow,
+	resumeRecipes map[string]SeedRecipe,
+	resumeNonRecipes map[string]SkippedNonRecipe,
+	logger *slog.Logger,
+) candidateOutcome {
+	reqCan := row.CanonicalURL
+
+	if existingRec, ok := resumeRecipes[reqCan]; ok {
+		recordRecipeInTracker(dupTracker, reqCan, existingRec)
+		return candidateOutcome{
+			row:    row,
+			kind:   "recipe",
+			recipe: existingRec,
+		}
+	}
+
+	if existingSkip, ok := resumeNonRecipes[reqCan]; ok {
+		return candidateOutcome{
+			row:    row,
+			kind:   "not_recipe",
+			reason: existingSkip.Reason,
+		}
+	}
+
+	if existingDup, _ := dupTracker.FindRecipeByCanonicalURL(ctx, reqCan); existingDup != nil {
+		return candidateOutcome{
+			row:            row,
+			kind:           "duplicate",
+			duplicateMatch: reqCan,
+		}
+	}
+
+	resp, err := imp.Import(ctx, importer.Request{URL: row.URL})
+	if err != nil {
+		if errors.Is(err, importer.ErrInvalidURL) || errors.Is(err, importer.ErrBlockedAddress) {
+			return candidateOutcome{
+				row:    row,
+				kind:   "unrecoverable",
+				reason: err.Error(),
+			}
+		}
+		resp = importer.Response{
+			Status:        "dead",
+			URL:           row.URL,
+			Reason:        err.Error(),
+			CanTryWayback: true,
+		}
+	}
+
+	switch resp.Status {
+	case "duplicate":
+		matched := reqCan
+		if resp.ExistingRecipe != nil && resp.ExistingRecipe.ID != "" {
+			matched = resp.ExistingRecipe.ID
+		}
+		return candidateOutcome{
+			row:            row,
+			kind:           "duplicate",
+			duplicateMatch: matched,
+		}
+
+	case "not_recipe":
+		return candidateOutcome{
+			row:    row,
+			kind:   "not_recipe",
+			reason: resp.Reason,
+		}
+
+	case "ok":
+		rec := draftToSeedRecipe(resp.Draft, row, false)
+		recordRecipeInTracker(dupTracker, reqCan, rec)
+		return candidateOutcome{
+			row:    row,
+			kind:   "recipe",
+			recipe: rec,
+		}
+
+	case "dead", "blocked":
+		initialReason := strings.TrimSpace(resp.Reason)
+		wbResp, wbErr := imp.Import(ctx, importer.Request{
+			URL:             row.URL,
+			TryWayback:      true,
+			IgnoreDuplicate: true,
+		})
+		if wbErr != nil {
+			logger.Warn("wayback recovery errored", "url", row.URL, "error", wbErr)
+			return candidateOutcome{
+				row:    row,
+				kind:   "unrecoverable",
+				reason: combineReasons(initialReason, wbErr.Error()),
+			}
+		}
+
+		switch wbResp.Status {
+		case "ok":
+			rec := draftToSeedRecipe(wbResp.Draft, row, true)
+			recordRecipeInTracker(dupTracker, reqCan, rec)
+			return candidateOutcome{
+				row:    row,
+				kind:   "recipe",
+				recipe: rec,
+			}
+		case "not_recipe":
+			return candidateOutcome{
+				row:    row,
+				kind:   "not_recipe",
+				reason: wbResp.Reason,
+			}
+		default:
+			return candidateOutcome{
+				row:    row,
+				kind:   "unrecoverable",
+				reason: combineReasons(initialReason, wbResp.Reason),
+			}
+		}
+
+	default:
+		return candidateOutcome{
+			row:    row,
+			kind:   "unrecoverable",
+			reason: fmt.Sprintf("unexpected import status %q", resp.Status),
+		}
+	}
+}
+
+func draftToSeedRecipe(d importer.Draft, row csvBookmarkRow, recoveredWayback bool) SeedRecipe {
+	sources := make([]store.RecipeSourceInput, 0, len(d.Sources))
+	for _, s := range d.Sources {
+		src := s
+		src.Kind = strings.TrimSpace(src.Kind)
+		if src.Kind == "" {
+			src.Kind = "url"
+		}
+		src.URL = strings.TrimSpace(src.URL)
+		src.CanonicalURL = strings.TrimSpace(src.CanonicalURL)
+		if src.CanonicalURL == "" && src.URL != "" {
+			src.CanonicalURL = importer.CanonicalizeURL(src.URL)
+		}
+		src.Label = strings.TrimSpace(src.Label)
+		if src.Label == "" {
+			src.Label = hostFromURL(src.URL)
+			if src.Label == "" {
+				src.Label = "Web Import"
+			}
+		}
+		sources = append(sources, src)
+	}
+	if len(sources) == 0 && strings.TrimSpace(row.URL) != "" {
+		sources = append(sources, store.RecipeSourceInput{
+			Kind:         "url",
+			Label:        hostFromURL(row.URL),
+			URL:          row.URL,
+			CanonicalURL: row.CanonicalURL,
+		})
+	}
+
+	ingredients := d.Ingredients
+	if ingredients == nil {
+		ingredients = []store.Ingredient{}
+	}
+	steps := d.Steps
+	if steps == nil {
+		steps = []store.Step{}
+	}
+	tags := store.NormalizeTags(d.Tags)
+
+	return SeedRecipe{
+		Title:                strings.TrimSpace(d.Title),
+		NormalizedTitle:      store.NormalizeRecipeTitle(d.Title),
+		Description:          strings.TrimSpace(d.Description),
+		Servings:             d.Servings,
+		ServingsUnit:         strings.TrimSpace(d.ServingsUnit),
+		PrepTimeMin:          d.PrepTimeMin,
+		CookTimeMin:          d.CookTimeMin,
+		Ingredients:          ingredients,
+		Steps:                steps,
+		Notes:                strings.TrimSpace(d.Notes),
+		Tags:                 tags,
+		Sources:              sources,
+		CandidateImageURL:    strings.TrimSpace(d.CandidateImageURL),
+		BookmarkTitle:        row.Title,
+		OriginalCanonicalURL: row.CanonicalURL,
+		RecoveredWayback:     recoveredWayback,
+	}
+}
+
+func recordRecipeInTracker(dupTracker *prepareDuplicateTracker, reqCan string, rec SeedRecipe) {
+	canonicals := make([]string, 0, len(rec.Sources)+1)
+	if reqCan != "" {
+		canonicals = append(canonicals, reqCan)
+	}
+	for _, src := range rec.Sources {
+		if src.CanonicalURL != "" {
+			canonicals = append(canonicals, src.CanonicalURL)
+		} else if src.URL != "" {
+			canonicals = append(canonicals, importer.CanonicalizeURL(src.URL))
+		}
+	}
+	dupTracker.Record(rec.Title, canonicals...)
+}
+
+func combineReasons(primary, secondary string) string {
+	p := strings.TrimSpace(primary)
+	s := strings.TrimSpace(secondary)
+	switch {
+	case p != "" && s != "" && p != s:
+		return p + " (Wayback: " + s + ")"
+	case p != "":
+		return p
+	case s != "":
+		return s
+	default:
+		return "unreachable and no Wayback Machine snapshot available"
+	}
+}
+
+func buildSameDishClusters(recipes []SeedRecipe) []SameDishCluster {
+	var order []string
+	grouped := make(map[string][]SameDishClusterItem)
+
+	for _, rec := range recipes {
+		norm := store.NormalizeRecipeTitle(rec.Title)
+		if norm == "" {
+			continue
+		}
+		if _, exists := grouped[norm]; !exists {
+			order = append(order, norm)
+		}
+		var primaryURL, primaryCanonical, primaryLabel string
+		if len(rec.Sources) > 0 {
+			primaryURL = rec.Sources[0].URL
+			primaryCanonical = rec.Sources[0].CanonicalURL
+			primaryLabel = rec.Sources[0].Label
+		}
+		grouped[norm] = append(grouped[norm], SameDishClusterItem{
+			Title:        rec.Title,
+			URL:          primaryURL,
+			CanonicalURL: primaryCanonical,
+			SourceLabel:  primaryLabel,
+		})
+	}
+
+	sort.Strings(order)
+	clusters := make([]SameDishCluster, 0)
+	for _, norm := range order {
+		items := grouped[norm]
+		if len(items) < 2 {
+			continue
+		}
+		clusters = append(clusters, SameDishCluster{
+			NormalizedTitle: norm,
+			Recipes:         items,
+		})
+	}
+	return clusters
+}
+
+func formatPrepareReport(file *PreparedSeedFile) string {
+	var b strings.Builder
+	b.WriteString("# Seed Prepare Summary Report\n\n")
+	b.WriteString("## Summary Statistics\n\n")
+	fmt.Fprintf(&b, "- **Total CSV rows read**: %d\n", file.Stats.TotalCSVRows)
+	fmt.Fprintf(&b, "- **Unique candidate URLs**: %d\n", file.Stats.UniqueCandidateURLs)
+	fmt.Fprintf(&b, "- **Duplicate URL rows collapsed**: %d\n", file.Stats.DuplicateURLs)
+	fmt.Fprintf(&b, "- **Prepared recipes**: %d (%d recovered via Wayback Machine)\n", file.Stats.PreparedRecipes, file.Stats.RecoveredViaWayback)
+	fmt.Fprintf(&b, "- **Skipped non-recipes (`is_recipe == false`)**: %d\n", file.Stats.SkippedNonRecipes)
+	fmt.Fprintf(&b, "- **Unrecoverable URLs (needs manual import)**: %d\n", file.Stats.UnrecoverableURLs)
+	fmt.Fprintf(&b, "- **Cross-site same-dish clusters**: %d\n\n", file.Stats.SameDishClusterCount)
+
+	b.WriteString("## Cross-Site Same-Dish Clusters\n\n")
+	if len(file.SameDishClusters) == 0 {
+		b.WriteString("None.\n\n")
+	} else {
+		for _, cl := range file.SameDishClusters {
+			fmt.Fprintf(&b, "### `%s` (%d recipes)\n", cl.NormalizedTitle, len(cl.Recipes))
+			for _, item := range cl.Recipes {
+				fmt.Fprintf(&b, "- **%s** (%s) — %s\n", item.Title, item.SourceLabel, item.URL)
+			}
+			b.WriteString("\n")
+		}
+	}
+
+	b.WriteString("## Skipped Non-Recipes\n\n")
+	if len(file.SkippedNonRecipes) == 0 {
+		b.WriteString("None.\n\n")
+	} else {
+		for _, nr := range file.SkippedNonRecipes {
+			fmt.Fprintf(&b, "- **%s** (%s): %s\n", nonEmpty(nr.BookmarkTitle, nr.URL), nr.URL, nr.Reason)
+		}
+		b.WriteString("\n")
+	}
+
+	b.WriteString("## Unrecoverable URLs (Needs Manual Import)\n\n")
+	if len(file.UnrecoverableURLs) == 0 {
+		b.WriteString("None.\n\n")
+	} else {
+		for _, ur := range file.UnrecoverableURLs {
+			fmt.Fprintf(&b, "- **%s** (%s): %s\n", nonEmpty(ur.BookmarkTitle, ur.URL), ur.URL, ur.Reason)
+		}
+		b.WriteString("\n")
+	}
+
+	b.WriteString("## Collapsed URL Duplicates\n\n")
+	if len(file.DuplicateURLs) == 0 {
+		b.WriteString("None.\n")
+	} else {
+		for _, dup := range file.DuplicateURLs {
+			fmt.Fprintf(&b, "- `%s` -> `%s` (%s)\n", dup.URL, dup.MatchedCanonicalURL, dup.Stage)
+		}
+	}
+
+	return b.String()
+}
+
+func nonEmpty(primary, fallback string) string {
+	if strings.TrimSpace(primary) != "" {
+		return strings.TrimSpace(primary)
+	}
+	return strings.TrimSpace(fallback)
+}
+
+func readBookmarksCSV(path string) ([]csvBookmarkRow, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("open bookmarks CSV %q: %w", path, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	r := csv.NewReader(f)
+	r.FieldsPerRecord = -1
+
+	records, err := r.ReadAll()
+	if err != nil {
+		return nil, fmt.Errorf("read bookmarks CSV %q: %w", path, err)
+	}
+	if len(records) == 0 {
+		return nil, nil
+	}
+
+	groupIdx, titleIdx, urlIdx, descIdx := 0, 1, 2, 3
+	startRow := 0
+	header := records[0]
+	for i, col := range header {
+		switch strings.ToLower(strings.TrimSpace(strings.TrimPrefix(col, "\ufeff"))) {
+		case "group_key":
+			groupIdx = i
+			startRow = 1
+		case "title":
+			titleIdx = i
+			startRow = 1
+		case "url":
+			urlIdx = i
+			startRow = 1
+		case "description":
+			descIdx = i
+			startRow = 1
+		}
+	}
+
+	rows := make([]csvBookmarkRow, 0, max(0, len(records)-startRow))
+	for _, rec := range records[startRow:] {
+		rawURL := strings.TrimSpace(cellAt(rec, urlIdx))
+		if rawURL == "" {
+			continue
+		}
+		canonical := importer.CanonicalizeURL(rawURL)
+		if canonical == "" {
+			continue
+		}
+		rows = append(rows, csvBookmarkRow{
+			GroupKey:     strings.TrimSpace(cellAt(rec, groupIdx)),
+			Title:        strings.TrimSpace(cellAt(rec, titleIdx)),
+			URL:          rawURL,
+			CanonicalURL: canonical,
+			Description:  strings.TrimSpace(cellAt(rec, descIdx)),
+		})
+	}
+	return rows, nil
+}
+
+func cellAt(row []string, idx int) string {
+	if idx >= 0 && idx < len(row) {
+		return row[idx]
+	}
+	return ""
+}
+
+func loadExistingPrepareState(path string) (map[string]SeedRecipe, map[string]SkippedNonRecipe, error) {
+	recipesByCanonical := make(map[string]SeedRecipe)
+	nonRecipesByCanonical := make(map[string]SkippedNonRecipe)
+
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return recipesByCanonical, nonRecipesByCanonical, nil
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("read existing prepare file %q: %w", path, err)
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return recipesByCanonical, nonRecipesByCanonical, nil
+	}
+
+	var parsed PreparedSeedFile
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		return nil, nil, fmt.Errorf("parse existing prepare file %q: %w", path, err)
+	}
+
+	for _, rec := range parsed.Recipes {
+		if c := importer.CanonicalizeURL(rec.OriginalCanonicalURL); c != "" {
+			recipesByCanonical[c] = rec
+		}
+		for _, src := range rec.Sources {
+			c := strings.TrimSpace(src.CanonicalURL)
+			if c == "" && src.URL != "" {
+				c = importer.CanonicalizeURL(src.URL)
+			} else if c != "" {
+				c = importer.CanonicalizeURL(c)
+			}
+			if c != "" {
+				if _, exists := recipesByCanonical[c]; !exists {
+					recipesByCanonical[c] = rec
+				}
+			}
+		}
+	}
+	for _, nr := range parsed.SkippedNonRecipes {
+		c := nr.CanonicalURL
+		if c == "" {
+			c = importer.CanonicalizeURL(nr.URL)
+		}
+		if c != "" {
+			nonRecipesByCanonical[c] = nr
+		}
+	}
+	return recipesByCanonical, nonRecipesByCanonical, nil
+}
+
+// RunLoad reads the rationalized JSON file, skips any Recipe whose canonical Source URL
+// already exists in SQLite, inserts new Recipes as Untried with AI tags and Sources,
+// and non-blockingly fetches, resizes/encodes, and stores available JPEG hero photos.
+func RunLoad(ctx context.Context, cfg LoadConfig) (*LoadResult, error) {
+	if strings.TrimSpace(cfg.InputJSON) == "" {
+		cfg.InputJSON = defaultOutputJSON
+	}
+	createdBy := strings.TrimSpace(cfg.CreatedBy)
+	if createdBy == "" {
+		createdBy = defaultSeedCreatedBy()
+	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+
+	recipes, err := readSeedRecipesJSON(cfg.InputJSON)
+	if err != nil {
+		return nil, err
+	}
+
+	st := cfg.Store
+	if st == nil {
+		dbPath := strings.TrimSpace(cfg.DBPath)
+		if dbPath == "" {
+			dbPath = defaultDBPath
+		}
+		opened, err := store.Open(dbPath)
+		if err != nil {
+			return nil, fmt.Errorf("open sqlite store %q: %w", dbPath, err)
+		}
+		defer func() { _ = opened.Close() }()
+		st = opened
+	}
+
+	mediaStore := cfg.Media
+	if mediaStore == nil && strings.TrimSpace(cfg.ImagesDir) != "" {
+		ms, err := media.NewLocalStore(cfg.ImagesDir)
+		if err != nil {
+			return nil, fmt.Errorf("initialize local media store %q: %w", cfg.ImagesDir, err)
+		}
+		mediaStore = ms
+	}
+
+	httpClient := cfg.HTTPClient
+	if httpClient == nil {
+		httpClient = importer.NewSafeHTTPClient(nil)
+	}
+
+	result := &LoadResult{
+		TotalInput:  len(recipes),
+		InsertedIDs: []string{},
+	}
+
+	for _, rec := range recipes {
+		if err := ctx.Err(); err != nil {
+			return result, fmt.Errorf("load interrupted: %w", err)
+		}
+
+		title := strings.TrimSpace(rec.Title)
+		if title == "" {
+			return result, fmt.Errorf("seed recipe is missing required title")
+		}
+
+		sources := normalizeSeedSources(rec.Sources)
+
+		alreadyExists, existingTitle, err := anySourceCanonicalExists(ctx, st, sources)
+		if err != nil {
+			return result, err
+		}
+		if alreadyExists {
+			result.SkippedExisting++
+			logger.Info("skipping recipe with existing canonical source URL",
+				"title", title,
+				"existing_title", existingTitle,
+			)
+			continue
+		}
+
+		servings := rec.Servings
+		if servings <= 0 {
+			servings = 4
+		}
+		servingsUnit := strings.TrimSpace(rec.ServingsUnit)
+		if servingsUnit == "" {
+			servingsUnit = "servings"
+		}
+
+		created, err := st.CreateRecipe(ctx, store.CreateRecipeInput{
+			Title:        title,
+			Description:  strings.TrimSpace(rec.Description),
+			Servings:     servings,
+			ServingsUnit: servingsUnit,
+			PrepTimeMin:  rec.PrepTimeMin,
+			CookTimeMin:  rec.CookTimeMin,
+			Ingredients:  rec.Ingredients,
+			Steps:        rec.Steps,
+			Notes:        strings.TrimSpace(rec.Notes),
+			Sources:      sources,
+			Tags:         rec.Tags,
+			InCookNext:   false,
+			CreatedBy:    createdBy,
+		})
+		if err != nil {
+			return result, fmt.Errorf("insert seed recipe %q: %w", title, err)
+		}
+
+		if len(rec.Variants) > 0 {
+			if err := insertSeedVariants(ctx, st, created.ID, rec.Variants, createdBy); err != nil {
+				return result, fmt.Errorf("insert variants for %q: %w", title, err)
+			}
+		}
+
+		if candidateImg := strings.TrimSpace(rec.CandidateImageURL); candidateImg != "" && mediaStore != nil {
+			if err := attachSeedHeroImage(ctx, st, mediaStore, httpClient, created.ID, candidateImg); err != nil {
+				result.ImageFailures++
+				logger.Warn("seed hero image failed; keeping recipe without photo",
+					"recipe_id", created.ID,
+					"title", created.Title,
+					"image_url", candidateImg,
+					"error", err,
+				)
+			} else {
+				result.ImagesSaved++
+			}
+		}
+
+		result.Inserted++
+		result.InsertedIDs = append(result.InsertedIDs, created.ID)
+	}
+
+	return result, nil
+}
+
+func readSeedRecipesJSON(path string) ([]SeedRecipe, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read seed JSON %q: %w", path, err)
+	}
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return nil, fmt.Errorf("seed JSON %q is empty", path)
+	}
+
+	if trimmed[0] == '[' {
+		var list []SeedRecipe
+		if err := json.Unmarshal(trimmed, &list); err != nil {
+			return nil, fmt.Errorf("unmarshal seed recipes array from %q: %w", path, err)
+		}
+		return list, nil
+	}
+
+	var file PreparedSeedFile
+	if err := json.Unmarshal(trimmed, &file); err != nil {
+		return nil, fmt.Errorf("unmarshal prepared seed file %q: %w", path, err)
+	}
+	return file.Recipes, nil
+}
+
+func normalizeSeedSources(in []store.RecipeSourceInput) []store.RecipeSourceInput {
+	out := make([]store.RecipeSourceInput, 0, len(in))
+	for _, src := range in {
+		kind := strings.TrimSpace(src.Kind)
+		switch kind {
+		case "url", "wayback", "book", "person":
+		default:
+			kind = "url"
+		}
+		rawURL := strings.TrimSpace(src.URL)
+		canonical := strings.TrimSpace(src.CanonicalURL)
+		if canonical == "" && rawURL != "" {
+			canonical = importer.CanonicalizeURL(rawURL)
+		} else if canonical != "" {
+			canonical = importer.CanonicalizeURL(canonical)
+		}
+		label := strings.TrimSpace(src.Label)
+		if label == "" {
+			label = hostFromURL(rawURL)
+			if label == "" {
+				label = "Seed Import"
+			}
+		}
+		out = append(out, store.RecipeSourceInput{
+			Kind:         kind,
+			Label:        label,
+			URL:          rawURL,
+			CanonicalURL: canonical,
+		})
+	}
+	return out
+}
+
+func anySourceCanonicalExists(ctx context.Context, st *store.Store, sources []store.RecipeSourceInput) (bool, string, error) {
+	for _, src := range sources {
+		if src.CanonicalURL == "" {
+			continue
+		}
+		dup, err := st.FindRecipeByCanonicalURL(ctx, src.CanonicalURL)
+		if err != nil {
+			return false, "", fmt.Errorf("check canonical source URL %q: %w", src.CanonicalURL, err)
+		}
+		if dup != nil {
+			return true, dup.Title, nil
+		}
+	}
+	return false, "", nil
+}
+
+func insertSeedVariants(ctx context.Context, st *store.Store, recipeID string, variants []SeedVariant, createdBy string) error {
+	tx, err := st.DB().BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin insert variants tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	for i, v := range variants {
+		name := strings.TrimSpace(v.Name)
+		if name == "" {
+			name = fmt.Sprintf("Variant %d", i+1)
+		}
+		servings := v.Servings
+		if servings <= 0 {
+			servings = 4
+		}
+		servingsUnit := strings.TrimSpace(v.ServingsUnit)
+		if servingsUnit == "" {
+			servingsUnit = "servings"
+		}
+		ings := v.Ingredients
+		if ings == nil {
+			ings = []store.Ingredient{}
+		}
+		steps := v.Steps
+		if steps == nil {
+			steps = []store.Step{}
+		}
+		ingBytes, err := json.Marshal(ings)
+		if err != nil {
+			return fmt.Errorf("marshal variant ingredients: %w", err)
+		}
+		stepBytes, err := json.Marshal(steps)
+		if err != nil {
+			return fmt.Errorf("marshal variant steps: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO recipe_versions (
+				id, recipe_id, role, name, servings, servings_unit, prep_time_min, cook_time_min,
+				ingredients_json, steps_json, notes, what_changed, created_by, created_at, updated_at
+			) VALUES (?, ?, 'variant', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`,
+			uuid.NewString(), recipeID, name, servings, servingsUnit,
+			v.PrepTimeMin, v.CookTimeMin, string(ingBytes), string(stepBytes),
+			strings.TrimSpace(v.Notes), strings.TrimSpace(v.WhatChanged), createdBy, now, now,
+		); err != nil {
+			return fmt.Errorf("insert variant %q: %w", name, err)
+		}
+	}
+
+	if err := st.ReindexRecipeTx(ctx, tx, recipeID); err != nil {
+		return fmt.Errorf("reindex recipe after variants: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit insert variants tx: %w", err)
+	}
+	return nil
+}
+
+func attachSeedHeroImage(ctx context.Context, st *store.Store, mediaStore media.Store, httpClient *http.Client, recipeID, imageURL string) error {
+	rawBytes, err := importer.FetchImage(ctx, httpClient, imageURL, media.MaxUploadBytes)
+	if err != nil {
+		return fmt.Errorf("fetch image: %w", err)
+	}
+	jpegBytes, err := media.ProcessHeroImage(bytes.NewReader(rawBytes))
+	if err != nil {
+		return fmt.Errorf("process hero image: %w", err)
+	}
+	key := fmt.Sprintf("recipes/%s/%s.jpg", recipeID, uuid.NewString())
+	if err := mediaStore.Put(ctx, key, jpegBytes); err != nil {
+		return fmt.Errorf("store hero image: %w", err)
+	}
+	if _, err := st.SetRecipeHeroImage(ctx, recipeID, &key); err != nil {
+		_ = mediaStore.Delete(context.Background(), key)
+		return fmt.Errorf("set recipe hero_image_key: %w", err)
+	}
+	return nil
+}
+
+func hostFromURL(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Hostname() == "" {
+		return ""
+	}
+	return strings.TrimPrefix(strings.ToLower(u.Hostname()), "www.")
+}
+
+func cleanupStaleTempFiles(targetPath string) error {
+	dir := filepath.Dir(targetPath)
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read directory %q for stale temp cleanup: %w", dir, err)
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !entry.IsDir() && strings.HasPrefix(name, tempFilePrefix) && strings.HasSuffix(name, ".tmp") {
+			if rmErr := os.Remove(filepath.Join(dir, name)); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				return fmt.Errorf("remove stale temp file %q: %w", filepath.Join(dir, name), rmErr)
+			}
+		}
+	}
+	return nil
+}
+
+func writeFileAtomically(targetPath string, data []byte) error {
+	dir := filepath.Dir(targetPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("create parent directory %q: %w", dir, err)
+	}
+	tmp, err := os.CreateTemp(dir, tempFilePrefix+"*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp file in %q: %w", dir, err)
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temp file %q: %w", tmpName, err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync temp file %q: %w", tmpName, err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp file %q: %w", tmpName, err)
+	}
+	if err := os.Rename(tmpName, targetPath); err != nil {
+		return fmt.Errorf("rename temp file %q to %q: %w", tmpName, targetPath, err)
+	}
+	cleanup = false
+	return nil
+}
