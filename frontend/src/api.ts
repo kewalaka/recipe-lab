@@ -57,6 +57,7 @@ export interface Recipe {
   tags: string[];
   sources: RecipeSource[];
   active_version: RecipeVersion;
+  versions?: RecipeVersion[];
 }
 
 export interface RecipeSummary {
@@ -68,6 +69,9 @@ export interface RecipeSummary {
   is_retired: boolean;
   is_tried: boolean;
   in_cook_next: boolean;
+  in_the_lab?: boolean;
+  open_experiment_count?: number;
+  variant_count?: number;
   created_by: string;
   created_at: string;
   updated_at: string;
@@ -78,7 +82,7 @@ export interface RecipeSummary {
   cook_time_min: number | null;
 }
 
-export type LibraryStatus = 'all' | 'favourites' | 'untried' | 'tried' | 'retired';
+export type LibraryStatus = 'all' | 'favourites' | 'untried' | 'tried' | 'in_the_lab' | 'retired';
 export type LibrarySort =
   | 'recently_added'
   | 'az'
@@ -178,6 +182,37 @@ export interface UpdateRecipeVersionPayload {
   what_changed?: string;
 }
 
+export interface CreateExperimentPayload {
+  what_changed: string;
+  name?: string;
+  parent_version_id?: string;
+  notes?: string;
+}
+
+export interface LabCookLog {
+  id: string;
+  meal_date: string;
+  notes: string;
+  cooked_by: string | null;
+  cooked_by_name: string;
+}
+
+export interface LabExperimentItem {
+  recipe_id: string;
+  recipe_title: string;
+  hero_image_key: string | null;
+  experiment: RecipeVersion;
+  active_version: RecipeVersion;
+  cook_count: number;
+  cook_logs: LabCookLog[];
+  cook_notes: string[];
+}
+
+export interface LabResponse {
+  experiments: LabExperimentItem[];
+  count: number;
+}
+
 export interface HouseholdMember {
   email: string;
   display_name: string;
@@ -265,6 +300,75 @@ export async function updateRecipeVersion(
         'X-Requested-With': 'fetch',
       },
       body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function createExperiment(
+  recipeId: string,
+  payload: CreateExperimentPayload
+): Promise<RecipeVersion> {
+  return requestJSON<RecipeVersion>(`/api/recipes/${encodeURIComponent(recipeId)}/experiments`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'fetch',
+    },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function getLab(signal?: AbortSignal): Promise<LabResponse> {
+  return requestJSON<LabResponse>('/api/lab', signal ? { signal } : undefined);
+}
+
+export async function makeVersionActive(
+  recipeId: string,
+  versionId: string
+): Promise<RecipeVersion> {
+  return requestJSON<RecipeVersion>(
+    `/api/recipes/${encodeURIComponent(recipeId)}/versions/${encodeURIComponent(versionId)}/make-active`,
+    {
+      method: 'POST',
+      headers: {
+        'X-Requested-With': 'fetch',
+      },
+    }
+  );
+}
+
+export async function keepVersionAsVariant(
+  recipeId: string,
+  versionId: string,
+  payload?: { name?: string }
+): Promise<RecipeVersion> {
+  return requestJSON<RecipeVersion>(
+    `/api/recipes/${encodeURIComponent(recipeId)}/versions/${encodeURIComponent(versionId)}/keep-as-variant`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'fetch',
+      },
+      body: JSON.stringify(payload ?? {}),
+    }
+  );
+}
+
+export async function archiveVersion(
+  recipeId: string,
+  versionId: string,
+  payload?: { notes?: string }
+): Promise<RecipeVersion> {
+  return requestJSON<RecipeVersion>(
+    `/api/recipes/${encodeURIComponent(recipeId)}/versions/${encodeURIComponent(versionId)}/archive`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'fetch',
+      },
+      body: JSON.stringify(payload ?? {}),
     }
   );
 }

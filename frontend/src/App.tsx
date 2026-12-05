@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useState } from 'react';
+import { FormEvent, useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Calendar,
@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import {
   createRecipe,
+  getLab,
   getMe,
   getRecipe,
   getSettings,
@@ -20,6 +21,7 @@ import {
   SourceKind,
 } from './api';
 import { LibraryView } from './components/LibraryView';
+import { LabView } from './components/LabView';
 import { MealsAndIdeasView } from './components/MealsAndIdeasView';
 import { SettingsView } from './components/SettingsView';
 import { ProfileView } from './components/ProfileView';
@@ -50,9 +52,23 @@ export function App() {
 
   const [tab, setTab] = useState<Tab>(initialRecipeId ? 'detail' : 'library');
   const [recipeId, setRecipeId] = useState<string | null>(initialRecipeId);
+  const [selectedVersionId, setSelectedVersionId] = useState<string | null>(null);
   const [recipe, setRecipe] = useState<Recipe | null>(null);
   const [loadingRecipe, setLoadingRecipe] = useState<boolean>(Boolean(initialRecipeId));
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [openExperimentCount, setOpenExperimentCount] = useState(0);
+  const labCountGenRef = useRef(0);
+
+  const refreshLabCount = useCallback(async () => {
+    const gen = ++labCountGenRef.current;
+    try {
+      const res = await getLab();
+      if (gen !== labCountGenRef.current) return;
+      setOpenExperimentCount(res.experiments.length);
+    } catch {
+      // Non-fatal: badge falls back to current count.
+    }
+  }, []);
 
   // New Recipe form state
   const [title, setTitle] = useState('');
@@ -91,10 +107,11 @@ export function App() {
       .catch(() => {
         // Non-fatal: profile loads on demand.
       });
+    void refreshLabCount();
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [refreshLabCount]);
 
   useEffect(() => {
     const onPopState = () => {
@@ -112,7 +129,7 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    if (!recipeId) return;
+    if (tab !== 'detail' || !recipeId) return;
     let cancelled = false;
     setLoadingRecipe(true);
     setLoadError(null);
@@ -133,7 +150,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [recipeId]);
+  }, [tab, recipeId]);
 
   const navigateTab = (next: Tab) => {
     if (next !== 'detail' && window.location.pathname !== '/') {
@@ -275,6 +292,7 @@ export function App() {
         {tab === 'library' && (
           <LibraryView
             onSelectRecipe={(id) => {
+              setSelectedVersionId(null);
               setRecipeId(id);
               window.history.pushState({}, '', `/recipes/${encodeURIComponent(id)}`);
               setTab('detail');
@@ -660,11 +678,13 @@ export function App() {
 
             {!loadingRecipe && recipe && (
               <RecipeDetail
-                key={recipe.id}
+                key={`${recipe.id}:${recipe.active_version.id}:${selectedVersionId ?? ''}`}
                 recipe={recipe}
+                initialVersionId={selectedVersionId}
                 onRecipeChange={(targetId, updater) =>
                   setRecipe((prev) => (prev && prev.id === targetId ? updater(prev) : prev))
                 }
+                onLabChanged={() => void refreshLabCount()}
               />
             )}
           </section>
@@ -673,6 +693,7 @@ export function App() {
         {tab === 'meals' && (
           <MealsAndIdeasView
             onSelectRecipe={(id) => {
+              setSelectedVersionId(null);
               setRecipeId(id);
               window.history.pushState({}, '', `/recipes/${encodeURIComponent(id)}`);
               setTab('detail');
@@ -681,12 +702,15 @@ export function App() {
         )}
 
         {tab === 'lab' && (
-          <section className="bg-white rounded-2xl p-8 ring-1 ring-stone-200/80 space-y-2">
-            <h1 className="text-2xl font-semibold tracking-tight">Lab</h1>
-            <p className="text-sm text-stone-500">
-              Open cooking experiments and side-by-side comparisons will appear here.
-            </p>
-          </section>
+          <LabView
+            onSelectRecipe={(id, versionId) => {
+              setSelectedVersionId(versionId ?? null);
+              setRecipeId(id);
+              window.history.pushState({}, '', `/recipes/${encodeURIComponent(id)}`);
+              setTab('detail');
+            }}
+            onLabChanged={() => void refreshLabCount()}
+          />
         )}
 
         {tab === 'import' && (
@@ -756,6 +780,16 @@ export function App() {
             >
               <Icon className="w-4 h-4" />
               {label}
+              {key === 'lab' && openExperimentCount > 0 && (
+                <span
+                  data-testid="lab-badge-count"
+                  className={`inline-flex items-center justify-center rounded-full px-1.5 py-0.5 text-[10px] font-bold leading-none ${
+                    active ? 'bg-amber-400 text-stone-950' : 'bg-amber-600 text-white'
+                  }`}
+                >
+                  {openExperimentCount}
+                </span>
+              )}
             </button>
           );
         })}

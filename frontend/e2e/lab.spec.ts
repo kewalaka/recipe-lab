@@ -1,0 +1,110 @@
+import { expect, test } from '@playwright/test';
+
+test('starts an experiment, inspects side-by-side diffs in Lab, and resolves into Variant, Active, and History', async ({
+  page,
+}, testInfo) => {
+  const suffix = `${Date.now()}-${testInfo.retry}`;
+  const recipeTitle = `Brown Butter Cookies ${suffix}`;
+
+  await page.goto('/');
+
+  // 1. Create a Recipe with timing, ingredient, and step
+  await page.getByRole('button', { name: 'New Recipe' }).first().click();
+  await page.getByLabel('Title').fill(recipeTitle);
+  await page.getByLabel('Prep (min)').fill('15');
+  await page.getByLabel('Cook (min)').fill('12');
+  await page.getByLabel('Ingredient 1 quantity').fill('200');
+  await page.getByLabel('Ingredient 1 unit').fill('g');
+  await page.getByLabel('Ingredient 1 item').fill('caster sugar');
+  await page.getByLabel('Step 1', { exact: true }).fill('Cream butter and sugar until fluffy.');
+  await page.getByRole('button', { name: 'Save Recipe' }).click();
+
+  await expect(page.getByRole('heading', { name: recipeTitle })).toBeVisible();
+
+  // 2. Fork an open Experiment from the single-textbox prompt
+  await page.getByRole('button', { name: '+ Experiment' }).click();
+  await page
+    .getByLabel('What do you want to try?')
+    .fill('Brown the butter first, reduce sugar to 150g');
+  await page.getByRole('button', { name: 'Start Experiment' }).click();
+
+  await expect(page.getByText('Open Experiment')).toBeVisible();
+  await expect(page.getByLabel('Experiment title')).toHaveValue('Brown the butter first reduce');
+
+  // Edit the Experiment's cook time and ingredient quantity to produce a diff
+  await page.getByRole('button', { name: 'Edit' }).click();
+  await page.getByLabel('Cook (min)').fill('10');
+  await page.getByLabel('Ingredient 1 quantity').fill('150');
+  await page.getByRole('button', { name: 'Save changes' }).click();
+
+  await expect(page.getByText('Cook 10m')).toBeVisible();
+  await expect(page.getByTestId('lab-badge-count')).toBeVisible();
+
+  // 3. Check the Library "In the Lab" filter pill
+  const nav = page.getByRole('navigation', { name: 'Primary navigation' });
+  await nav.getByRole('button', { name: 'Library' }).click();
+
+  const statusGroup = page.getByRole('group', { name: 'Status filter' });
+  await statusGroup.getByRole('button', { name: 'In the Lab' }).click();
+  await expect(page.getByText(recipeTitle)).toBeVisible();
+
+  // 4. Open the Lab tab and inspect the side-by-side Active vs. Experiment diff
+  await nav.getByRole('button', { name: 'Lab' }).click();
+  await expect(page.getByRole('heading', { name: 'Lab' })).toBeVisible();
+
+  const expCard = page.locator('article').filter({ hasText: recipeTitle });
+  await expect(expCard).toBeVisible();
+  await expect(expCard.getByText('Brown the butter first, reduce sugar to 150g')).toBeVisible();
+  await expect(expCard.getByText('Cook: 12m')).toBeVisible();
+  await expect(expCard.getByText('Cook: 10m')).toBeVisible();
+  await expect(expCard.getByText('200 g caster sugar')).toBeVisible();
+  await expect(expCard.getByText('150 g caster sugar')).toBeVisible();
+
+  // Resolve first Experiment as a saved Variant directly from the Lab card
+  await expCard.getByRole('button', { name: 'Keep as Variant' }).click();
+  await expect(expCard).toHaveCount(0);
+
+  // 5. Return to Library -> All, verify quiet variant count on card, and open Recipe Detail
+  await nav.getByRole('button', { name: 'Library' }).click();
+  await statusGroup.getByRole('button', { name: 'All' }).click();
+
+  const libraryCard = page.getByRole('button').filter({ hasText: recipeTitle });
+  await expect(libraryCard).toContainText('1 variant');
+  await libraryCard.click();
+
+  const versionGroup = page.getByRole('group', { name: 'Recipe versions' });
+  await expect(
+    versionGroup.getByRole('button', { name: 'Brown the butter first reduce' })
+  ).toBeVisible();
+
+  // Start a second Experiment and promote it with Make Active from the Lab tab
+  await page.getByRole('button', { name: '+ Experiment' }).click();
+  await page.getByLabel('What do you want to try?').fill('Add flaky sea salt before baking');
+  await page.getByRole('button', { name: 'Start Experiment' }).click();
+  await expect(page.getByText('Open Experiment')).toBeVisible();
+
+  await nav.getByRole('button', { name: 'Lab' }).click();
+  const secondExpCard = page.locator('article').filter({ hasText: recipeTitle });
+  await expect(secondExpCard).toBeVisible();
+  await secondExpCard.getByRole('button', { name: 'Make Active' }).click();
+  await expect(secondExpCard).toHaveCount(0);
+
+  // 6. Verify promoted Active version and collapsible immutable History on Recipe Detail
+  await nav.getByRole('button', { name: 'Library' }).click();
+  await page.getByRole('button').filter({ hasText: recipeTitle }).click();
+
+  await expect(
+    versionGroup.getByRole('button', { name: /Active version · Add flaky sea salt before/ })
+  ).toBeVisible();
+
+  const historyToggle = versionGroup.getByRole('button', { name: 'History (1)' });
+  await expect(historyToggle).toBeVisible();
+  await historyToggle.click();
+
+  const historyPanel = page.getByLabel('Archived history versions');
+  await expect(historyPanel).toBeVisible();
+  await historyPanel.getByRole('button', { name: /Previous Active|Original Active/ }).click();
+
+  await expect(page.getByText('History (Immutable)')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Edit' })).toHaveCount(0);
+});

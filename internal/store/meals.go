@@ -501,6 +501,8 @@ func (s *Store) ListIdeas(ctx context.Context, scope string) ([]RecipeSummary, e
 	query := `
 		SELECT r.id, r.title, r.description, r.hero_image_key,
 		       r.is_favourite, r.is_retired, r.is_tried, r.in_cook_next,
+		       (SELECT COUNT(1) FROM recipe_versions rv WHERE rv.recipe_id = r.id AND rv.role = 'experiment') AS open_experiment_count,
+		       (SELECT COUNT(1) FROM recipe_versions rv WHERE rv.recipe_id = r.id AND rv.role = 'variant') AS variant_count,
 		       r.created_by, r.created_at, r.updated_at,
 		       v.servings, v.servings_unit, v.prep_time_min, v.cook_time_min
 		FROM recipes r
@@ -527,6 +529,7 @@ func (s *Store) ListIdeas(ctx context.Context, scope string) ([]RecipeSummary, e
 		if err := rows.Scan(
 			&r.ID, &r.Title, &r.Description, &heroKey,
 			&fav, &retired, &tried, &cookNext,
+			&r.OpenExperimentCount, &r.VariantCount,
 			&r.CreatedBy, &r.CreatedAt, &r.UpdatedAt,
 			&r.Servings, &r.ServingsUnit, &prepTime, &cookTime,
 		); err != nil {
@@ -540,6 +543,7 @@ func (s *Store) ListIdeas(ctx context.Context, scope string) ([]RecipeSummary, e
 		r.IsRetired = retired != 0
 		r.IsTried = tried != 0
 		r.InCookNext = cookNext != 0
+		r.InTheLab = r.OpenExperimentCount > 0
 		if prepTime.Valid {
 			v := int(prepTime.Int64)
 			r.PrepTimeMin = &v
