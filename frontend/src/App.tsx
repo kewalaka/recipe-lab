@@ -753,7 +753,7 @@ export function App() {
 
             {!loadingRecipe && recipe && (
               <RecipeDetail
-                key={`${recipe.id}:${recipe.active_version.id}`}
+                key={recipe.id}
                 recipe={recipe}
                 selectedVersionId={selectedVersionId}
                 onSelectVersion={(vid) => setSelectedVersionId(vid)}

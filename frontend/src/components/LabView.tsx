@@ -28,7 +28,62 @@ function formatIngredientLine(ing: Ingredient): string {
     .filter(Boolean)
     .join(' ');
   const base = [qtyUnit, ing.item].filter(Boolean).join(' ');
-  return ing.note ? `${base} (${ing.note})` : base;
+  const withNote = ing.note ? `${base} (${ing.note})` : base;
+  const group = ing.group?.trim();
+  return group ? `${group}: ${withNote}` : withNote;
+}
+
+function computeOccurrenceDiffFlags(sourceLines: string[], targetLines: string[]): boolean[] {
+  const counts = new Map<string, number>();
+  for (const line of targetLines) {
+    counts.set(line, (counts.get(line) ?? 0) + 1);
+  }
+  return sourceLines.map((line) => {
+    const remaining = counts.get(line) ?? 0;
+    if (remaining > 0) {
+      counts.set(line, remaining - 1);
+      return false;
+    }
+    return true;
+  });
+}
+
+function computeOrderedStepDiffFlags(
+  activeSteps: string[],
+  expSteps: string[]
+): { activeRemoved: boolean[]; expChanged: boolean[] } {
+  const m = activeSteps.length;
+  const n = expSteps.length;
+  const dp: number[][] = Array.from({ length: m + 1 }, () => Array(n + 1).fill(0));
+
+  for (let i = m - 1; i >= 0; i--) {
+    for (let j = n - 1; j >= 0; j--) {
+      if (activeSteps[i] === expSteps[j]) {
+        dp[i][j] = 1 + dp[i + 1][j + 1];
+      } else {
+        dp[i][j] = Math.max(dp[i + 1][j], dp[i][j + 1]);
+      }
+    }
+  }
+
+  const activeRemoved = Array<boolean>(m).fill(true);
+  const expChanged = Array<boolean>(n).fill(true);
+  let i = 0;
+  let j = 0;
+  while (i < m && j < n) {
+    if (activeSteps[i] === expSteps[j]) {
+      activeRemoved[i] = false;
+      expChanged[j] = false;
+      i++;
+      j++;
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      i++;
+    } else {
+      j++;
+    }
+  }
+
+  return { activeRemoved, expChanged };
 }
 
 export function LabView({ onSelectRecipe, onLabChanged }: LabViewProps) {
@@ -39,6 +94,7 @@ export function LabView({ onSelectRecipe, onLabChanged }: LabViewProps) {
   const [titleDrafts, setTitleDrafts] = useState<Record<string, string>>({});
 
   const loadGenRef = useRef(0);
+  const renamePromisesRef = useRef<Record<string, Promise<void> | undefined>>({});
   const onLabChangedRef = useRef(onLabChanged);
   onLabChangedRef.current = onLabChanged;
 
@@ -77,20 +133,26 @@ export function LabView({ onSelectRecipe, onLabChanged }: LabViewProps) {
     const expId = item.experiment.id;
     const trimmed = (titleDrafts[expId] ?? item.experiment.name).trim();
     if (!trimmed || trimmed === item.experiment.name) return;
-    setBusyVersionId(expId);
-    setError(null);
+    const task = (async () => {
+      try {
+        const updated = await updateRecipeVersion(item.recipe_id, expId, { name: trimmed });
+        setItems((prev) =>
+          prev.map((entry) =>
+            entry.experiment.id === expId ? { ...entry, experiment: updated } : entry
+          )
+        );
+        setTitleDrafts((prev) => ({ ...prev, [expId]: updated.name }));
+      } catch (err: unknown) {
+        setError(err instanceof Error ? err.message : 'Could not update experiment title');
+      }
+    })();
+    renamePromisesRef.current[expId] = task;
     try {
-      const updated = await updateRecipeVersion(item.recipe_id, expId, { name: trimmed });
-      setItems((prev) =>
-        prev.map((entry) =>
-          entry.experiment.id === expId ? { ...entry, experiment: updated } : entry
-        )
-      );
-      setTitleDrafts((prev) => ({ ...prev, [expId]: updated.name }));
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Could not update experiment title');
+      await task;
     } finally {
-      setBusyVersionId(null);
+      if (renamePromisesRef.current[expId] === task) {
+        delete renamePromisesRef.current[expId];
+      }
     }
   };
 
@@ -99,6 +161,10 @@ export function LabView({ onSelectRecipe, onLabChanged }: LabViewProps) {
     setBusyVersionId(expId);
     setError(null);
     try {
+      const pendingRename = renamePromisesRef.current[expId];
+      if (pendingRename) {
+        await pendingRename;
+      }
       const draftTitle = (titleDrafts[expId] ?? item.experiment.name).trim();
       if (draftTitle && draftTitle !== item.experiment.name) {
         await updateRecipeVersion(item.recipe_id, expId, { name: draftTitle });
@@ -118,6 +184,10 @@ export function LabView({ onSelectRecipe, onLabChanged }: LabViewProps) {
     setBusyVersionId(expId);
     setError(null);
     try {
+      const pendingRename = renamePromisesRef.current[expId];
+      if (pendingRename) {
+        await pendingRename;
+      }
       await keepVersionAsVariant(item.recipe_id, expId, { name: variantName });
       await refreshLab();
     } catch (err: unknown) {
@@ -132,6 +202,10 @@ export function LabView({ onSelectRecipe, onLabChanged }: LabViewProps) {
     setBusyVersionId(expId);
     setError(null);
     try {
+      const pendingRename = renamePromisesRef.current[expId];
+      if (pendingRename) {
+        await pendingRename;
+      }
       await archiveVersion(item.recipe_id, expId);
       await refreshLab();
     } catch (err: unknown) {
@@ -194,13 +268,17 @@ export function LabView({ onSelectRecipe, onLabChanged }: LabViewProps) {
 
             const activeIngLines = active.ingredients.map(formatIngredientLine);
             const expIngLines = exp.ingredients.map(formatIngredientLine);
-            const activeIngSet = new Set(activeIngLines);
-            const expIngSet = new Set(expIngLines);
+            const activeIngRemoved = computeOccurrenceDiffFlags(activeIngLines, expIngLines);
+            const expIngChanged = computeOccurrenceDiffFlags(expIngLines, activeIngLines);
 
-            const activeSteps = active.steps.map((s) => s.text.trim());
-            const expSteps = exp.steps.map((s) => s.text.trim());
-            const activeStepSet = new Set(activeSteps);
-            const expStepSet = new Set(expSteps);
+            const activeSteps = active.steps.map((s) =>
+              s.section?.trim() ? `${s.section.trim()}: ${s.text.trim()}` : s.text.trim()
+            );
+            const expSteps = exp.steps.map((s) =>
+              s.section?.trim() ? `${s.section.trim()}: ${s.text.trim()}` : s.text.trim()
+            );
+            const { activeRemoved: activeStepRemoved, expChanged: expStepChanged } =
+              computeOrderedStepDiffFlags(activeSteps, expSteps);
 
             return (
               <article
@@ -366,7 +444,7 @@ export function LabView({ onSelectRecipe, onLabChanged }: LabViewProps) {
                       ) : (
                         <ul className="space-y-1.5 text-sm">
                           {activeIngLines.map((line, idx) => {
-                            const removed = !expIngSet.has(line);
+                            const removed = activeIngRemoved[idx];
                             return (
                               <li
                                 key={idx}
@@ -395,7 +473,7 @@ export function LabView({ onSelectRecipe, onLabChanged }: LabViewProps) {
                       ) : (
                         <ol className="space-y-2 text-sm">
                           {activeSteps.map((stepText, idx) => {
-                            const removed = !expStepSet.has(stepText);
+                            const removed = activeStepRemoved[idx];
                             return (
                               <li
                                 key={idx}
@@ -490,7 +568,7 @@ export function LabView({ onSelectRecipe, onLabChanged }: LabViewProps) {
                       ) : (
                         <ul className="space-y-1.5 text-sm">
                           {expIngLines.map((line, idx) => {
-                            const changed = !activeIngSet.has(line);
+                            const changed = expIngChanged[idx];
                             return (
                               <li
                                 key={idx}
@@ -524,7 +602,7 @@ export function LabView({ onSelectRecipe, onLabChanged }: LabViewProps) {
                       ) : (
                         <ol className="space-y-2 text-sm">
                           {expSteps.map((stepText, idx) => {
-                            const changed = !activeStepSet.has(stepText);
+                            const changed = expStepChanged[idx];
                             return (
                               <li
                                 key={idx}

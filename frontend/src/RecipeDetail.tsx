@@ -104,6 +104,7 @@ export function RecipeDetail({
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const syncGenRef = useRef(0);
+  const renamePromiseRef = useRef<Promise<void> | null>(null);
 
   const selectedVersion: RecipeVersion =
     allVersions.find((v) => v.id === selectedVersionId) ?? recipe.active_version;
@@ -175,15 +176,22 @@ export function RecipeDetail({
   const handleRenameExperimentInline = async () => {
     const trimmed = expTitleDraft.trim();
     if (!trimmed || trimmed === selectedVersion.name) return;
-    setResolvingVersion(true);
-    setActionError(null);
+    const targetVid = selectedVersion.id;
+    const task = (async () => {
+      try {
+        await updateRecipeVersion(recipe.id, targetVid, { name: trimmed });
+        await syncFreshRecipe(targetVid);
+      } catch (err: unknown) {
+        setActionError(err instanceof Error ? err.message : 'Could not update title');
+      }
+    })();
+    renamePromiseRef.current = task;
     try {
-      await updateRecipeVersion(recipe.id, selectedVersion.id, { name: trimmed });
-      await syncFreshRecipe(selectedVersion.id);
-    } catch (err: unknown) {
-      setActionError(err instanceof Error ? err.message : 'Could not update title');
+      await task;
     } finally {
-      setResolvingVersion(false);
+      if (renamePromiseRef.current === task) {
+        renamePromiseRef.current = null;
+      }
     }
   };
 
@@ -194,6 +202,9 @@ export function RecipeDetail({
     setResolvingVersion(true);
     setActionError(null);
     try {
+      if (renamePromiseRef.current) {
+        await renamePromiseRef.current;
+      }
       const payload: { what_changed: string; name?: string } = { what_changed: trimmed };
       if (expTitleDraft.trim() && expTitleDraft.trim() !== selectedVersion.name) {
         payload.name = expTitleDraft.trim();
@@ -212,6 +223,9 @@ export function RecipeDetail({
     setActionError(null);
     try {
       const targetVid = selectedVersion.id;
+      if (renamePromiseRef.current) {
+        await renamePromiseRef.current;
+      }
       if (
         selectedVersion.role === 'experiment' &&
         expTitleDraft.trim() &&
@@ -232,6 +246,9 @@ export function RecipeDetail({
     setResolvingVersion(true);
     setActionError(null);
     try {
+      if (renamePromiseRef.current) {
+        await renamePromiseRef.current;
+      }
       const nameToUse = expTitleDraft.trim() || selectedVersion.name;
       const variant = await keepVersionAsVariant(recipe.id, selectedVersion.id, {
         name: nameToUse,
@@ -248,6 +265,9 @@ export function RecipeDetail({
     setResolvingVersion(true);
     setActionError(null);
     try {
+      if (renamePromiseRef.current) {
+        await renamePromiseRef.current;
+      }
       await archiveVersion(recipe.id, selectedVersion.id);
       await syncFreshRecipe(recipe.active_version.id);
     } catch (err: unknown) {

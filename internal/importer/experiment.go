@@ -363,7 +363,7 @@ func (d *DevExtractor) EditExperimentWithModel(_ context.Context, _ string, inpu
 
 	prepMin := cloneIntPtr(input.BaseVersion.PrepTimeMin)
 	cookMin := cloneIntPtr(input.BaseVersion.CookTimeMin)
-	notes := ""
+	notes := input.BaseVersion.Notes
 
 	// Apply timing rules across the full text first.
 	if m := cutCookTimeRe.FindStringSubmatch(whatChanged); len(m) == 2 {

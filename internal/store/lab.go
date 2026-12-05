@@ -168,6 +168,9 @@ func (s *Store) CreateExperiment(ctx context.Context, recipeID string, in Create
 		name = GenerateExperimentTitle(whatChanged)
 	}
 	notes := strings.TrimSpace(in.Notes)
+	if notes == "" {
+		notes = parent.Notes
+	}
 
 	servings := parent.Servings
 	if in.Servings != nil && *in.Servings > 0 {

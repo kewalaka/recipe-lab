@@ -383,6 +383,9 @@ func TestLabExperimentVariantAndHistoryLifecycle(t *testing.T) {
 	if exp3.ParentVersionID == nil || *exp3.ParentVersionID != keptVariant.ID {
 		t.Fatalf("expected exp3 parent_version_id=%q, got %v", keptVariant.ID, exp3.ParentVersionID)
 	}
+	if exp3.Notes != "castironsemolinatoken" {
+		t.Fatalf("expected exp3 to inherit parent notes %q, got %q", "castironsemolinatoken", exp3.Notes)
+	}
 
 	archiveExp3Rec := doJSON(http.MethodPost, "/api/recipes/"+baseRecipe.ID+"/versions/"+exp3.ID+"/archive", `{"notes":"Too dense, do not repeat"}`)
 	if archiveExp3Rec.Code != http.StatusOK {
@@ -392,8 +395,8 @@ func TestLabExperimentVariantAndHistoryLifecycle(t *testing.T) {
 	if err := json.Unmarshal(archiveExp3Rec.Body.Bytes(), &archivedExp3); err != nil {
 		t.Fatalf("decode archived experiment 3: %v", err)
 	}
-	if archivedExp3.Role != "archived" || archivedExp3.Notes != "Too dense, do not repeat" {
-		t.Fatalf("expected archived role and notes on exp3, got %+v", archivedExp3)
+	if archivedExp3.Role != "archived" || archivedExp3.Notes != "castironsemolinatoken\nToo dense, do not repeat" {
+		t.Fatalf("expected archived role and inherited+appended notes on exp3, got %+v", archivedExp3)
 	}
 
 	// Verify archived Experiment #3 token is excluded from FTS5.
