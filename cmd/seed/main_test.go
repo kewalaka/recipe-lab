@@ -611,6 +611,13 @@ func TestSeedPrepareAndIdempotentLoadSeam(t *testing.T) {
 		t.Fatalf("expected 1 variant on Slow Cooker Lamb Tagine Recipe, got versions=%+v", tagine.Versions)
 	}
 
+	// Retire one recipe before the second load run to prove retired recipes are also skipped idempotently
+	dauphinoise := byTitle["Potato Dauphinoise"]
+	retiredTrue := true
+	if _, err := st.UpdateRecipe(ctx, dauphinoise.ID, store.UpdateRecipeInput{IsRetired: &retiredTrue}); err != nil {
+		t.Fatalf("UpdateRecipe(Potato Dauphinoise, IsRetired=true): %v", err)
+	}
+
 	// --- Second `load` run against the EXACT SAME SQLite DB and local media dir ---
 	loadRes2, err := RunLoad(ctx, LoadConfig{
 		InputJSON:  jsonPath,
@@ -639,8 +646,71 @@ func TestSeedPrepareAndIdempotentLoadSeam(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListRecipes after second load: %v", err)
 	}
-	if len(allRecipesAfterSecondRun) != 5 {
-		t.Fatalf("len(allRecipesAfterSecondRun) = %d, want 5 (zero duplicates)", len(allRecipesAfterSecondRun))
+	if len(allRecipesAfterSecondRun) != 4 {
+		t.Fatalf("len(allRecipesAfterSecondRun) = %d, want 4 active recipes (1 retired, zero duplicates)", len(allRecipesAfterSecondRun))
+	}
+	retiredRecipesAfterSecondRun, err := st.ListRecipes(ctx, store.ListRecipesFilter{Status: "retired"})
+	if err != nil {
+		t.Fatalf("ListRecipes(Status=retired) after second load: %v", err)
+	}
+	if len(retiredRecipesAfterSecondRun) != 1 || retiredRecipesAfterSecondRun[0].ID != dauphinoise.ID {
+		t.Fatalf("expected Potato Dauphinoise to remain single retired recipe, got %+v", retiredRecipesAfterSecondRun)
+	}
+}
+
+type failingExtractor struct {
+	err error
+}
+
+func (f *failingExtractor) ExtractWithModel(_ context.Context, _ string, _ importer.ExtractionInput) (importer.ExtractionResult, error) {
+	return importer.ExtractionResult{}, f.err
+}
+
+func (f *failingExtractor) Extract(ctx context.Context, input importer.ExtractionInput) (importer.ExtractionResult, error) {
+	return f.ExtractWithModel(ctx, importer.DefaultFastModel, input)
+}
+
+func (f *failingExtractor) EditExperimentWithModel(_ context.Context, _ string, _ importer.ExperimentEditInput) (importer.ExperimentEditResult, error) {
+	return importer.ExperimentEditResult{}, f.err
+}
+
+func TestRunPrepareExtractorErrorPropagates(t *testing.T) {
+	var waybackHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host == "archive.example.com" {
+			waybackHits.Add(1)
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = io.WriteString(w, `<!doctype html><html><head><title>Healthy Recipe</title></head><body><p>1kg beef</p></body></html>`)
+	}))
+	defer srv.Close()
+
+	httpClient := newSeedFixtureClient(t, srv)
+	imp := importer.New(importer.ImporterOptions{
+		HTTPClient:     httpClient,
+		Extractor:      &failingExtractor{err: fmt.Errorf("foundry HTTP 429 rate limit exceeded")},
+		WaybackBaseURL: "http://archive.example.com",
+	})
+
+	tmpDir := t.TempDir()
+	csvPath := filepath.Join(tmpDir, "bookmarks.csv")
+	if err := os.WriteFile(csvPath, []byte("group_key,title,url,description\nbeef,Healthy Recipe,http://recipes.example.com/healthy,\n"), 0o644); err != nil {
+		t.Fatalf("write csv: %v", err)
+	}
+
+	_, err := RunPrepare(context.Background(), PrepareConfig{
+		InputCSV:    csvPath,
+		OutputJSON:  filepath.Join(tmpDir, "out.json"),
+		ReportPath:  filepath.Join(tmpDir, "report.md"),
+		Concurrency: 1,
+		Importer:    imp,
+		Logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err == nil || !strings.Contains(err.Error(), "foundry HTTP 429 rate limit exceeded") {
+		t.Fatalf("expected RunPrepare to fail with extractor error, got %v", err)
+	}
+	if waybackHits.Load() != 0 {
+		t.Fatalf("expected 0 Wayback requests on extractor error, got %d", waybackHits.Load())
 	}
 }
 

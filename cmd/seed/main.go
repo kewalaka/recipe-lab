@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/csv"
 	"encoding/json"
 	"errors"
@@ -19,7 +20,6 @@ import (
 	"strings"
 	"sync"
 	"syscall"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/kewalaka/recipe-lab/internal/importer"
@@ -38,17 +38,7 @@ const (
 )
 
 // SeedVariant represents an optional alternative Recipe Version merged during interactive rationalization.
-type SeedVariant struct {
-	Name         string             `json:"name"`
-	Servings     float64            `json:"servings"`
-	ServingsUnit string             `json:"servings_unit"`
-	PrepTimeMin  *int               `json:"prep_time_min"`
-	CookTimeMin  *int               `json:"cook_time_min"`
-	Ingredients  []store.Ingredient `json:"ingredients"`
-	Steps        []store.Step       `json:"steps"`
-	Notes        string             `json:"notes"`
-	WhatChanged  string             `json:"what_changed,omitempty"`
-}
+type SeedVariant = store.CreateRecipeVariantInput
 
 // SeedRecipe represents a single extracted and normalized recipe in the intermediate JSON file.
 type SeedRecipe struct {
@@ -522,6 +512,10 @@ func RunPrepare(ctx context.Context, cfg PrepareConfig) (*PreparedSeedFile, erro
 	}
 	close(workCh)
 
+	workCtx, cancelWork := context.WithCancel(ctx)
+	defer cancelWork()
+
+	var firstErr error
 	workers := min(cfg.Concurrency, max(1, len(candidates)))
 	var wg sync.WaitGroup
 	wg.Add(workers)
@@ -529,10 +523,19 @@ func RunPrepare(ctx context.Context, cfg PrepareConfig) (*PreparedSeedFile, erro
 		go func() {
 			defer wg.Done()
 			for item := range workCh {
-				if ctx.Err() != nil {
+				if workCtx.Err() != nil {
 					return
 				}
-				out := processCandidate(ctx, imp, dupTracker, item.row, resumeRecipes, resumeNonRecipes, logger)
+				out, candErr := processCandidate(workCtx, imp, dupTracker, item.row, resumeRecipes, resumeNonRecipes, logger)
+				if candErr != nil {
+					outcomesMu.Lock()
+					if firstErr == nil {
+						firstErr = candErr
+						cancelWork()
+					}
+					outcomesMu.Unlock()
+					return
+				}
 				out.done = true
 				outcomesMu.Lock()
 				outcomes[item.idx] = out
@@ -546,6 +549,9 @@ func RunPrepare(ctx context.Context, cfg PrepareConfig) (*PreparedSeedFile, erro
 	}
 	wg.Wait()
 
+	if firstErr != nil {
+		return nil, firstErr
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("prepare interrupted: %w", err)
 	}
@@ -696,6 +702,12 @@ func writePreparedJSONAtomically(path string, file *PreparedSeedFile) error {
 	return writeFileAtomically(path, jsonBytes)
 }
 
+func isBookmarkInputError(err error) bool {
+	return errors.Is(err, importer.ErrInvalidURL) ||
+		errors.Is(err, importer.ErrBlockedAddress) ||
+		errors.Is(err, importer.ErrBodyTooLarge)
+}
+
 func processCandidate(
 	ctx context.Context,
 	imp *importer.Importer,
@@ -704,7 +716,7 @@ func processCandidate(
 	resumeRecipes map[string]SeedRecipe,
 	resumeNonRecipes map[string]SkippedNonRecipe,
 	logger *slog.Logger,
-) candidateOutcome {
+) (candidateOutcome, error) {
 	reqCan := row.CanonicalURL
 
 	if existingRec, ok := resumeRecipes[reqCan]; ok {
@@ -713,7 +725,7 @@ func processCandidate(
 			row:    row,
 			kind:   "recipe",
 			recipe: existingRec,
-		}
+		}, nil
 	}
 
 	if existingSkip, ok := resumeNonRecipes[reqCan]; ok {
@@ -721,7 +733,7 @@ func processCandidate(
 			row:    row,
 			kind:   "not_recipe",
 			reason: existingSkip.Reason,
-		}
+		}, nil
 	}
 
 	if existingDup, _ := dupTracker.FindRecipeByCanonicalURL(ctx, reqCan); existingDup != nil {
@@ -729,23 +741,27 @@ func processCandidate(
 			row:            row,
 			kind:           "duplicate",
 			duplicateMatch: reqCan,
-		}
+		}, nil
 	}
 
 	resp, err := imp.Import(ctx, importer.Request{URL: row.URL})
 	if err != nil {
-		if errors.Is(err, importer.ErrInvalidURL) || errors.Is(err, importer.ErrBlockedAddress) {
+		if isBookmarkInputError(err) {
 			return candidateOutcome{
 				row:    row,
 				kind:   "unrecoverable",
 				reason: err.Error(),
-			}
+			}, nil
 		}
-		resp = importer.Response{
-			Status:        "dead",
-			URL:           row.URL,
-			Reason:        err.Error(),
-			CanTryWayback: true,
+		if errors.Is(err, importer.ErrFetchFailed) {
+			resp = importer.Response{
+				Status:        "dead",
+				URL:           row.URL,
+				Reason:        err.Error(),
+				CanTryWayback: true,
+			}
+		} else {
+			return candidateOutcome{}, fmt.Errorf("import %q: %w", row.URL, err)
 		}
 	}
 
@@ -759,14 +775,14 @@ func processCandidate(
 			row:            row,
 			kind:           "duplicate",
 			duplicateMatch: matched,
-		}
+		}, nil
 
 	case "not_recipe":
 		return candidateOutcome{
 			row:    row,
 			kind:   "not_recipe",
 			reason: resp.Reason,
-		}
+		}, nil
 
 	case "ok":
 		rec := draftToSeedRecipe(resp.Draft, row, false)
@@ -775,7 +791,7 @@ func processCandidate(
 			row:    row,
 			kind:   "recipe",
 			recipe: rec,
-		}
+		}, nil
 
 	case "dead", "blocked":
 		initialReason := strings.TrimSpace(resp.Reason)
@@ -785,12 +801,15 @@ func processCandidate(
 			IgnoreDuplicate: true,
 		})
 		if wbErr != nil {
-			logger.Warn("wayback recovery errored", "url", row.URL, "error", wbErr)
-			return candidateOutcome{
-				row:    row,
-				kind:   "unrecoverable",
-				reason: combineReasons(initialReason, wbErr.Error()),
+			if errors.Is(wbErr, importer.ErrFetchFailed) || isBookmarkInputError(wbErr) {
+				logger.Warn("wayback recovery fetch failed", "url", row.URL, "error", wbErr)
+				return candidateOutcome{
+					row:    row,
+					kind:   "unrecoverable",
+					reason: combineReasons(initialReason, wbErr.Error()),
+				}, nil
 			}
+			return candidateOutcome{}, fmt.Errorf("wayback import %q: %w", row.URL, wbErr)
 		}
 
 		switch wbResp.Status {
@@ -801,19 +820,19 @@ func processCandidate(
 				row:    row,
 				kind:   "recipe",
 				recipe: rec,
-			}
+			}, nil
 		case "not_recipe":
 			return candidateOutcome{
 				row:    row,
 				kind:   "not_recipe",
 				reason: wbResp.Reason,
-			}
+			}, nil
 		default:
 			return candidateOutcome{
 				row:    row,
 				kind:   "unrecoverable",
 				reason: combineReasons(initialReason, wbResp.Reason),
-			}
+			}, nil
 		}
 
 	default:
@@ -821,7 +840,7 @@ func processCandidate(
 			row:    row,
 			kind:   "unrecoverable",
 			reason: fmt.Sprintf("unexpected import status %q", resp.Status),
-		}
+		}, nil
 	}
 }
 
@@ -1237,17 +1256,12 @@ func RunLoad(ctx context.Context, cfg LoadConfig) (*LoadResult, error) {
 			Notes:        strings.TrimSpace(rec.Notes),
 			Sources:      sources,
 			Tags:         rec.Tags,
+			Variants:     rec.Variants,
 			InCookNext:   false,
 			CreatedBy:    createdBy,
 		})
 		if err != nil {
 			return result, fmt.Errorf("insert seed recipe %q: %w", title, err)
-		}
-
-		if len(rec.Variants) > 0 {
-			if err := insertSeedVariants(ctx, st, created.ID, rec.Variants, createdBy); err != nil {
-				return result, fmt.Errorf("insert variants for %q: %w", title, err)
-			}
 		}
 
 		if candidateImg := strings.TrimSpace(rec.CandidateImageURL); candidateImg != "" && mediaStore != nil {
@@ -1331,79 +1345,31 @@ func normalizeSeedSources(in []store.RecipeSourceInput) []store.RecipeSourceInpu
 
 func anySourceCanonicalExists(ctx context.Context, st *store.Store, sources []store.RecipeSourceInput) (bool, string, error) {
 	for _, src := range sources {
-		if src.CanonicalURL == "" {
+		canonical := importer.CanonicalizeURL(src.CanonicalURL)
+		if canonical == "" && src.URL != "" {
+			canonical = importer.CanonicalizeURL(src.URL)
+		}
+		if canonical == "" {
 			continue
 		}
-		dup, err := st.FindRecipeByCanonicalURL(ctx, src.CanonicalURL)
+		var existingTitle string
+		err := st.DB().QueryRowContext(ctx, `
+			SELECT r.title
+			FROM recipe_sources rs
+			JOIN recipes r ON r.id = rs.recipe_id
+			WHERE rs.canonical_url = ?
+			ORDER BY r.created_at DESC, r.id ASC
+			LIMIT 1
+		`, canonical).Scan(&existingTitle)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
 		if err != nil {
-			return false, "", fmt.Errorf("check canonical source URL %q: %w", src.CanonicalURL, err)
+			return false, "", fmt.Errorf("check canonical source URL %q: %w", canonical, err)
 		}
-		if dup != nil {
-			return true, dup.Title, nil
-		}
+		return true, existingTitle, nil
 	}
 	return false, "", nil
-}
-
-func insertSeedVariants(ctx context.Context, st *store.Store, recipeID string, variants []SeedVariant, createdBy string) error {
-	tx, err := st.DB().BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("begin insert variants tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	now := time.Now().UTC().Format(time.RFC3339)
-	for i, v := range variants {
-		name := strings.TrimSpace(v.Name)
-		if name == "" {
-			name = fmt.Sprintf("Variant %d", i+1)
-		}
-		servings := v.Servings
-		if servings <= 0 {
-			servings = 4
-		}
-		servingsUnit := strings.TrimSpace(v.ServingsUnit)
-		if servingsUnit == "" {
-			servingsUnit = "servings"
-		}
-		ings := v.Ingredients
-		if ings == nil {
-			ings = []store.Ingredient{}
-		}
-		steps := v.Steps
-		if steps == nil {
-			steps = []store.Step{}
-		}
-		ingBytes, err := json.Marshal(ings)
-		if err != nil {
-			return fmt.Errorf("marshal variant ingredients: %w", err)
-		}
-		stepBytes, err := json.Marshal(steps)
-		if err != nil {
-			return fmt.Errorf("marshal variant steps: %w", err)
-		}
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO recipe_versions (
-				id, recipe_id, role, name, servings, servings_unit, prep_time_min, cook_time_min,
-				ingredients_json, steps_json, notes, what_changed, created_by, created_at, updated_at
-			) VALUES (?, ?, 'variant', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		`,
-			uuid.NewString(), recipeID, name, servings, servingsUnit,
-			v.PrepTimeMin, v.CookTimeMin, string(ingBytes), string(stepBytes),
-			strings.TrimSpace(v.Notes), strings.TrimSpace(v.WhatChanged), createdBy, now, now,
-		); err != nil {
-			return fmt.Errorf("insert variant %q: %w", name, err)
-		}
-	}
-
-	if err := st.ReindexRecipeTx(ctx, tx, recipeID); err != nil {
-		return fmt.Errorf("reindex recipe after variants: %w", err)
-	}
-
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit insert variants tx: %w", err)
-	}
-	return nil
 }
 
 func attachSeedHeroImage(ctx context.Context, st *store.Store, mediaStore media.Store, httpClient *http.Client, recipeID, imageURL string) error {
