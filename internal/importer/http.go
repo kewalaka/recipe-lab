@@ -2,6 +2,7 @@ package importer
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +13,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/kewalaka/recipe-lab/internal/store"
 )
 
 const (
@@ -275,17 +278,33 @@ func validateHTTPURL(u *url.URL) error {
 	return nil
 }
 
+// HTTPStatusError records a non-2xx (or 202 challenge) upstream HTTP status code.
+type HTTPStatusError struct {
+	URL        string
+	StatusCode int
+}
+
+func (e *HTTPStatusError) Error() string {
+	return fmt.Sprintf("%s: upstream returned HTTP %d", ErrFetchFailed.Error(), e.StatusCode)
+}
+
+func (e *HTTPStatusError) Unwrap() error {
+	return ErrFetchFailed
+}
+
 // FetchedPage holds the raw HTML/text payload and resolved URLs from a safe HTTP fetch.
 type FetchedPage struct {
 	RequestedURL string
 	FinalURL     string
 	CanonicalURL string
+	StatusCode   int
 	ContentType  string
 	Body         []byte
 }
 
 // FetchPage validates rawURL, fetches it using client (or a default SSRF-safe client),
-// enforces a 2xx status code and a 5 MB body cap, and returns the page bytes.
+// enforces a 2xx status code (excluding 202 WAF challenges) and a 5 MB body cap,
+// and returns the page bytes.
 func FetchPage(ctx context.Context, client *http.Client, rawURL string) (*FetchedPage, error) {
 	trimmed := strings.TrimSpace(rawURL)
 	u, err := url.Parse(trimmed)
@@ -325,8 +344,11 @@ func FetchPage(ctx context.Context, client *http.Client, rawURL string) (*Fetche
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("%w: upstream returned HTTP %d", ErrFetchFailed, resp.StatusCode)
+	if resp.StatusCode == http.StatusAccepted || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, &HTTPStatusError{
+			URL:        u.String(),
+			StatusCode: resp.StatusCode,
+		}
 	}
 
 	limited := io.LimitReader(resp.Body, MaxImportBodyBytes+1)
@@ -347,41 +369,148 @@ func FetchPage(ctx context.Context, client *http.Client, rawURL string) (*Fetche
 		RequestedURL: u.String(),
 		FinalURL:     finalURL,
 		CanonicalURL: CanonicalizeURL(finalURL),
+		StatusCode:   resp.StatusCode,
 		ContentType:  resp.Header.Get("Content-Type"),
 		Body:         body,
 	}, nil
 }
 
-// CanonicalizeURL normalizes a recipe URL for attribution and future deduplication:
-// lowercases scheme and host, removes URL fragments and common tracking query parameters,
-// and strips trailing slashes on non-root paths.
-func CanonicalizeURL(rawURL string) string {
-	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return strings.TrimSpace(rawURL)
+// FetchImage downloads a candidate hero image URL using the SSRF-safe HTTP client,
+// enforcing a 2xx status code and maxBytes size limit.
+func FetchImage(ctx context.Context, client *http.Client, rawURL string, maxBytes int64) ([]byte, error) {
+	trimmed := strings.TrimSpace(rawURL)
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidURL, err)
 	}
-	u.Scheme = strings.ToLower(u.Scheme)
-	u.Host = strings.ToLower(u.Host)
-	u.Fragment = ""
+	if err := validateHTTPURL(u); err != nil {
+		return nil, err
+	}
+	if client == nil {
+		client = NewSafeHTTPClient(nil)
+	}
+	if maxBytes <= 0 {
+		maxBytes = MaxImportBodyBytes
+	}
 
-	if u.RawQuery != "" {
-		q := u.Query()
-		for k := range q {
-			lk := strings.ToLower(k)
-			if strings.HasPrefix(lk, "utm_") ||
-				lk == "fbclid" ||
-				lk == "gclid" ||
-				lk == "mc_cid" ||
-				lk == "mc_eid" ||
-				lk == "ref" {
-				q.Del(k)
+	timeout := client.Timeout
+	if timeout <= 0 {
+		timeout = DefaultHTTPTimeout
+	}
+	var cancel context.CancelFunc
+	ctx, cancel = context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidURL, err)
+	}
+	req.Header.Set("User-Agent", defaultUserAgent)
+	req.Header.Set("Accept", "image/jpeg,image/png,image/webp,image/*;q=0.8,*/*;q=0.5")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		if errors.Is(err, ErrBlockedAddress) || errors.Is(err, ErrInvalidURL) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: %v", ErrFetchFailed, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 || resp.StatusCode == http.StatusAccepted {
+		return nil, &HTTPStatusError{
+			URL:        u.String(),
+			StatusCode: resp.StatusCode,
+		}
+	}
+
+	limited := io.LimitReader(resp.Body, maxBytes+1)
+	data, err := io.ReadAll(limited)
+	if err != nil {
+		return nil, fmt.Errorf("%w: reading image body: %v", ErrFetchFailed, err)
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, ErrBodyTooLarge
+	}
+	return data, nil
+}
+
+const DefaultWaybackBaseURL = "https://archive.org"
+
+type waybackAvailabilityResponse struct {
+	ArchivedSnapshots struct {
+		Closest struct {
+			Available bool   `json:"available"`
+			Status    string `json:"status"`
+			URL       string `json:"url"`
+			Timestamp string `json:"timestamp"`
+		} `json:"closest"`
+	} `json:"archived_snapshots"`
+}
+
+// LookupWaybackSnapshot queries the Wayback Machine availability API (and CDX fallback)
+// using the SSRF-safe HTTP client to find the closest archived HTTP 200 snapshot for targetURL.
+func LookupWaybackSnapshot(ctx context.Context, client *http.Client, waybackBaseURL, targetURL string) (string, error) {
+	base := strings.TrimRight(strings.TrimSpace(waybackBaseURL), "/")
+	if base == "" {
+		base = DefaultWaybackBaseURL
+	}
+	if client == nil {
+		client = NewSafeHTTPClient(nil)
+	}
+
+	availURL := base + "/wayback/available?url=" + url.QueryEscape(strings.TrimSpace(targetURL))
+	if page, err := FetchPage(ctx, client, availURL); err == nil {
+		var parsed waybackAvailabilityResponse
+		if json.Unmarshal(page.Body, &parsed) == nil {
+			closest := parsed.ArchivedSnapshots.Closest
+			if rawSnapURL := strings.TrimSpace(closest.URL); rawSnapURL != "" {
+				if strings.HasPrefix(strings.ToLower(base), "https://") && strings.HasPrefix(rawSnapURL, "http://web.archive.org/") {
+					rawSnapURL = "https://" + strings.TrimPrefix(rawSnapURL, "http://")
+				}
+				return rawSnapURL, nil
+			}
+			if ts := strings.TrimSpace(closest.Timestamp); ts != "" && closest.Available {
+				scheme := "https"
+				if strings.HasPrefix(strings.ToLower(base), "http://") {
+					scheme = "http"
+				}
+				return fmt.Sprintf("%s://web.archive.org/web/%sid_/%s", scheme, ts, strings.TrimSpace(targetURL)), nil
 			}
 		}
-		u.RawQuery = q.Encode()
+	} else if errors.Is(err, ErrBlockedAddress) || errors.Is(err, ErrInvalidURL) {
+		return "", err
 	}
 
-	if len(u.Path) > 1 {
-		u.Path = strings.TrimRight(u.Path, "/")
+	// Fallback to CDX JSON endpoint if availability returned no snapshot.
+	cdxBase := base
+	if cdxBase == DefaultWaybackBaseURL {
+		cdxBase = "https://web.archive.org"
 	}
-	return u.String()
+	cdxURL := cdxBase + "/cdx/search/cdx?url=" + url.QueryEscape(strings.TrimSpace(targetURL)) + "&output=json&fl=timestamp,original&filter=statuscode:200&limit=-1"
+	if page, err := FetchPage(ctx, client, cdxURL); err == nil {
+		var rows [][]string
+		if json.Unmarshal(page.Body, &rows) == nil && len(rows) >= 2 {
+			last := rows[len(rows)-1]
+			if len(last) >= 2 && strings.TrimSpace(last[0]) != "" {
+				orig := strings.TrimSpace(last[1])
+				if orig == "" {
+					orig = strings.TrimSpace(targetURL)
+				}
+				return fmt.Sprintf("https://web.archive.org/web/%sid_/%s", strings.TrimSpace(last[0]), orig), nil
+			}
+		}
+	} else if errors.Is(err, ErrBlockedAddress) || errors.Is(err, ErrInvalidURL) {
+		return "", err
+	}
+
+	return "", fmt.Errorf("%w: no Wayback Machine snapshot available for %q", ErrFetchFailed, targetURL)
+}
+
+// CanonicalizeURL normalizes a recipe URL for attribution and Stage 1 deduplication:
+// normalizes http/https scheme to https, lowercases host, strips default ports and leading "www.",
+// removes URL fragments (including #wprm, #tasty, #recipe) and tracking query parameters,
+// and strips trailing slashes.
+func CanonicalizeURL(rawURL string) string {
+	return store.CanonicalizeURL(rawURL)
 }

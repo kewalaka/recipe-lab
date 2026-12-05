@@ -10,12 +10,16 @@ import (
 	"image/jpeg"
 	"image/png"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"github.com/kewalaka/recipe-lab/internal/importer"
 	"github.com/kewalaka/recipe-lab/internal/media"
@@ -1454,4 +1458,288 @@ func TestSettingsProfileAndExportSeam(t *testing.T) {
 		t.Fatalf("expected cooked meal entry with cooked_by=stu@example.com, got %+v", backup.MealEntries[1])
 	}
 }
+
+func TestQuickImportPart2AllOutcomesAndHeroPhotoOnSave(t *testing.T) {
+	s := newTestStore(t, "stu@example.com")
+	mediaStore, err := media.NewLocalStore(filepath.Join(t.TempDir(), "images"))
+	if err != nil {
+		t.Fatalf("media.NewLocalStore: %v", err)
+	}
+
+	// Build a valid 300x200 PNG hero image for candidate_image_url tests.
+	img := image.NewRGBA(image.Rect(0, 0, 300, 200))
+	for y := 0; y < 200; y++ {
+		for x := 0; x < 300; x++ {
+			img.Set(x, y, color.RGBA{R: 210, G: 95, B: 45, A: 255})
+		}
+	}
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, img); err != nil {
+		t.Fatalf("png.Encode: %v", err)
+	}
+	validPNG := pngBuf.Bytes()
+
+	var upstreamHits atomic.Int32
+	var mux http.ServeMux
+	mux.HandleFunc("/recipes/hokey-pokey", func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<!doctype html><html><head><title>Hokey Pokey Biscuits</title><meta property="og:image" content="http://recipes.example.com/media/hokey-pokey.png"></head><body><article><h1>Hokey Pokey Biscuits</h1><h2>Ingredients</h2><ul><li>150 g butter</li><li>1 cup plain flour</li><li>2 tbsp golden syrup</li></ul><h2>Method</h2><p>1. Cream butter and golden syrup, fold in flour, and bake at 350°F for 14 minutes.</p></article></body></html>`))
+	})
+	mux.HandleFunc("/media/hokey-pokey.png", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(validPNG)
+	})
+	mux.HandleFunc("/media/corrupt.jpg", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/jpeg")
+		_, _ = w.Write([]byte("not-a-valid-image-stream"))
+	})
+	mux.HandleFunc("/recipes/dead-404", func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "not found", http.StatusNotFound)
+	})
+	mux.HandleFunc("/recipes/soft-dead-hub", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/recipes", http.StatusFound)
+	})
+	mux.HandleFunc("/recipes", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<html><head><title>All Recipes</title></head><body><h1>Browse All Recipes</h1></body></html>`))
+	})
+	mux.HandleFunc("/recipes/blocked-403", func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+	})
+	mux.HandleFunc("/articles/knife-sharpening", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<html><head><title>Knife Sharpening Guide</title></head><body><article><h1>Knife Sharpening Guide</h1><p>Use a 1000-grit whetstone at a 15-degree angle.</p></article></body></html>`))
+	})
+	mux.HandleFunc("/wayback/available", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"archived_snapshots": {
+				"closest": {
+					"available": true,
+					"status": "200",
+					"timestamp": "20240101000000",
+					"url": "http://web.archive.org/web/20240101000000id_/http://recipes.example.com/recipes/dead-404"
+				}
+			}
+		}`))
+	})
+	mux.HandleFunc("/web/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<!doctype html><html><head><title>Archived Louise Cake</title></head><body><article><h1>Louise Cake</h1><h2>Ingredients</h2><ul><li>150 g butter</li><li>150 g raspberry jam</li><li>1 cup plain flour</li></ul><h2>Method</h2><p>1. Spread jam and coconut meringue over shortcake base and bake at 350°F for 25 minutes.</p></article></body></html>`))
+	})
+
+	ts := httptest.NewServer(&mux)
+	defer ts.Close()
+	tsAddr := ts.Listener.Addr().String()
+
+	safeClient := importer.NewSafeHTTPClient(&importer.SafeHTTPClientOptions{
+		Timeout: 5 * time.Second,
+		LookupNetIP: func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+			switch host {
+			case "recipes.example.com", "www.recipes.example.com", "archive.org", "web.archive.org":
+				return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+			default:
+				return nil, errors.New("unknown host: " + host)
+			}
+		},
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "tcp", tsAddr)
+		},
+	})
+
+	imp := importer.New(importer.ImporterOptions{
+		HTTPClient:     safeClient,
+		Duplicates:     s,
+		WaybackBaseURL: "http://archive.org",
+	})
+
+	srv, err := server.New(s, server.Config{
+		AppEnv:       "dev",
+		DevUserEmail: "stu@example.com",
+		Media:        mediaStore,
+		Importer:     imp,
+		HTTPClient:   safeClient,
+	}, nil)
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+
+	// 1. Import Hokey Pokey Biscuits (status="ok" with candidate_image_url) and save with candidate_image_url.
+	rec1 := httptest.NewRecorder()
+	srv.ServeHTTP(rec1, httptest.NewRequest(http.MethodPost, "/api/import", bytes.NewBufferString(`{
+		"url": "http://recipes.example.com/recipes/hokey-pokey"
+	}`)))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("expected 200 on ok import, got %d: %s", rec1.Code, rec1.Body.String())
+	}
+	var resp1 importer.Response
+	if err := json.Unmarshal(rec1.Body.Bytes(), &resp1); err != nil {
+		t.Fatalf("unmarshal ok import: %v", err)
+	}
+	if resp1.Status != "ok" || resp1.Draft.CandidateImageURL != "http://recipes.example.com/media/hokey-pokey.png" {
+		t.Fatalf("expected status='ok' with candidate_image_url, got %+v", resp1)
+	}
+
+	saveBody1, _ := json.Marshal(map[string]any{
+		"title":               resp1.Draft.Title,
+		"description":         resp1.Draft.Description,
+		"servings":            resp1.Draft.Servings,
+		"servings_unit":       resp1.Draft.ServingsUnit,
+		"ingredients":         resp1.Draft.Ingredients,
+		"steps":               resp1.Draft.Steps,
+		"sources":             resp1.Draft.Sources,
+		"tags":                resp1.Draft.Tags,
+		"candidate_image_url": resp1.Draft.CandidateImageURL,
+	})
+	saveRec1 := httptest.NewRecorder()
+	srv.ServeHTTP(saveRec1, httptest.NewRequest(http.MethodPost, "/api/recipes", bytes.NewBuffer(saveBody1)))
+	if saveRec1.Code != http.StatusCreated {
+		t.Fatalf("expected 201 on save with candidate_image_url, got %d: %s", saveRec1.Code, saveRec1.Body.String())
+	}
+	var saved1 store.Recipe
+	if err := json.Unmarshal(saveRec1.Body.Bytes(), &saved1); err != nil {
+		t.Fatalf("decode saved1: %v", err)
+	}
+	if saved1.HeroImageKey == nil || *saved1.HeroImageKey == "" {
+		t.Fatalf("expected hero_image_key to be populated from candidate_image_url, got %+v", saved1)
+	}
+	imgRec := httptest.NewRecorder()
+	srv.ServeHTTP(imgRec, httptest.NewRequest(http.MethodGet, "/api/recipes/"+saved1.ID+"/image", nil))
+	if imgRec.Code != http.StatusOK || imgRec.Header().Get("Content-Type") != "image/jpeg" {
+		t.Fatalf("expected 200 image/jpeg from GET /api/recipes/%s/image, got %d (%s)", saved1.ID, imgRec.Code, imgRec.Header().Get("Content-Type"))
+	}
+
+	// 2. Stage 1 duplicate check on canonicalized https + www. + trailing / + tracking params + #wprm fragment returns HTTP 200 status="duplicate" with ZERO upstream hits.
+	hitsBeforeDup := upstreamHits.Load()
+	dupRec := httptest.NewRecorder()
+	srv.ServeHTTP(dupRec, httptest.NewRequest(http.MethodPost, "/api/import", bytes.NewBufferString(`{
+		"url": "https://www.recipes.example.com/recipes/hokey-pokey/?utm_source=fb&gclid=123#wprm-recipe-container-1"
+	}`)))
+	if dupRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on duplicate check, got %d: %s", dupRec.Code, dupRec.Body.String())
+	}
+	var dupResp importer.Response
+	if err := json.Unmarshal(dupRec.Body.Bytes(), &dupResp); err != nil {
+		t.Fatalf("decode duplicate response: %v", err)
+	}
+	if dupResp.Status != "duplicate" || dupResp.ExistingRecipe == nil || dupResp.ExistingRecipe.ID != saved1.ID {
+		t.Fatalf("expected status='duplicate' pointing to %q, got %+v", saved1.ID, dupResp)
+	}
+	if upstreamHits.Load() != hitsBeforeDup {
+		t.Fatalf("expected 0 upstream hits on Stage 1 duplicate, got %d", upstreamHits.Load()-hitsBeforeDup)
+	}
+
+	// 3. Stage 2 post-extract duplicate check attaches possible_duplicate when pasted recipe shares normalized title.
+	stage2Rec := httptest.NewRecorder()
+	srv.ServeHTTP(stage2Rec, httptest.NewRequest(http.MethodPost, "/api/import", bytes.NewBufferString(`{
+		"text": "Hokey-Pokey Biscuits Recipe!\nIngredients:\n- 150 g butter\n- 1 cup plain flour\nMethod:\n1. Bake at 180°C."
+	}`)))
+	if stage2Rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on stage 2 import, got %d: %s", stage2Rec.Code, stage2Rec.Body.String())
+	}
+	var stage2Resp importer.Response
+	if err := json.Unmarshal(stage2Rec.Body.Bytes(), &stage2Resp); err != nil {
+		t.Fatalf("decode stage 2 response: %v", err)
+	}
+	if stage2Resp.Status != "ok" || stage2Resp.PossibleDuplicate == nil || stage2Resp.PossibleDuplicate.ID != saved1.ID {
+		t.Fatalf("expected status='ok' with possible_duplicate=%q, got %+v", saved1.ID, stage2Resp)
+	}
+
+	// 4. Dead (404 & soft-dead redirect) and Wayback recovery with dual Sources persisted on POST /api/recipes.
+	for _, deadURL := range []string{
+		"http://recipes.example.com/recipes/dead-404",
+		"http://recipes.example.com/recipes/soft-dead-hub",
+	} {
+		dRec := httptest.NewRecorder()
+		srv.ServeHTTP(dRec, httptest.NewRequest(http.MethodPost, "/api/import", bytes.NewBufferString(`{"url":"`+deadURL+`"}`)))
+		if dRec.Code != http.StatusOK {
+			t.Fatalf("expected 200 for dead URL %q, got %d: %s", deadURL, dRec.Code, dRec.Body.String())
+		}
+		var dResp importer.Response
+		if err := json.Unmarshal(dRec.Body.Bytes(), &dResp); err != nil {
+			t.Fatalf("decode dead response: %v", err)
+		}
+		if dResp.Status != "dead" || !dResp.CanTryWayback {
+			t.Fatalf("expected status='dead' with can_try_wayback=true for %q, got %+v", deadURL, dResp)
+		}
+	}
+
+	wbRec := httptest.NewRecorder()
+	srv.ServeHTTP(wbRec, httptest.NewRequest(http.MethodPost, "/api/import", bytes.NewBufferString(`{
+		"url": "http://recipes.example.com/recipes/dead-404",
+		"try_wayback": true
+	}`)))
+	if wbRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on Wayback recovery, got %d: %s", wbRec.Code, wbRec.Body.String())
+	}
+	var wbResp importer.Response
+	if err := json.Unmarshal(wbRec.Body.Bytes(), &wbResp); err != nil {
+		t.Fatalf("decode Wayback response: %v", err)
+	}
+	if wbResp.Status != "ok" || len(wbResp.Draft.Sources) != 2 {
+		t.Fatalf("expected status='ok' with 2 sources (url + wayback), got %+v", wbResp)
+	}
+
+	// 5. Blocked (403) and Not-a-recipe outcomes both return HTTP 200.
+	blkRec := httptest.NewRecorder()
+	srv.ServeHTTP(blkRec, httptest.NewRequest(http.MethodPost, "/api/import", bytes.NewBufferString(`{
+		"url": "http://recipes.example.com/recipes/blocked-403"
+	}`)))
+	if blkRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on blocked URL, got %d: %s", blkRec.Code, blkRec.Body.String())
+	}
+	var blkResp importer.Response
+	if err := json.Unmarshal(blkRec.Body.Bytes(), &blkResp); err != nil || blkResp.Status != "blocked" || blkResp.AttachedSource == nil {
+		t.Fatalf("expected status='blocked' with attached_source, got %+v (err=%v)", blkResp, err)
+	}
+
+	nrRec := httptest.NewRecorder()
+	srv.ServeHTTP(nrRec, httptest.NewRequest(http.MethodPost, "/api/import", bytes.NewBufferString(`{
+		"url": "http://recipes.example.com/articles/knife-sharpening"
+	}`)))
+	if nrRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on not_recipe URL, got %d: %s", nrRec.Code, nrRec.Body.String())
+	}
+	var nrResp importer.Response
+	if err := json.Unmarshal(nrRec.Body.Bytes(), &nrResp); err != nil || nrResp.Status != "not_recipe" || nrResp.Reason == "" {
+		t.Fatalf("expected status='not_recipe' with reason, got %+v (err=%v)", nrResp, err)
+	}
+
+	// 6. Non-blocking candidate hero image failures (corrupt image, 404 image, or SSRF-blocked image URL) MUST NOT block saving the recipe.
+	for _, badImgURL := range []string{
+		"http://recipes.example.com/media/corrupt.jpg",
+		"http://recipes.example.com/media/missing-404.jpg",
+		"http://169.254.169.254/latest/meta-data/",
+	} {
+		saveBadImg, _ := json.Marshal(map[string]any{
+			"title":               wbResp.Draft.Title,
+			"description":         wbResp.Draft.Description,
+			"servings":            wbResp.Draft.Servings,
+			"servings_unit":       wbResp.Draft.ServingsUnit,
+			"ingredients":         wbResp.Draft.Ingredients,
+			"steps":               wbResp.Draft.Steps,
+			"sources":             wbResp.Draft.Sources,
+			"tags":                wbResp.Draft.Tags,
+			"candidate_image_url": badImgURL,
+		})
+		badImgRec := httptest.NewRecorder()
+		srv.ServeHTTP(badImgRec, httptest.NewRequest(http.MethodPost, "/api/recipes", bytes.NewBuffer(saveBadImg)))
+		if badImgRec.Code != http.StatusCreated {
+			t.Fatalf("expected 201 Created even when candidate_image_url=%q fails, got %d: %s", badImgURL, badImgRec.Code, badImgRec.Body.String())
+		}
+		var savedNoImg store.Recipe
+		if err := json.Unmarshal(badImgRec.Body.Bytes(), &savedNoImg); err != nil {
+			t.Fatalf("decode savedNoImg: %v", err)
+		}
+		if savedNoImg.HeroImageKey != nil {
+			t.Fatalf("expected nil hero_image_key when candidate_image_url=%q fails, got %v", badImgURL, *savedNoImg.HeroImageKey)
+		}
+		if len(savedNoImg.Sources) != 2 || savedNoImg.Sources[0].Kind != "url" || savedNoImg.Sources[1].Kind != "wayback" {
+			t.Fatalf("expected both url and wayback sources persisted on saved recipe, got %+v", savedNoImg.Sources)
+		}
+	}
+}
+
 
