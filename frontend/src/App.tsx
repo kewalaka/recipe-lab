@@ -154,6 +154,14 @@ export function App() {
           >
             Sign in with Google
           </a>
+          <div className="pt-2 flex items-center justify-center gap-4 text-xs text-stone-400">
+            <a href="/privacy" className="hover:text-stone-600 underline underline-offset-2">
+              Privacy Policy
+            </a>
+            <a href="/terms" className="hover:text-stone-600 underline underline-offset-2">
+              Terms of Service
+            </a>
+          </div>
         </div>
       </div>
     );
