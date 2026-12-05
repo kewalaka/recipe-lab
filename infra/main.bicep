@@ -16,7 +16,7 @@ param smartModelVersion string = ''
 @description('Capacity (in thousands of tokens per minute) for each AI Foundry model deployment.')
 param modelCapacity int = 10
 
-@description('Optional Microsoft Entra user object ID granted operator RBAC (Cognitive Services OpenAI User on Foundry, Monitoring Metrics Publisher on OTLP DCR, and AI Gateway User on AI Gateway).')
+@description('Optional Microsoft Entra user object ID granted operator RBAC (Cognitive Services OpenAI User on Foundry and AI Gateway User on AI Gateway).')
 param operatorPrincipalId string = ''
 
 @description('JSON-encoded array of existing container env entries (such as secretRef bindings and household settings) to preserve on existing deployments.')
@@ -35,8 +35,6 @@ var foundryName = toLower(take('aif-${namePrefix}-${uniqueSuffix}', 32))
 var aiGatewayName = toLower(take('aigw-${namePrefix}-${uniqueSuffix}', 24))
 var logAnalyticsName = 'log-${namePrefix}'
 var appInsightsName = 'appi-${namePrefix}'
-var otlpDceName = 'dce-${namePrefix}'
-var otlpDcrName = 'dcr-${namePrefix}-otlp'
 var environmentName = 'cae-${namePrefix}'
 var containerAppName = 'ca-${namePrefix}'
 
@@ -48,10 +46,6 @@ var cognitiveServicesOpenAIUserRoleId = subscriptionResourceId(
   'Microsoft.Authorization/roleDefinitions',
   '5e0bd9bd-7b93-4f28-af87-19fc36ad61bd'
 )
-var monitoringMetricsPublisherRoleId = subscriptionResourceId(
-  'Microsoft.Authorization/roleDefinitions',
-  '3913510d-42f4-4e42-8a64-420c390055eb'
-)
 var aiGatewayUserRoleId = subscriptionResourceId(
   'Microsoft.Authorization/roleDefinitions',
   'caad7a21-134e-43f4-a550-c5ffc17e051c'
@@ -61,8 +55,12 @@ var managedIdentityResourceId = resourceId('Microsoft.ManagedIdentity/userAssign
 var storageAccountResourceId = resourceId('Microsoft.Storage/storageAccounts', storageAccountName)
 var foundryResourceId = resourceId('Microsoft.CognitiveServices/accounts', foundryName)
 
-var otlpTracesEndpoint = '${otlpDce.properties.logsIngestion.endpoint}/datacollectionRules/${otlpDcr.properties.immutableId}/streams/Microsoft-OTLP-Traces/otlp/v1/traces'
-var otlpLogsEndpoint = '${otlpDce.properties.logsIngestion.endpoint}/datacollectionRules/${otlpDcr.properties.immutableId}/streams/Microsoft-OTLP-Logs/otlp/v1/logs'
+// Native OTLP ingestion endpoints populated on the Application Insights component once
+// AzureMonitorWorkspaceIngestionMode is Enabled.
+var appInsightsOtlp = any(appInsights.properties)
+var otlpMetricsEndpoint = string(appInsightsOtlp.OTLPMetricsEndpoint)
+var otlpTracesEndpoint = string(appInsightsOtlp.OTLPTracesEndpoint)
+var otlpLogsEndpoint = string(appInsightsOtlp.OTLPLogsEndpoint)
 var aiGatewayOpenAiEndpoint = 'https://${aiGateway.properties.frontend.defaultHostname}/default/models/openai/v1/'
 
 // Conservative per-model (scope='resource') rate/token/cost guardrails:
@@ -105,12 +103,15 @@ var baseContainerEnv = [
   { name: 'AZURE_LITESTREAM_CONTAINER', value: litestreamContainerName }
   { name: 'AZURE_IMAGES_CONTAINER', value: heroImagesContainerName }
   { name: 'AZURE_OPENAI_ENDPOINT', value: aiGatewayOpenAiEndpoint }
-  { name: 'AZURE_OPENAI_MODEL_FAST', value: 'gpt-5.4-nano' }
-  { name: 'AZURE_OPENAI_MODEL_SMART', value: 'gpt-5.4-mini' }
+  { name: 'AZURE_OPENAI_MODEL_FAST', value: aiGatewayAliasNano.name }
+  { name: 'AZURE_OPENAI_MODEL_SMART', value: aiGatewayAliasMini.name }
   { name: 'OTEL_SERVICE_NAME', value: namePrefix }
+  { name: 'OTEL_EXPORTER_OTLP_METRICS_ENDPOINT', value: otlpMetricsEndpoint }
+  { name: 'OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE', value: 'delta' }
+  { name: 'OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION', value: 'base2_exponential_bucket_histogram' }
   { name: 'OTEL_EXPORTER_OTLP_TRACES_ENDPOINT', value: otlpTracesEndpoint }
   { name: 'OTEL_EXPORTER_OTLP_LOGS_ENDPOINT', value: otlpLogsEndpoint }
-  { name: 'APPLICATIONINSIGHTS_CONNECTION_STRING', value: appInsights.outputs.connectionString }
+  { name: 'APPLICATIONINSIGHTS_CONNECTION_STRING', value: appInsights.properties.ConnectionString }
 ]
 var baseContainerEnvNames = map(baseContainerEnv, item => item.name)
 var preservedRuntimeEnv = map(
@@ -265,155 +266,30 @@ module logAnalyticsWorkspace 'br/public:avm/res/operational-insights/workspace:0
   }
 }
 
-module appInsights 'br/public:avm/res/insights/component:0.8.0' = {
-  name: 'avm-${appInsightsName}'
-  params: {
-    name: appInsightsName
-    location: location
-    applicationType: 'web'
-    kind: 'web'
-    workspaceResourceId: logAnalyticsWorkspace.outputs.resourceId
-    retentionInDays: 30
-    publicNetworkAccessForIngestion: 'Enabled'
-    publicNetworkAccessForQuery: 'Enabled'
-  }
-}
-
-// Native Bicep resources for Azure Monitor OTLP ingestion and Azure AI Gateway (#52):
-// - avm/res/insights/data-collection-endpoint (0.5.1) targets @2023-03-11, forces kind='Linux'|'Windows',
-//   and does not output properties.logsIngestion.endpoint.
-// - avm/res/insights/data-collection-rule (0.11.0) does not expose directDataSources (otelLogs/otelTraces)
-//   or references (applicationInsights) required for native OTLP ingestion.
+// Native Bicep resources for OTLP-enabled Application Insights and Azure AI Gateway (#52):
+// - avm/res/insights/component (0.8.0) does not expose AzureMonitorWorkspaceIngestionMode ('Enabled'),
+//   which is required for App Insights managed OTLP endpoints (metrics/logs/traces) and the built-in
+//   Azure AI Gateway Monitoring dashboard.
 // - Microsoft.ApiManagement/aigateways@2026-11-01 has no AVM module yet.
-resource otlpDce 'Microsoft.Insights/dataCollectionEndpoints@2024-03-11' = {
-  name: otlpDceName
+// Note: Azure creates the managed OTLP Data Collection Rule in an ai_<name>_*_managed resource group
+// whose deny assignment blocks Bicep RBAC; Monitoring Metrics Publisher on that managed DCR is granted
+// out-of-band via Azure CLI (scripts/setup-production.sh).
+resource appInsights 'Microsoft.Insights/components@2020-02-02' = {
+  name: appInsightsName
   location: location
-  properties: {
-    description: 'Data Collection Endpoint for Recipe Lab native OTLP traces and logs ingestion.'
-    networkAcls: {
-      publicNetworkAccess: 'Enabled'
+  kind: 'web'
+  properties: union(
+    {
+      Application_Type: 'web'
+      WorkspaceResourceId: logAnalyticsWorkspace.outputs.resourceId
+      RetentionInDays: 30
+      publicNetworkAccessForIngestion: 'Enabled'
+      publicNetworkAccessForQuery: 'Enabled'
+    },
+    {
+      AzureMonitorWorkspaceIngestionMode: 'Enabled'
     }
-  }
-}
-
-// OTLP metrics are intentionally omitted because directDataSources.otelMetrics requires a separate
-// Azure Monitor Workspace destination, whereas Recipe Lab and AI Gateway export OTLP traces and logs.
-resource otlpDcr 'Microsoft.Insights/dataCollectionRules@2024-03-11' = {
-  name: otlpDcrName
-  location: location
-  properties: {
-    description: 'Routes OTLP traces and logs to Application Insights and Log Analytics.'
-    dataCollectionEndpointId: otlpDce.id
-    references: {
-      applicationInsights: [
-        {
-          resourceId: appInsights.outputs.resourceId
-          name: 'applicationInsightsResource'
-        }
-      ]
-    }
-    dataSources: {
-      otelLogs: [
-        {
-          name: 'otelLogsDataSource'
-          streams: [
-            'Microsoft-OTel-Logs'
-          ]
-          enrichWithResourceAttributes: [
-            '*'
-          ]
-          enrichWithReference: 'applicationInsightsResource'
-          replaceResourceIdWithReference: true
-        }
-      ]
-      otelTraces: [
-        {
-          name: 'otelTracesDataSource'
-          streams: [
-            'Microsoft-OTel-Traces-Spans'
-            'Microsoft-OTel-Traces-Events'
-            'Microsoft-OTel-Traces-Resources'
-          ]
-          enrichWithResourceAttributes: [
-            '*'
-          ]
-          enrichWithReference: 'applicationInsightsResource'
-          replaceResourceIdWithReference: true
-        }
-      ]
-    }
-    directDataSources: {
-      otelLogs: [
-        {
-          name: 'otelLogsDataSourceDirect'
-          streams: [
-            'Microsoft-OTel-Logs'
-          ]
-          enrichWithResourceAttributes: [
-            '*'
-          ]
-          enrichWithReference: 'applicationInsightsResource'
-          replaceResourceIdWithReference: true
-        }
-      ]
-      otelTraces: [
-        {
-          name: 'otelTracesDataSourceDirect'
-          streams: [
-            'Microsoft-OTel-Traces-Spans'
-            'Microsoft-OTel-Traces-Events'
-            'Microsoft-OTel-Traces-Resources'
-          ]
-          enrichWithResourceAttributes: [
-            '*'
-          ]
-          enrichWithReference: 'applicationInsightsResource'
-          replaceResourceIdWithReference: true
-        }
-      ]
-    }
-    destinations: {
-      logAnalytics: [
-        {
-          workspaceResourceId: logAnalyticsWorkspace.outputs.resourceId
-          name: 'logAnalyticsDestination'
-        }
-      ]
-    }
-    dataFlows: [
-      {
-        streams: [
-          'Microsoft-OTel-Logs'
-          'Microsoft-OTel-Traces-Spans'
-          'Microsoft-OTel-Traces-Events'
-          'Microsoft-OTel-Traces-Resources'
-        ]
-        destinations: [
-          'logAnalyticsDestination'
-        ]
-      }
-    ]
-  }
-}
-
-resource otlpDcrRoleAssignmentManagedIdentity 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(otlpDcr.id, managedIdentityResourceId, monitoringMetricsPublisherRoleId)
-  scope: otlpDcr
-  properties: {
-    principalId: managedIdentity.outputs.principalId
-    principalType: 'ServicePrincipal'
-    roleDefinitionId: monitoringMetricsPublisherRoleId
-  }
-}
-
-resource otlpDcrRoleAssignmentOperator 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (!empty(operatorPrincipalId)) {
-  name: guid(otlpDcr.id, operatorPrincipalId, monitoringMetricsPublisherRoleId)
-  scope: otlpDcr
-  properties: {
-    principalId: operatorPrincipalId
-    principalType: 'User'
-    roleDefinitionId: monitoringMetricsPublisherRoleId
-  }
+  )
 }
 
 #disable-next-line BCP081
@@ -512,10 +388,10 @@ resource aiGatewayModelMini 'Microsoft.ApiManagement/aigateways/workspaces/model
 #disable-next-line BCP081
 resource aiGatewayAliasNano 'Microsoft.ApiManagement/aigateways/workspaces/aliases@2026-11-01' = {
   parent: aiGatewayWorkspace
-  name: 'gpt-5.4-nano'
+  name: 'recipelab-fast'
   properties: {
-    aliasName: 'gpt-5.4-nano'
-    description: 'Fast primary recipe extraction model alias.'
+    aliasName: 'recipelab-fast'
+    description: 'Fast primary recipe extraction model alias (currently backed by gpt-5.4-nano).'
     backendModels: [
       {
         resourceId: aiGatewayModelNano.id
@@ -528,10 +404,10 @@ resource aiGatewayAliasNano 'Microsoft.ApiManagement/aigateways/workspaces/alias
 #disable-next-line BCP081
 resource aiGatewayAliasMini 'Microsoft.ApiManagement/aigateways/workspaces/aliases@2026-11-01' = {
   parent: aiGatewayWorkspace
-  name: 'gpt-5.4-mini'
+  name: 'recipelab-smart'
   properties: {
-    aliasName: 'gpt-5.4-mini'
-    description: 'Smart fallback and experiment editing model alias.'
+    aliasName: 'recipelab-smart'
+    description: 'Smart fallback and experiment editing model alias (currently backed by gpt-5.4-mini).'
     backendModels: [
       {
         resourceId: aiGatewayModelMini.id
@@ -545,13 +421,13 @@ resource aiGatewayAliasMini 'Microsoft.ApiManagement/aigateways/workspaces/alias
 resource aiGatewayTelemetryExporter 'Microsoft.ApiManagement/aigateways/workspaces/telemetryExporters@2026-11-01' = {
   parent: aiGatewayWorkspace
   name: 'appinsights'
-  dependsOn: [
-    otlpDcrRoleAssignmentManagedIdentity
-  ]
   properties: {
     telemetryExporterType: 'OpenTelemetry'
     payloadCapture: false
     openTelemetry: {
+      metricsEndpoint: {
+        url: otlpMetricsEndpoint
+      }
       logsEndpoint: {
         url: otlpLogsEndpoint
       }
@@ -564,6 +440,38 @@ resource aiGatewayTelemetryExporter 'Microsoft.ApiManagement/aigateways/workspac
         clientId: managedIdentity.outputs.clientId
         resource: 'https://monitor.azure.com'
       }
+    }
+    telemetry: {
+      attributes: [
+        {
+          source: {
+            kind: 'claims'
+            value: 'tid'
+          }
+          signals: ['logs', 'traces', 'metrics']
+        }
+        {
+          source: {
+            kind: 'claims'
+            value: 'oid'
+          }
+          signals: ['logs', 'traces', 'metrics']
+        }
+        {
+          source: {
+            kind: 'claims'
+            value: 'appid'
+          }
+          signals: ['logs', 'traces']
+        }
+        {
+          source: {
+            kind: 'claims'
+            value: 'azp'
+          }
+          signals: ['logs', 'traces']
+        }
+      ]
     }
   }
 }
@@ -657,6 +565,7 @@ output heroImagesContainerName string = heroImagesContainerName
 output foundryEndpoint string = 'https://${foundry.outputs.name}.openai.azure.com/openai/v1/'
 output aiGatewayName string = aiGateway.name
 output aiGatewayEndpoint string = aiGatewayOpenAiEndpoint
-output appInsightsName string = appInsights.outputs.name
+output appInsightsName string = appInsights.name
+output otlpMetricsEndpoint string = otlpMetricsEndpoint
 output otlpTracesEndpoint string = otlpTracesEndpoint
 output otlpLogsEndpoint string = otlpLogsEndpoint
