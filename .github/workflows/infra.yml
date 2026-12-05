@@ -36,6 +36,9 @@ jobs:
           az bicep build --file infra/main.bicep --outfile infra/main.json
           az bicep build-params --file infra/main.bicepparam
 
+      # Trivy's azure-arm parser scans top-level non-AVM resources in infra/main.json.
+      # Nested Microsoft.Resources/deployments (AVM modules) are upstream-verified and
+      # use `existing` references + ARM v2 expressions that cause false positives if unpacked.
       - name: Scan compiled ARM template with Trivy
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         env:
@@ -97,70 +100,26 @@ jobs:
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Resolve existing container state
+      - name: Resolve current container image
         env:
           ACA_APP_NAME: ${{ vars.ACA_APP_NAME || 'ca-recipelab' }}
           AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
         run: |
-          set +x
-          ERR_FILE=$(mktemp)
-          trap 'rm -f "$ERR_FILE"' EXIT
           if EXISTING_IMAGE=$(az containerapp show \
             --resource-group "$AZURE_RESOURCE_GROUP" \
             --name "$ACA_APP_NAME" \
             --query "properties.template.containers[0].image" \
-            -o tsv 2>"$ERR_FILE"); then
-            if [[ -n "$EXISTING_IMAGE" ]]; then
-              echo "CONTAINER_IMAGE=${EXISTING_IMAGE}" >> "$GITHUB_ENV"
-            fi
-            EXISTING_RUNTIME_ENV=$(az containerapp show \
-              --resource-group "$AZURE_RESOURCE_GROUP" \
-              --name "$ACA_APP_NAME" \
-              --query "properties.template.containers[0].env" \
-              -o json | python3 -c 'import json,sys; raw=sys.stdin.read().strip(); print(json.dumps(json.loads(raw) if raw else [], separators=(",",":")))')
-            if [[ -n "$EXISTING_RUNTIME_ENV" && "$EXISTING_RUNTIME_ENV" != "[]" ]]; then
-              echo "RUNTIME_ENV_JSON=${EXISTING_RUNTIME_ENV}" >> "$GITHUB_ENV"
-            fi
-            SECRET_ERR_FILE=$(mktemp)
-            trap 'rm -f "$ERR_FILE" "$SECRET_ERR_FILE"' EXIT
-            if RAW_SECRETS=$(az containerapp secret list \
-              --resource-group "$AZURE_RESOURCE_GROUP" \
-              --name "$ACA_APP_NAME" \
-              --show-values \
-              -o json 2>"$SECRET_ERR_FILE"); then
-              printf '%s' "$RAW_SECRETS" | python3 -c '
-          import json, sys
-          for item in json.loads(sys.stdin.read() or "[]"):
-              val = item.get("value") or ""
-              if val:
-                  escaped = val.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-                  print(f"::add-mask::{escaped}")
-          '
-              EXISTING_RUNTIME_SECRETS=$(printf '%s' "$RAW_SECRETS" | python3 -c 'import json,sys; items=json.loads(sys.stdin.read() or "[]"); print(json.dumps([{"name":i["name"],"value":i["value"]} for i in items if i.get("name") and i.get("value") is not None], separators=(",",":")))')
-            elif grep -q "(AuthorizationFailed)" "$SECRET_ERR_FILE"; then
-              EXISTING_RUNTIME_SECRETS=$(az containerapp show \
-                --resource-group "$AZURE_RESOURCE_GROUP" \
-                --name "$ACA_APP_NAME" \
-                --query "properties.configuration.secrets" \
-                -o json | python3 -c 'import json,sys; items=json.loads(sys.stdin.read().strip() or "[]") or []; print(json.dumps([{"name":i["name"],"value":"what-if-redacted"} for i in items if i.get("name")], separators=(",",":")))')
-            else
-              cat "$SECRET_ERR_FILE" >&2
-              exit 1
-            fi
-            if [[ -n "$EXISTING_RUNTIME_SECRETS" && "$EXISTING_RUNTIME_SECRETS" != "[]" ]]; then
-              echo "RUNTIME_SECRETS_JSON=${EXISTING_RUNTIME_SECRETS}" >> "$GITHUB_ENV"
-            fi
-          elif grep -q "(ResourceNotFound)" "$ERR_FILE"; then
-            echo "Container App ${ACA_APP_NAME} not found in ${AZURE_RESOURCE_GROUP}; using first-deploy defaults."
-          else
-            cat "$ERR_FILE" >&2
-            exit 1
+            -o tsv 2>/dev/null) && [[ -n "$EXISTING_IMAGE" ]]; then
+            echo "CONTAINER_IMAGE=${EXISTING_IMAGE}" >> "$GITHUB_ENV"
           fi
 
       - name: Preview infrastructure changes (what-if)
         env:
           AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
           OPERATOR_PRINCIPAL_ID: ${{ vars.OPERATOR_PRINCIPAL_ID || '' }}
+          ORIGIN_VERIFY_SECRET: what-if-redacted
+          SESSION_SECRET: what-if-redacted
+          AGENT_API_TOKEN: what-if-redacted
         run: |
           az deployment group what-if \
             --resource-group "$AZURE_RESOURCE_GROUP" \
@@ -170,6 +129,7 @@ jobs:
   deploy:
     needs: validate
     if: github.event_name != 'pull_request' && vars.AZURE_RESOURCE_GROUP != ''
+    environment: production
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -184,58 +144,30 @@ jobs:
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Resolve existing container state
+      - name: Resolve current container image
         env:
           ACA_APP_NAME: ${{ vars.ACA_APP_NAME || 'ca-recipelab' }}
           AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
         run: |
-          set +x
-          ERR_FILE=$(mktemp)
-          trap 'rm -f "$ERR_FILE"' EXIT
           if EXISTING_IMAGE=$(az containerapp show \
             --resource-group "$AZURE_RESOURCE_GROUP" \
             --name "$ACA_APP_NAME" \
             --query "properties.template.containers[0].image" \
-            -o tsv 2>"$ERR_FILE"); then
-            if [[ -n "$EXISTING_IMAGE" ]]; then
-              echo "CONTAINER_IMAGE=${EXISTING_IMAGE}" >> "$GITHUB_ENV"
-            fi
-            EXISTING_RUNTIME_ENV=$(az containerapp show \
-              --resource-group "$AZURE_RESOURCE_GROUP" \
-              --name "$ACA_APP_NAME" \
-              --query "properties.template.containers[0].env" \
-              -o json | python3 -c 'import json,sys; raw=sys.stdin.read().strip(); print(json.dumps(json.loads(raw) if raw else [], separators=(",",":")))')
-            if [[ -n "$EXISTING_RUNTIME_ENV" && "$EXISTING_RUNTIME_ENV" != "[]" ]]; then
-              echo "RUNTIME_ENV_JSON=${EXISTING_RUNTIME_ENV}" >> "$GITHUB_ENV"
-            fi
-            RAW_SECRETS=$(az containerapp secret list \
-              --resource-group "$AZURE_RESOURCE_GROUP" \
-              --name "$ACA_APP_NAME" \
-              --show-values \
-              -o json)
-            printf '%s' "$RAW_SECRETS" | python3 -c '
-          import json, sys
-          for item in json.loads(sys.stdin.read() or "[]"):
-              val = item.get("value") or ""
-              if val:
-                  escaped = val.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-                  print(f"::add-mask::{escaped}")
-          '
-            EXISTING_RUNTIME_SECRETS=$(printf '%s' "$RAW_SECRETS" | python3 -c 'import json,sys; items=json.loads(sys.stdin.read() or "[]"); print(json.dumps([{"name":i["name"],"value":i["value"]} for i in items if i.get("name") and i.get("value") is not None], separators=(",",":")))')
-            if [[ -n "$EXISTING_RUNTIME_SECRETS" && "$EXISTING_RUNTIME_SECRETS" != "[]" ]]; then
-              echo "RUNTIME_SECRETS_JSON=${EXISTING_RUNTIME_SECRETS}" >> "$GITHUB_ENV"
-            fi
-          elif grep -q "(ResourceNotFound)" "$ERR_FILE"; then
-            echo "Container App ${ACA_APP_NAME} not found in ${AZURE_RESOURCE_GROUP}; using first-deploy defaults."
-          else
-            cat "$ERR_FILE" >&2
-            exit 1
+            -o tsv 2>/dev/null) && [[ -n "$EXISTING_IMAGE" ]]; then
+            echo "CONTAINER_IMAGE=${EXISTING_IMAGE}" >> "$GITHUB_ENV"
           fi
 
       - name: Preview infrastructure changes (what-if)
         env:
           AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
           OPERATOR_PRINCIPAL_ID: ${{ vars.OPERATOR_PRINCIPAL_ID || '' }}
+          ORIGIN_VERIFY_SECRET: ${{ secrets.ORIGIN_VERIFY_SECRET }}
+          SESSION_SECRET: ${{ secrets.SESSION_SECRET }}
+          AGENT_API_TOKEN: ${{ secrets.AGENT_API_TOKEN }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_CLIENT_ID: ${{ vars.GOOGLE_CLIENT_ID || '' }}
+          ALLOWED_EMAILS: ${{ vars.ALLOWED_EMAILS || '' }}
+          AGENT_USER_EMAIL: ${{ vars.AGENT_USER_EMAIL || '' }}
         run: |
           az deployment group what-if \
             --resource-group "$AZURE_RESOURCE_GROUP" \
@@ -246,6 +178,13 @@ jobs:
         env:
           AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
           OPERATOR_PRINCIPAL_ID: ${{ vars.OPERATOR_PRINCIPAL_ID || '' }}
+          ORIGIN_VERIFY_SECRET: ${{ secrets.ORIGIN_VERIFY_SECRET }}
+          SESSION_SECRET: ${{ secrets.SESSION_SECRET }}
+          AGENT_API_TOKEN: ${{ secrets.AGENT_API_TOKEN }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_CLIENT_ID: ${{ vars.GOOGLE_CLIENT_ID || '' }}
+          ALLOWED_EMAILS: ${{ vars.ALLOWED_EMAILS || '' }}
+          AGENT_USER_EMAIL: ${{ vars.AGENT_USER_EMAIL || '' }}
         run: |
           az stack group create \
             --name stack-recipelab \

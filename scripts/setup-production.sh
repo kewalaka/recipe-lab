@@ -309,47 +309,19 @@ if should_run 2; then
 
   if confirm "Deploy stack-recipelab (infra/main.bicep + infra/main.bicepparam) to $AZURE_RESOURCE_GROUP now?"; then
     APP_NAME_LOOKUP="${ACA_APP_NAME:-ca-recipelab}"
-    ERR_FILE=$(mktemp "${PWD}/.tmp-ca-err.XXXXXX")
-    if EXISTING_IMAGE=$(az_docker containerapp show \
+    EXISTING_IMAGE=$(az_docker containerapp show \
       --resource-group "$AZURE_RESOURCE_GROUP" \
       --name "$APP_NAME_LOOKUP" \
       --query "properties.template.containers[0].image" \
-      -o tsv 2>"$ERR_FILE"); then
-      rm -f "$ERR_FILE"
-      if [[ -n "$EXISTING_IMAGE" ]]; then
-        say "Preserving existing container image: $EXISTING_IMAGE"
-      fi
-      EXISTING_RUNTIME_ENV=$(
-        az_docker containerapp show \
-          --resource-group "$AZURE_RESOURCE_GROUP" \
-          --name "$APP_NAME_LOOKUP" \
-          --query "properties.template.containers[0].env" \
-          -o json | tr -d '\n\r'
-      )
-      EXISTING_RUNTIME_SECRETS=$(
-        az_docker containerapp secret list \
-          --resource-group "$AZURE_RESOURCE_GROUP" \
-          --name "$APP_NAME_LOOKUP" \
-          --show-values \
-          --query "[].{name:name, value:value}" \
-          -o json | tr -d '\n\r'
-      )
-    elif grep -q "(ResourceNotFound)" "$ERR_FILE"; then
-      rm -f "$ERR_FILE"
-      note "Container App $APP_NAME_LOOKUP does not exist yet; using first-deploy defaults."
-      EXISTING_IMAGE=""
-      EXISTING_RUNTIME_ENV="[]"
-      EXISTING_RUNTIME_SECRETS=""
+      -o tsv 2>/dev/null || true)
+    if [[ -n "$EXISTING_IMAGE" ]]; then
+      say "Preserving existing container image: $EXISTING_IMAGE"
     else
-      cat "$ERR_FILE" >&2
-      rm -f "$ERR_FILE"
-      exit 1
+      note "Container App $APP_NAME_LOOKUP does not exist yet; using first-deploy defaults."
     fi
 
     CONTAINER_IMAGE="${EXISTING_IMAGE:-}" \
     OPERATOR_PRINCIPAL_ID="${OPERATOR_PRINCIPAL_ID:-}" \
-    RUNTIME_ENV_JSON="${EXISTING_RUNTIME_ENV:-[]}" \
-    RUNTIME_SECRETS_JSON="${EXISTING_RUNTIME_SECRETS:-}" \
       az_docker stack group create \
         --name stack-recipelab \
         --resource-group "$AZURE_RESOURCE_GROUP" \
@@ -409,6 +381,45 @@ if should_run 3; then
         "audiences": ["api://AzureADTokenExchange"]
       }' -o none
     fi
+
+    EXISTING_PROD_FC=$(az_docker ad app federated-credential list --id "$AZURE_OIDC_CLIENT_ID" --query "[?name=='github-production-env'].name" -o tsv)
+    if [[ -z "$EXISTING_PROD_FC" ]]; then
+      az_docker ad app federated-credential create --id "$AZURE_OIDC_CLIENT_ID" --parameters '{
+        "name": "github-production-env",
+        "issuer": "https://token.actions.githubusercontent.com",
+        "subject": "repo:kewalaka/recipe-lab:environment:production",
+        "description": "GitHub Actions deploy from production environment",
+        "audiences": ["api://AzureADTokenExchange"]
+      }' -o none
+    fi
+
+    # Self-contained User-Assigned Managed Identity for read-only PR what-if previews
+    WHATIF_UAMI_NAME="id-recipelab-github-whatif"
+    az_docker identity create \
+      --name "$WHATIF_UAMI_NAME" \
+      --resource-group "$AZURE_RESOURCE_GROUP" \
+      --location "$AZURE_LOCATION" \
+      -o none
+    WHATIF_CLIENT_ID=$(az_docker identity show --name "$WHATIF_UAMI_NAME" --resource-group "$AZURE_RESOURCE_GROUP" --query clientId -o tsv)
+    WHATIF_PRINCIPAL_ID=$(az_docker identity show --name "$WHATIF_UAMI_NAME" --resource-group "$AZURE_RESOURCE_GROUP" --query principalId -o tsv)
+    EXISTING_WHATIF_FC=$(az_docker identity federated-credential list --identity-name "$WHATIF_UAMI_NAME" --resource-group "$AZURE_RESOURCE_GROUP" --query "[?name=='github-pr-whatif'].name" -o tsv)
+    if [[ -z "$EXISTING_WHATIF_FC" ]]; then
+      az_docker identity federated-credential create \
+        --name "github-pr-whatif" \
+        --identity-name "$WHATIF_UAMI_NAME" \
+        --resource-group "$AZURE_RESOURCE_GROUP" \
+        --issuer "https://token.actions.githubusercontent.com" \
+        --subject "repo:kewalaka/recipe-lab:pull_request" \
+        --audiences "api://AzureADTokenExchange" \
+        -o none
+    fi
+    az_docker role assignment create \
+      --assignee-object-id "$WHATIF_PRINCIPAL_ID" \
+      --assignee-principal-type ServicePrincipal \
+      --role "Reader" \
+      --scope "/subscriptions/${AZURE_SUBSCRIPTION_ID}/resourceGroups/${AZURE_RESOURCE_GROUP}" \
+      -o none
+    set_secret AZURE_WHATIF_CLIENT_ID "$WHATIF_CLIENT_ID"
 
     RG_SCOPE="/subscriptions/${AZURE_SUBSCRIPTION_ID}/resourceGroups/${AZURE_RESOURCE_GROUP}"
     # Constrain Role Based Access Control Administrator to only:

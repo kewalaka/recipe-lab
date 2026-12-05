@@ -3,6 +3,13 @@ name: Deploy
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - 'infra/**'
+      - 'cloudflare/**'
+      - '**/*.md'
+      - '.github/workflows/infra.yml'
+      - '.github/dependabot.yml'
   workflow_dispatch:
 
 concurrency:

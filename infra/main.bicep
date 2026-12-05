@@ -19,12 +19,30 @@ param modelCapacity int = 10
 @description('Optional Microsoft Entra user object ID granted operator RBAC (Cognitive Services OpenAI User on Foundry and AI Gateway User on AI Gateway).')
 param operatorPrincipalId string = ''
 
-@description('JSON-encoded array of existing container env entries (such as secretRef bindings and household settings) to preserve on existing deployments.')
-param runtimeEnvJson string = '[]'
-
-@description('JSON-encoded array of existing Container App secrets ({name, value}) to preserve in configuration.secrets on existing deployments.')
+@description('Shared secret injected by the Cloudflare Worker in X-Origin-Verify (passed via GitHub Environment Secrets).')
 @secure()
-param runtimeSecretsJson string = ''
+param originVerifySecret string = ''
+
+@description('HMAC signing secret for household session cookies (passed via GitHub Environment Secrets).')
+@secure()
+param sessionSecret string = ''
+
+@description('Static bearer token for AI agent /api/* access (passed via GitHub Environment Secrets).')
+@secure()
+param agentApiToken string = ''
+
+@description('Google OAuth client secret for household sign-in (passed via GitHub Environment Secrets).')
+@secure()
+param googleClientSecret string = ''
+
+@description('Google OAuth client ID for household sign-in.')
+param googleClientId string = ''
+
+@description('Comma-separated allow-list of household email addresses.')
+param allowedEmails string = ''
+
+@description('Household email address attributed to bearer-authenticated agent API requests.')
+param agentUserEmail string = ''
 
 var uniqueSuffix = uniqueString(resourceGroup().id)
 var identityName = 'id-${namePrefix}'
@@ -113,29 +131,20 @@ var baseContainerEnv = [
   { name: 'OTEL_EXPORTER_OTLP_LOGS_ENDPOINT', value: otlpLogsEndpoint }
   { name: 'APPLICATIONINSIGHTS_CONNECTION_STRING', value: appInsights.properties.ConnectionString }
 ]
-var baseContainerEnvNames = map(baseContainerEnv, item => item.name)
-var preservedRuntimeEnv = map(
-  filter(array(json(runtimeEnvJson)), item => !contains(baseContainerEnvNames, item.name)),
-  item =>
-    union(
-      { name: item.name },
-      contains(item, 'secretRef') && item.secretRef != null && !empty(string(item.secretRef))
-        ? { secretRef: item.secretRef }
-        : {},
-      contains(item, 'value') && item.value != null ? { value: item.value } : {}
-    )
+var appContainerSecrets = concat(
+  empty(originVerifySecret) ? [] : [{ name: 'origin-verify-secret', value: originVerifySecret }],
+  empty(sessionSecret) ? [] : [{ name: 'session-secret', value: sessionSecret }],
+  empty(agentApiToken) ? [] : [{ name: 'agent-api-token', value: agentApiToken }],
+  empty(googleClientSecret) ? [] : [{ name: 'google-client-secret', value: googleClientSecret }]
 )
-var parsedRuntimeSecrets = empty(runtimeSecretsJson) ? [] : array(json(runtimeSecretsJson))
-var preservedRuntimeSecrets = map(
-  filter(
-    parsedRuntimeSecrets,
-    secret =>
-      contains(secret, 'name') && secret.name != null && !empty(string(secret.name)) && contains(secret, 'value') && secret.value != null
-  ),
-  secret => {
-    name: string(secret.name)
-    value: string(secret.value)
-  }
+var appContainerEnv = concat(
+  empty(originVerifySecret) ? [] : [{ name: 'ORIGIN_VERIFY_SECRET', secretRef: 'origin-verify-secret' }],
+  empty(sessionSecret) ? [] : [{ name: 'SESSION_SECRET', secretRef: 'session-secret' }],
+  empty(agentApiToken) ? [] : [{ name: 'AGENT_API_TOKEN', secretRef: 'agent-api-token' }],
+  empty(googleClientSecret) ? [] : [{ name: 'GOOGLE_CLIENT_SECRET', secretRef: 'google-client-secret' }],
+  empty(googleClientId) ? [] : [{ name: 'GOOGLE_CLIENT_ID', value: googleClientId }],
+  empty(allowedEmails) ? [] : [{ name: 'ALLOWED_EMAILS', value: allowedEmails }],
+  empty(agentUserEmail) ? [] : [{ name: 'AGENT_USER_EMAIL', value: agentUserEmail }]
 )
 
 module managedIdentity 'br/public:avm/res/managed-identity/user-assigned-identity:0.6.0' = {
@@ -509,13 +518,9 @@ resource environment 'Microsoft.App/managedEnvironments@2026-07-01' = {
   }
 }
 
-// App-level secrets (ORIGIN_VERIFY_SECRET, SESSION_SECRET, Google OIDC, AGENT_API_TOKEN)
-// are never hardcoded in git; they are set initially via `scripts/setup-production.sh` Stage 5
-// (`az containerapp secret set` + `update --set-env-vars`).
-// Stack deployments (`infra.yml` and `scripts/setup-production.sh` Stage 2) pass the existing container image
-// (`containerImage`), existing container env array (`runtimeEnvJson`), and existing secrets array
-// (`runtimeSecretsJson`, marked @secure()) so runtime secrets, secretRef bindings, and household settings
-// are preserved in-place without triggering ContainerAppSecretRefNotFound.
+// App-level secrets (ORIGIN_VERIFY_SECRET, SESSION_SECRET, AGENT_API_TOKEN, GOOGLE_CLIENT_SECRET)
+// are never hardcoded in git; they are supplied declaratively from GitHub Environment Secrets
+// (production) via @secure() parameters in infra.yml.
 resource containerApp 'Microsoft.App/containerApps@2026-07-01' = {
   name: containerAppName
   location: location
@@ -529,7 +534,7 @@ resource containerApp 'Microsoft.App/containerApps@2026-07-01' = {
     environmentId: environment.id
     configuration: {
       activeRevisionsMode: 'Single'
-      secrets: preservedRuntimeSecrets
+      secrets: appContainerSecrets
       ingress: {
         external: true
         targetPort: 8080
@@ -545,7 +550,7 @@ resource containerApp 'Microsoft.App/containerApps@2026-07-01' = {
             cpu: json('0.25')
             memory: '0.5Gi'
           }
-          env: concat(baseContainerEnv, preservedRuntimeEnv)
+          env: concat(baseContainerEnv, appContainerEnv)
         }
       ]
       scale: {
