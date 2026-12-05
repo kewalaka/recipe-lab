@@ -3,8 +3,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/csv"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -77,6 +79,15 @@ type UnrecoverableURL struct {
 	Reason        string `json:"reason"`
 }
 
+// ExtractionFailure records a bookmark URL whose page was fetched but AI extraction failed.
+// Extraction failures are reported and retried on subsequent prepare runs.
+type ExtractionFailure struct {
+	URL           string `json:"url"`
+	CanonicalURL  string `json:"canonical_url"`
+	BookmarkTitle string `json:"bookmark_title,omitempty"`
+	Reason        string `json:"reason"`
+}
+
 // DuplicateURLEntry records a bookmark row collapsed due to pre-fetch canonicalization or post-redirect final_url convergence.
 type DuplicateURLEntry struct {
 	URL                 string `json:"url"`
@@ -109,26 +120,30 @@ type PrepareStats struct {
 	RecoveredViaWayback  int `json:"recovered_via_wayback"`
 	SkippedNonRecipes    int `json:"skipped_non_recipes"`
 	UnrecoverableURLs    int `json:"unrecoverable_urls"`
+	ExtractionFailures   int `json:"extraction_failures"`
 	SameDishClusterCount int `json:"same_dish_cluster_count"`
 }
 
 // PreparedSeedFile is the top-level JSON structure written by prepare and read by load.
 type PreparedSeedFile struct {
-	Stats             PrepareStats        `json:"stats"`
-	Recipes           []SeedRecipe        `json:"recipes"`
-	SameDishClusters  []SameDishCluster   `json:"same_dish_clusters"`
-	SkippedNonRecipes []SkippedNonRecipe  `json:"skipped_non_recipes"`
-	UnrecoverableURLs []UnrecoverableURL  `json:"unrecoverable_urls"`
-	DuplicateURLs     []DuplicateURLEntry `json:"duplicate_urls"`
+	Stats              PrepareStats        `json:"stats"`
+	Recipes            []SeedRecipe        `json:"recipes"`
+	SameDishClusters   []SameDishCluster   `json:"same_dish_clusters"`
+	SkippedNonRecipes  []SkippedNonRecipe  `json:"skipped_non_recipes"`
+	UnrecoverableURLs  []UnrecoverableURL  `json:"unrecoverable_urls"`
+	ExtractionFailures []ExtractionFailure `json:"extraction_failures,omitempty"`
+	DuplicateURLs      []DuplicateURLEntry `json:"duplicate_urls"`
 }
 
 // PrepareConfig configures the prepare subcommand.
 type PrepareConfig struct {
 	InputCSV       string
 	OutputJSON     string
+	StateJSON      string
 	ReportPath     string
 	Limit          int
 	Concurrency    int
+	Force          bool
 	WaybackBaseURL string
 	Importer       *importer.Importer
 	Logger         *slog.Logger
@@ -181,9 +196,11 @@ func runCLI(ctx context.Context, args []string, stdout io.Writer, logger *slog.L
 		fs.SetOutput(io.Discard)
 		inputCSV := fs.String("input", defaultInputCSV, "Path to input bookmarks CSV")
 		outputJSON := fs.String("output", defaultOutputJSON, "Path to output prepared JSON file")
+		stateJSON := fs.String("state", "", "Path to prepare resume state file (defaults to <output>.state.json)")
 		reportPath := fs.String("report", defaultReportPath, "Path to output Markdown summary report")
 		limit := fs.Int("limit", 0, "Optional maximum number of unique candidate URLs to process (0 = all)")
 		concurrency := fs.Int("concurrency", 4, "Number of concurrent extraction workers")
+		force := fs.Bool("force", false, "Overwrite output file even if it was hand-edited outside prepare")
 		waybackURL := fs.String("wayback-url", envOrDefault("WAYBACK_BASE_URL", importer.DefaultWaybackBaseURL), "Wayback Machine base URL")
 		if err := fs.Parse(subArgs); err != nil {
 			return fmt.Errorf("parse prepare flags: %w", err)
@@ -197,9 +214,11 @@ func runCLI(ctx context.Context, args []string, stdout io.Writer, logger *slog.L
 		res, err := RunPrepare(ctx, PrepareConfig{
 			InputCSV:       *inputCSV,
 			OutputJSON:     *outputJSON,
+			StateJSON:      *stateJSON,
 			ReportPath:     *reportPath,
 			Limit:          *limit,
 			Concurrency:    *concurrency,
+			Force:          *force,
 			WaybackBaseURL: *waybackURL,
 			Importer:       imp,
 			Logger:         logger,
@@ -209,12 +228,13 @@ func runCLI(ctx context.Context, args []string, stdout io.Writer, logger *slog.L
 		}
 
 		_, _ = fmt.Fprintf(stdout,
-			"prepare complete: %d recipes (%d via Wayback), %d duplicates collapsed, %d non-recipes skipped, %d unrecoverable, %d same-dish clusters\n",
+			"prepare complete: %d recipes (%d via Wayback), %d duplicates collapsed, %d non-recipes skipped, %d unrecoverable, %d extraction failures, %d same-dish clusters\n",
 			res.Stats.PreparedRecipes,
 			res.Stats.RecoveredViaWayback,
 			res.Stats.DuplicateURLs,
 			res.Stats.SkippedNonRecipes,
 			res.Stats.UnrecoverableURLs,
+			res.Stats.ExtractionFailures,
 			res.Stats.SameDishClusterCount,
 		)
 		return nil
@@ -400,10 +420,29 @@ func (t *prepareDuplicateTracker) Record(title string, canonicalURLs ...string) 
 type candidateOutcome struct {
 	done           bool
 	row            csvBookmarkRow
-	kind           string // "recipe", "duplicate", "not_recipe", "unrecoverable"
+	kind           string // "recipe", "duplicate", "not_recipe", "unrecoverable", "extraction_failed"
 	recipe         SeedRecipe
 	duplicateMatch string
 	reason         string
+}
+
+// prepareStateFile stores checkpointed extraction state separately from the editable output JSON.
+type prepareStateFile struct {
+	OutputSHA256      string             `json:"output_sha256,omitempty"`
+	Recipes           []SeedRecipe       `json:"recipes"`
+	SkippedNonRecipes []SkippedNonRecipe `json:"skipped_non_recipes"`
+}
+
+func resolvePrepareStatePath(cfg PrepareConfig) string {
+	if s := strings.TrimSpace(cfg.StateJSON); s != "" {
+		return s
+	}
+	return cfg.OutputJSON + ".state.json"
+}
+
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(bytes.TrimSpace(data))
+	return hex.EncodeToString(sum[:])
 }
 
 // RunPrepare reads the bookmarks CSV, collapses pre-fetch and post-redirect URL duplicates,
@@ -416,6 +455,7 @@ func RunPrepare(ctx context.Context, cfg PrepareConfig) (*PreparedSeedFile, erro
 	if strings.TrimSpace(cfg.OutputJSON) == "" {
 		cfg.OutputJSON = defaultOutputJSON
 	}
+	statePath := resolvePrepareStatePath(cfg)
 	if cfg.Concurrency <= 0 {
 		cfg.Concurrency = 4
 	}
@@ -439,15 +479,15 @@ func RunPrepare(ctx context.Context, cfg PrepareConfig) (*PreparedSeedFile, erro
 	if err := cleanupStaleTempFiles(cfg.OutputJSON); err != nil {
 		return nil, err
 	}
+	if statePath != cfg.OutputJSON {
+		if err := cleanupStaleTempFiles(statePath); err != nil {
+			return nil, err
+		}
+	}
 	if strings.TrimSpace(cfg.ReportPath) != "" {
 		if err := cleanupStaleTempFiles(cfg.ReportPath); err != nil {
 			return nil, err
 		}
-	}
-
-	resumeRecipes, resumeNonRecipes, err := loadExistingPrepareState(cfg.OutputJSON)
-	if err != nil {
-		return nil, err
 	}
 
 	rows, err := readBookmarksCSV(cfg.InputCSV)
@@ -455,9 +495,15 @@ func RunPrepare(ctx context.Context, cfg PrepareConfig) (*PreparedSeedFile, erro
 		return nil, err
 	}
 
+	resumeRecipes, resumeNonRecipes, prevOutputSHA, err := loadExistingPrepareState(statePath, cfg.OutputJSON, cfg.Force)
+	if err != nil {
+		return nil, err
+	}
+
 	seenPreFetch := make(map[string]string, len(rows))
 	var candidates []csvBookmarkRow
 	var preFetchDuplicates []DuplicateURLEntry
+	selectedCount := 0
 
 	for _, row := range rows {
 		if _, exists := seenPreFetch[row.CanonicalURL]; exists {
@@ -471,9 +517,12 @@ func RunPrepare(ctx context.Context, cfg PrepareConfig) (*PreparedSeedFile, erro
 			continue
 		}
 		seenPreFetch[row.CanonicalURL] = row.URL
-		if cfg.Limit > 0 && len(candidates) >= cfg.Limit {
+		_, hasRec := resumeRecipes[row.CanonicalURL]
+		_, hasSkip := resumeNonRecipes[row.CanonicalURL]
+		if cfg.Limit > 0 && selectedCount >= cfg.Limit && !hasRec && !hasSkip {
 			continue
 		}
+		selectedCount++
 		candidates = append(candidates, row)
 	}
 
@@ -540,8 +589,17 @@ func RunPrepare(ctx context.Context, cfg PrepareConfig) (*PreparedSeedFile, erro
 				outcomesMu.Lock()
 				outcomes[item.idx] = out
 				snapshot := assemblePreparedFile(len(rows), len(candidates), preFetchDuplicates, outcomes)
-				if cpErr := writePreparedJSONAtomically(cfg.OutputJSON, snapshot); cpErr != nil {
-					logger.Warn("checkpoint prepare state failed", "error", cpErr)
+				if cpErr := writePrepareStateAtomically(statePath, &prepareStateFile{
+					OutputSHA256:      prevOutputSHA,
+					Recipes:           snapshot.Recipes,
+					SkippedNonRecipes: snapshot.SkippedNonRecipes,
+				}); cpErr != nil {
+					if firstErr == nil {
+						firstErr = fmt.Errorf("checkpoint prepare state %q: %w", statePath, cpErr)
+						cancelWork()
+					}
+					outcomesMu.Unlock()
+					return
 				}
 				outcomesMu.Unlock()
 			}
@@ -557,8 +615,19 @@ func RunPrepare(ctx context.Context, cfg PrepareConfig) (*PreparedSeedFile, erro
 	}
 
 	result := assemblePreparedFile(len(rows), len(candidates), preFetchDuplicates, outcomes)
-	if err := writePreparedJSONAtomically(cfg.OutputJSON, result); err != nil {
+	outputBytes, err := marshalPreparedJSON(result)
+	if err != nil {
+		return nil, err
+	}
+	if err := writeFileAtomically(cfg.OutputJSON, outputBytes); err != nil {
 		return nil, fmt.Errorf("write prepared seed JSON %q: %w", cfg.OutputJSON, err)
+	}
+	if err := writePrepareStateAtomically(statePath, &prepareStateFile{
+		OutputSHA256:      sha256Hex(outputBytes),
+		Recipes:           result.Recipes,
+		SkippedNonRecipes: result.SkippedNonRecipes,
+	}); err != nil {
+		return nil, fmt.Errorf("write prepare state %q: %w", statePath, err)
 	}
 
 	if strings.TrimSpace(cfg.ReportPath) != "" {
@@ -584,6 +653,7 @@ func assemblePreparedFile(
 	recipes := make([]SeedRecipe, 0, len(outcomes))
 	skippedNonRecipes := make([]SkippedNonRecipe, 0)
 	unrecoverableURLs := make([]UnrecoverableURL, 0)
+	extractionFailures := make([]ExtractionFailure, 0)
 	waybackRecoveredCount := 0
 
 	for _, out := range outcomes {
@@ -618,6 +688,14 @@ func assemblePreparedFile(
 
 		case "unrecoverable":
 			unrecoverableURLs = append(unrecoverableURLs, UnrecoverableURL{
+				URL:           out.row.URL,
+				CanonicalURL:  reqCan,
+				BookmarkTitle: out.row.Title,
+				Reason:        out.reason,
+			})
+
+		case "extraction_failed":
+			extractionFailures = append(extractionFailures, ExtractionFailure{
 				URL:           out.row.URL,
 				CanonicalURL:  reqCan,
 				BookmarkTitle: out.row.Title,
@@ -683,20 +761,38 @@ func assemblePreparedFile(
 			RecoveredViaWayback:  waybackRecoveredCount,
 			SkippedNonRecipes:    len(skippedNonRecipes),
 			UnrecoverableURLs:    len(unrecoverableURLs),
+			ExtractionFailures:   len(extractionFailures),
 			SameDishClusterCount: len(clusters),
 		},
-		Recipes:           recipes,
-		SameDishClusters:  clusters,
-		SkippedNonRecipes: skippedNonRecipes,
-		UnrecoverableURLs: unrecoverableURLs,
-		DuplicateURLs:     duplicates,
+		Recipes:            recipes,
+		SameDishClusters:   clusters,
+		SkippedNonRecipes:  skippedNonRecipes,
+		UnrecoverableURLs:  unrecoverableURLs,
+		ExtractionFailures: extractionFailures,
+		DuplicateURLs:      duplicates,
 	}
 }
 
-func writePreparedJSONAtomically(path string, file *PreparedSeedFile) error {
+func marshalPreparedJSON(file *PreparedSeedFile) ([]byte, error) {
 	jsonBytes, err := json.MarshalIndent(file, "", "  ")
 	if err != nil {
-		return fmt.Errorf("marshal prepared seed JSON: %w", err)
+		return nil, fmt.Errorf("marshal prepared seed JSON: %w", err)
+	}
+	return append(jsonBytes, '\n'), nil
+}
+
+func writePreparedJSONAtomically(path string, file *PreparedSeedFile) error {
+	jsonBytes, err := marshalPreparedJSON(file)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomically(path, jsonBytes)
+}
+
+func writePrepareStateAtomically(path string, state *prepareStateFile) error {
+	jsonBytes, err := json.MarshalIndent(state, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal prepare state JSON: %w", err)
 	}
 	jsonBytes = append(jsonBytes, '\n')
 	return writeFileAtomically(path, jsonBytes)
@@ -746,6 +842,9 @@ func processCandidate(
 
 	resp, err := imp.Import(ctx, importer.Request{URL: row.URL})
 	if err != nil {
+		if ctx.Err() != nil {
+			return candidateOutcome{}, ctx.Err()
+		}
 		if isBookmarkInputError(err) {
 			return candidateOutcome{
 				row:    row,
@@ -761,7 +860,12 @@ func processCandidate(
 				CanTryWayback: true,
 			}
 		} else {
-			return candidateOutcome{}, fmt.Errorf("import %q: %w", row.URL, err)
+			logger.Warn("recipe extraction failed; recording for retry on next run", "url", row.URL, "error", err)
+			return candidateOutcome{
+				row:    row,
+				kind:   "extraction_failed",
+				reason: err.Error(),
+			}, nil
 		}
 	}
 
@@ -801,6 +905,9 @@ func processCandidate(
 			IgnoreDuplicate: true,
 		})
 		if wbErr != nil {
+			if ctx.Err() != nil {
+				return candidateOutcome{}, ctx.Err()
+			}
 			if errors.Is(wbErr, importer.ErrFetchFailed) || isBookmarkInputError(wbErr) {
 				logger.Warn("wayback recovery fetch failed", "url", row.URL, "error", wbErr)
 				return candidateOutcome{
@@ -809,7 +916,12 @@ func processCandidate(
 					reason: combineReasons(initialReason, wbErr.Error()),
 				}, nil
 			}
-			return candidateOutcome{}, fmt.Errorf("wayback import %q: %w", row.URL, wbErr)
+			logger.Warn("wayback extraction failed; recording for retry on next run", "url", row.URL, "error", wbErr)
+			return candidateOutcome{
+				row:    row,
+				kind:   "extraction_failed",
+				reason: combineReasons(initialReason, wbErr.Error()),
+			}, nil
 		}
 
 		switch wbResp.Status {
@@ -986,6 +1098,7 @@ func formatPrepareReport(file *PreparedSeedFile) string {
 	fmt.Fprintf(&b, "- **Prepared recipes**: %d (%d recovered via Wayback Machine)\n", file.Stats.PreparedRecipes, file.Stats.RecoveredViaWayback)
 	fmt.Fprintf(&b, "- **Skipped non-recipes (`is_recipe == false`)**: %d\n", file.Stats.SkippedNonRecipes)
 	fmt.Fprintf(&b, "- **Unrecoverable URLs (needs manual import)**: %d\n", file.Stats.UnrecoverableURLs)
+	fmt.Fprintf(&b, "- **Extraction failures (retryable on next run)**: %d\n", file.Stats.ExtractionFailures)
 	fmt.Fprintf(&b, "- **Cross-site same-dish clusters**: %d\n\n", file.Stats.SameDishClusterCount)
 
 	b.WriteString("## Cross-Site Same-Dish Clusters\n\n")
@@ -1017,6 +1130,16 @@ func formatPrepareReport(file *PreparedSeedFile) string {
 	} else {
 		for _, ur := range file.UnrecoverableURLs {
 			fmt.Fprintf(&b, "- **%s** (%s): %s\n", nonEmpty(ur.BookmarkTitle, ur.URL), ur.URL, ur.Reason)
+		}
+		b.WriteString("\n")
+	}
+
+	b.WriteString("## Extraction Failures (Retryable)\n\n")
+	if len(file.ExtractionFailures) == 0 {
+		b.WriteString("None.\n\n")
+	} else {
+		for _, ef := range file.ExtractionFailures {
+			fmt.Fprintf(&b, "- **%s** (%s): %s\n", nonEmpty(ef.BookmarkTitle, ef.URL), ef.URL, ef.Reason)
 		}
 		b.WriteString("\n")
 	}
@@ -1106,27 +1229,40 @@ func cellAt(row []string, idx int) string {
 	return ""
 }
 
-func loadExistingPrepareState(path string) (map[string]SeedRecipe, map[string]SkippedNonRecipe, error) {
+func loadExistingPrepareState(statePath, outputPath string, force bool) (map[string]SeedRecipe, map[string]SkippedNonRecipe, string, error) {
 	recipesByCanonical := make(map[string]SeedRecipe)
 	nonRecipesByCanonical := make(map[string]SkippedNonRecipe)
 
-	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return recipesByCanonical, nonRecipesByCanonical, nil
+	var state prepareStateFile
+	var stateExists bool
+	stateBytes, err := os.ReadFile(statePath)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, nil, "", fmt.Errorf("read prepare state file %q: %w", statePath, err)
 	}
-	if err != nil {
-		return nil, nil, fmt.Errorf("read existing prepare file %q: %w", path, err)
-	}
-	if len(bytes.TrimSpace(data)) == 0 {
-		return recipesByCanonical, nonRecipesByCanonical, nil
-	}
-
-	var parsed PreparedSeedFile
-	if err := json.Unmarshal(data, &parsed); err != nil {
-		return nil, nil, fmt.Errorf("parse existing prepare file %q: %w", path, err)
+	if err == nil && len(bytes.TrimSpace(stateBytes)) > 0 {
+		if err := json.Unmarshal(stateBytes, &state); err != nil {
+			return nil, nil, "", fmt.Errorf("parse prepare state file %q: %w", statePath, err)
+		}
+		stateExists = true
 	}
 
-	for _, rec := range parsed.Recipes {
+	outputBytes, outErr := os.ReadFile(outputPath)
+	if outErr != nil && !errors.Is(outErr, os.ErrNotExist) {
+		return nil, nil, "", fmt.Errorf("read existing prepare output %q: %w", outputPath, outErr)
+	}
+	outputExists := outErr == nil && len(bytes.TrimSpace(outputBytes)) > 0
+
+	if outputExists && !force {
+		if !stateExists {
+			return nil, nil, "", fmt.Errorf("output file %q already exists without state file %q (likely hand-edited); pass --force to overwrite", outputPath, statePath)
+		}
+		currentSHA := sha256Hex(outputBytes)
+		if state.OutputSHA256 != "" && currentSHA != state.OutputSHA256 {
+			return nil, nil, "", fmt.Errorf("output file %q has been hand-edited or rationalized outside prepare; pass --force to overwrite", outputPath)
+		}
+	}
+
+	for _, rec := range state.Recipes {
 		if c := importer.CanonicalizeURL(rec.OriginalCanonicalURL); c != "" {
 			recipesByCanonical[c] = rec
 		}
@@ -1144,7 +1280,7 @@ func loadExistingPrepareState(path string) (map[string]SeedRecipe, map[string]Sk
 			}
 		}
 	}
-	for _, nr := range parsed.SkippedNonRecipes {
+	for _, nr := range state.SkippedNonRecipes {
 		c := nr.CanonicalURL
 		if c == "" {
 			c = importer.CanonicalizeURL(nr.URL)
@@ -1153,7 +1289,7 @@ func loadExistingPrepareState(path string) (map[string]SeedRecipe, map[string]Sk
 			nonRecipesByCanonical[c] = nr
 		}
 	}
-	return recipesByCanonical, nonRecipesByCanonical, nil
+	return recipesByCanonical, nonRecipesByCanonical, state.OutputSHA256, nil
 }
 
 // RunLoad reads the rationalized JSON file, skips any Recipe whose canonical Source URL
@@ -1222,16 +1358,32 @@ func RunLoad(ctx context.Context, cfg LoadConfig) (*LoadResult, error) {
 
 		sources := normalizeSeedSources(rec.Sources)
 
-		alreadyExists, existingTitle, err := anySourceCanonicalExists(ctx, st, sources)
+		existing, err := findExistingSeedRecipe(ctx, st, title, sources)
 		if err != nil {
 			return result, err
 		}
-		if alreadyExists {
+		if existing != nil {
 			result.SkippedExisting++
-			logger.Info("skipping recipe with existing canonical source URL",
+			logger.Info("skipping existing seed recipe",
 				"title", title,
-				"existing_title", existingTitle,
+				"existing_id", existing.ID,
+				"existing_title", existing.Title,
 			)
+			if (existing.HeroImageKey == nil || strings.TrimSpace(*existing.HeroImageKey) == "") && mediaStore != nil {
+				if candidateImg := strings.TrimSpace(rec.CandidateImageURL); candidateImg != "" {
+					if err := attachSeedHeroImage(ctx, st, mediaStore, httpClient, existing.ID, candidateImg, logger); err != nil {
+						result.ImageFailures++
+						logger.Warn("seed hero image retry failed; keeping existing recipe without photo",
+							"recipe_id", existing.ID,
+							"title", existing.Title,
+							"image_url", candidateImg,
+							"error", err,
+						)
+					} else {
+						result.ImagesSaved++
+					}
+				}
+			}
 			continue
 		}
 
@@ -1265,7 +1417,7 @@ func RunLoad(ctx context.Context, cfg LoadConfig) (*LoadResult, error) {
 		}
 
 		if candidateImg := strings.TrimSpace(rec.CandidateImageURL); candidateImg != "" && mediaStore != nil {
-			if err := attachSeedHeroImage(ctx, st, mediaStore, httpClient, created.ID, candidateImg); err != nil {
+			if err := attachSeedHeroImage(ctx, st, mediaStore, httpClient, created.ID, candidateImg, logger); err != nil {
 				result.ImageFailures++
 				logger.Warn("seed hero image failed; keeping recipe without photo",
 					"recipe_id", created.ID,
@@ -1343,7 +1495,14 @@ func normalizeSeedSources(in []store.RecipeSourceInput) []store.RecipeSourceInpu
 	return out
 }
 
-func anySourceCanonicalExists(ctx context.Context, st *store.Store, sources []store.RecipeSourceInput) (bool, string, error) {
+type existingSeedRecipe struct {
+	ID           string
+	Title        string
+	HeroImageKey *string
+}
+
+func findExistingSeedRecipe(ctx context.Context, st *store.Store, title string, sources []store.RecipeSourceInput) (*existingSeedRecipe, error) {
+	hasCanonicalSource := false
 	for _, src := range sources {
 		canonical := importer.CanonicalizeURL(src.CanonicalURL)
 		if canonical == "" && src.URL != "" {
@@ -1352,27 +1511,81 @@ func anySourceCanonicalExists(ctx context.Context, st *store.Store, sources []st
 		if canonical == "" {
 			continue
 		}
-		var existingTitle string
+		hasCanonicalSource = true
+
+		var id, existingTitle string
+		var heroKey sql.NullString
 		err := st.DB().QueryRowContext(ctx, `
-			SELECT r.title
+			SELECT r.id, r.title, r.hero_image_key
 			FROM recipe_sources rs
 			JOIN recipes r ON r.id = rs.recipe_id
 			WHERE rs.canonical_url = ?
 			ORDER BY r.created_at DESC, r.id ASC
 			LIMIT 1
-		`, canonical).Scan(&existingTitle)
+		`, canonical).Scan(&id, &existingTitle, &heroKey)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
 		}
 		if err != nil {
-			return false, "", fmt.Errorf("check canonical source URL %q: %w", canonical, err)
+			return nil, fmt.Errorf("check canonical source URL %q: %w", canonical, err)
 		}
-		return true, existingTitle, nil
+		var heroPtr *string
+		if heroKey.Valid && strings.TrimSpace(heroKey.String) != "" {
+			val := heroKey.String
+			heroPtr = &val
+		}
+		return &existingSeedRecipe{
+			ID:           id,
+			Title:        existingTitle,
+			HeroImageKey: heroPtr,
+		}, nil
 	}
-	return false, "", nil
+
+	if hasCanonicalSource {
+		return nil, nil
+	}
+
+	normTitle := store.NormalizeRecipeTitle(title)
+	if normTitle == "" {
+		return nil, fmt.Errorf("seed recipe %q has no URL source and empty normalized title", title)
+	}
+
+	rows, err := st.DB().QueryContext(ctx, `
+		SELECT id, title, hero_image_key
+		FROM recipes
+		ORDER BY created_at DESC, id ASC
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("query existing recipes by normalized title: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var id, existingTitle string
+		var heroKey sql.NullString
+		if err := rows.Scan(&id, &existingTitle, &heroKey); err != nil {
+			return nil, fmt.Errorf("scan existing recipe for normalized title match: %w", err)
+		}
+		if store.NormalizeRecipeTitle(existingTitle) == normTitle {
+			var heroPtr *string
+			if heroKey.Valid && strings.TrimSpace(heroKey.String) != "" {
+				val := heroKey.String
+				heroPtr = &val
+			}
+			return &existingSeedRecipe{
+				ID:           id,
+				Title:        existingTitle,
+				HeroImageKey: heroPtr,
+			}, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate recipes for normalized title match: %w", err)
+	}
+	return nil, nil
 }
 
-func attachSeedHeroImage(ctx context.Context, st *store.Store, mediaStore media.Store, httpClient *http.Client, recipeID, imageURL string) error {
+func attachSeedHeroImage(ctx context.Context, st *store.Store, mediaStore media.Store, httpClient *http.Client, recipeID, imageURL string, logger *slog.Logger) error {
 	rawBytes, err := importer.FetchImage(ctx, httpClient, imageURL, media.MaxUploadBytes)
 	if err != nil {
 		return fmt.Errorf("fetch image: %w", err)
@@ -1386,7 +1599,13 @@ func attachSeedHeroImage(ctx context.Context, st *store.Store, mediaStore media.
 		return fmt.Errorf("store hero image: %w", err)
 	}
 	if _, err := st.SetRecipeHeroImage(ctx, recipeID, &key); err != nil {
-		_ = mediaStore.Delete(context.Background(), key)
+		if delErr := mediaStore.Delete(context.Background(), key); delErr != nil && logger != nil {
+			logger.Warn("failed to delete orphaned hero image after database failure",
+				"recipe_id", recipeID,
+				"image_key", key,
+				"error", delErr,
+			)
+		}
 		return fmt.Errorf("set recipe hero_image_key: %w", err)
 	}
 	return nil

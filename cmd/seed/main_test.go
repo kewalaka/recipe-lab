@@ -177,6 +177,9 @@ func TestSeedPrepareAndIdempotentLoadSeam(t *testing.T) {
 	heroPNGBytes := makeFixturePNG(t, 2000, 1200)
 
 	var beefFetchCount atomic.Int32
+	var wellingtonImageFetches atomic.Int32
+	var transientImageFetches atomic.Int32
+
 	var srv *httptest.Server
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -246,14 +249,20 @@ func TestSeedPrepareAndIdempotentLoadSeam(t *testing.T) {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			_, _ = io.WriteString(w, `<!doctype html><html><head><title>Crispy Duck Confit</title><meta property="og:image" content="http://cdn.example.com/images/corrupt-bytes.jpg"></head><body><h1>Crispy Duck Confit</h1><p>2 duck legs, 2 tbsp coarse salt.</p></body></html>`)
 
-		// Hero image endpoints (1 valid large PNG, 1 HTTP 404, 1 corrupt image payload)
+		// Hero image endpoints (1 valid large PNG, 1 transient HTTP 404 that succeeds on retry, 1 corrupt image payload)
 		case r.Host == "cdn.example.com" && r.URL.Path == "/images/wellington-hero.png":
+			wellingtonImageFetches.Add(1)
 			w.Header().Set("Content-Type", "image/png")
 			_, _ = w.Write(heroPNGBytes)
 
 		case r.Host == "cdn.example.com" && r.URL.Path == "/images/broken-404.jpg":
-			w.WriteHeader(http.StatusNotFound)
-			_, _ = io.WriteString(w, "image missing")
+			if transientImageFetches.Add(1) == 1 {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, "image missing")
+				return
+			}
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(heroPNGBytes)
 
 		case r.Host == "cdn.example.com" && r.URL.Path == "/images/corrupt-bytes.jpg":
 			w.Header().Set("Content-Type", "image/jpeg")
@@ -429,12 +438,13 @@ func TestSeedPrepareAndIdempotentLoadSeam(t *testing.T) {
 		}
 	}
 
-	// --- Step 1b: Re-run `prepare` against existing output to verify resumable idempotency ---
+	// --- Step 1b: Re-run `prepare` (including with a smaller `--limit`) to verify resumable idempotency & preservation ---
 	callsBeforeResume := ext.calls.Load()
 	resumed, err := RunPrepare(ctx, PrepareConfig{
 		InputCSV:    csvPath,
 		OutputJSON:  jsonPath,
 		ReportPath:  reportPath,
+		Limit:       2,
 		Concurrency: 2,
 		Importer:    imp,
 		Logger:      logger,
@@ -443,16 +453,16 @@ func TestSeedPrepareAndIdempotentLoadSeam(t *testing.T) {
 		t.Fatalf("resumed RunPrepare failed: %v", err)
 	}
 	callsAfterResume := ext.calls.Load()
-	// All 5 recipes and 1 non-recipe were already in prepared_recipes.json; the 1 unrecoverable URL returns 404 before AI extraction.
+	// All 5 recipes and 1 non-recipe were already in the state file; the 1 unrecoverable URL returns 404 before AI extraction.
 	if callsAfterResume != callsBeforeResume {
 		t.Fatalf("expected 0 new AI extractor calls on resumed prepare run, got %d (before=%d, after=%d)",
 			callsAfterResume-callsBeforeResume, callsBeforeResume, callsAfterResume)
 	}
 	if resumed.Stats.PreparedRecipes != 5 {
-		t.Fatalf("resumed PreparedRecipes = %d, want 5", resumed.Stats.PreparedRecipes)
+		t.Fatalf("resumed PreparedRecipes with --limit 2 = %d, want 5 (prior entries preserved)", resumed.Stats.PreparedRecipes)
 	}
 
-	// --- Step 2: Simulate offline rationalization (merge a variant onto Slow Cooker Lamb Tagine) ---
+	// --- Step 2: Simulate offline rationalization (merge a variant & add a book-only recipe with no URL source) ---
 	vQty1 := 1.0
 	vQty400 := 400.0
 	for i := range resumed.Recipes {
@@ -470,8 +480,32 @@ func TestSeedPrepareAndIdempotentLoadSeam(t *testing.T) {
 			}
 		}
 	}
+	resumed.Recipes = append(resumed.Recipes, SeedRecipe{
+		Title:        "Nana's Shortbread",
+		Description:  "Family recipe card with no URL source.",
+		Servings:     12,
+		ServingsUnit: "pieces",
+		Ingredients:  []store.Ingredient{{Item: "butter", Qty: &vQty400, Unit: "g"}},
+		Steps:        []store.Step{{Text: "Cream butter and bake until pale golden."}},
+		Tags:         []string{"bake", "dessert"},
+		Sources: []store.RecipeSourceInput{
+			{Kind: "person", Label: "Nana's handwritten recipe box"},
+		},
+	})
 	if err := writePreparedJSONAtomically(jsonPath, resumed); err != nil {
 		t.Fatalf("save rationalized JSON: %v", err)
+	}
+
+	// Verify re-running `prepare` without --force refuses to overwrite the hand-edited output file
+	if _, err := RunPrepare(ctx, PrepareConfig{
+		InputCSV:    csvPath,
+		OutputJSON:  jsonPath,
+		ReportPath:  reportPath,
+		Concurrency: 1,
+		Importer:    imp,
+		Logger:      logger,
+	}); err == nil || !strings.Contains(err.Error(), "--force") {
+		t.Fatalf("expected RunPrepare to refuse overwriting hand-edited output without --force, got %v", err)
 	}
 
 	// --- Step 3: Execute `load` TWICE against temporary SQLite DB and local media dir ---
@@ -502,16 +536,16 @@ func TestSeedPrepareAndIdempotentLoadSeam(t *testing.T) {
 		t.Fatalf("first RunLoad failed: %v", err)
 	}
 
-	if loadRes1.TotalInput != 5 {
-		t.Fatalf("loadRes1.TotalInput = %d, want 5", loadRes1.TotalInput)
+	if loadRes1.TotalInput != 6 {
+		t.Fatalf("loadRes1.TotalInput = %d, want 6", loadRes1.TotalInput)
 	}
-	if loadRes1.Inserted != 5 {
-		t.Fatalf("loadRes1.Inserted = %d, want 5", loadRes1.Inserted)
+	if loadRes1.Inserted != 6 {
+		t.Fatalf("loadRes1.Inserted = %d, want 6", loadRes1.Inserted)
 	}
 	if loadRes1.SkippedExisting != 0 {
 		t.Fatalf("loadRes1.SkippedExisting = %d, want 0", loadRes1.SkippedExisting)
 	}
-	// 1 valid hero image (Wellington) succeeded; 2 broken hero images (Dauphinoise 404, Duck Confit corrupt bytes) failed non-blockingly
+	// 1 valid hero image (Wellington) succeeded; 2 broken hero images (Dauphinoise transient 404, Duck Confit corrupt bytes) failed non-blockingly
 	if loadRes1.ImagesSaved != 1 {
 		t.Fatalf("loadRes1.ImagesSaved = %d, want 1", loadRes1.ImagesSaved)
 	}
@@ -524,8 +558,8 @@ func TestSeedPrepareAndIdempotentLoadSeam(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListRecipes after first load: %v", err)
 	}
-	if len(allRecipes) != 5 {
-		t.Fatalf("len(allRecipes) = %d, want 5", len(allRecipes))
+	if len(allRecipes) != 6 {
+		t.Fatalf("len(allRecipes) = %d, want 6", len(allRecipes))
 	}
 
 	byTitle := make(map[string]*store.Recipe, len(allRecipes))
@@ -634,20 +668,31 @@ func TestSeedPrepareAndIdempotentLoadSeam(t *testing.T) {
 	if loadRes2.Inserted != 0 {
 		t.Fatalf("second RunLoad Inserted = %d, want 0 (idempotent)", loadRes2.Inserted)
 	}
-	if loadRes2.SkippedExisting != 5 {
-		t.Fatalf("second RunLoad SkippedExisting = %d, want 5", loadRes2.SkippedExisting)
+	if loadRes2.SkippedExisting != 6 {
+		t.Fatalf("second RunLoad SkippedExisting = %d, want 6 (including retired and non-URL person-sourced recipe)", loadRes2.SkippedExisting)
 	}
-	if loadRes2.ImagesSaved != 0 || loadRes2.ImageFailures != 0 {
-		t.Fatalf("second RunLoad should not re-fetch images for skipped recipes; got saved=%d failures=%d",
+	// Wellington already had hero_image_key set (not re-fetched); Dauphinoise had hero_image_key NULL and self-healed on retry; Duck Confit had hero_image_key NULL and failed non-blockingly
+	if wellingtonImageFetches.Load() != 1 {
+		t.Fatalf("expected Wellington hero image to be fetched only once across both load runs, got %d", wellingtonImageFetches.Load())
+	}
+	if loadRes2.ImagesSaved != 1 || loadRes2.ImageFailures != 1 {
+		t.Fatalf("second RunLoad should retry only missing hero images (1 saved, 1 failed); got saved=%d failures=%d",
 			loadRes2.ImagesSaved, loadRes2.ImageFailures)
+	}
+	reloadedDauphinoise, err := st.GetRecipe(ctx, dauphinoise.ID)
+	if err != nil {
+		t.Fatalf("GetRecipe(Potato Dauphinoise) after second load: %v", err)
+	}
+	if reloadedDauphinoise.HeroImageKey == nil || *reloadedDauphinoise.HeroImageKey == "" {
+		t.Fatalf("expected Potato Dauphinoise missing hero_image_key to self-heal on second RunLoad")
 	}
 
 	allRecipesAfterSecondRun, err := st.ListRecipes(ctx, store.ListRecipesFilter{})
 	if err != nil {
 		t.Fatalf("ListRecipes after second load: %v", err)
 	}
-	if len(allRecipesAfterSecondRun) != 4 {
-		t.Fatalf("len(allRecipesAfterSecondRun) = %d, want 4 active recipes (1 retired, zero duplicates)", len(allRecipesAfterSecondRun))
+	if len(allRecipesAfterSecondRun) != 5 {
+		t.Fatalf("len(allRecipesAfterSecondRun) = %d, want 5 active recipes (1 retired, zero duplicates)", len(allRecipesAfterSecondRun))
 	}
 	retiredRecipesAfterSecondRun, err := st.ListRecipes(ctx, store.ListRecipesFilter{Status: "retired"})
 	if err != nil {
@@ -658,59 +703,202 @@ func TestSeedPrepareAndIdempotentLoadSeam(t *testing.T) {
 	}
 }
 
-type failingExtractor struct {
-	err error
+type flakyExtractor struct {
+	failSubstring string
+	failEnabled   atomic.Bool
+	calls         atomic.Int32
 }
 
-func (f *failingExtractor) ExtractWithModel(_ context.Context, _ string, _ importer.ExtractionInput) (importer.ExtractionResult, error) {
-	return importer.ExtractionResult{}, f.err
+func (f *flakyExtractor) ExtractWithModel(_ context.Context, _ string, input importer.ExtractionInput) (importer.ExtractionResult, error) {
+	f.calls.Add(1)
+	if f.failEnabled.Load() && strings.Contains(strings.ToLower(input.SourceURL), f.failSubstring) {
+		return importer.ExtractionResult{}, fmt.Errorf("foundry HTTP 400 Prompt Shields content filter triggered")
+	}
+	qty := 1.0
+	return importer.ExtractionResult{
+		Title:        input.PageTitle,
+		Servings:     4,
+		ServingsUnit: "servings",
+		Ingredients:  []store.Ingredient{{Item: "flour", Qty: &qty, Unit: "cup"}},
+		Steps:        []store.Step{{Text: "Mix and bake."}},
+		Tags:         []string{"bake"},
+	}, nil
 }
 
-func (f *failingExtractor) Extract(ctx context.Context, input importer.ExtractionInput) (importer.ExtractionResult, error) {
+func (f *flakyExtractor) Extract(ctx context.Context, input importer.ExtractionInput) (importer.ExtractionResult, error) {
 	return f.ExtractWithModel(ctx, importer.DefaultFastModel, input)
 }
 
-func (f *failingExtractor) EditExperimentWithModel(_ context.Context, _ string, _ importer.ExperimentEditInput) (importer.ExperimentEditResult, error) {
-	return importer.ExperimentEditResult{}, f.err
+func (f *flakyExtractor) EditExperimentWithModel(_ context.Context, _ string, _ importer.ExperimentEditInput) (importer.ExperimentEditResult, error) {
+	return importer.ExperimentEditResult{}, nil
 }
 
-func TestRunPrepareExtractorErrorPropagates(t *testing.T) {
+func TestRunPreparePerURLExtractorFailureAndRetry(t *testing.T) {
 	var waybackHits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Host == "archive.example.com" {
 			waybackHits.Add(1)
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = io.WriteString(w, `<!doctype html><html><head><title>Healthy Recipe</title></head><body><p>1kg beef</p></body></html>`)
+		if r.URL.Path == "/flaky" {
+			_, _ = io.WriteString(w, `<!doctype html><html><head><title>Flaky Souffle</title></head><body><p>1 cup flour</p></body></html>`)
+			return
+		}
+		_, _ = io.WriteString(w, `<!doctype html><html><head><title>Steady Scones</title></head><body><p>1 cup flour</p></body></html>`)
 	}))
 	defer srv.Close()
 
 	httpClient := newSeedFixtureClient(t, srv)
+	ext := &flakyExtractor{failSubstring: "/flaky"}
+	ext.failEnabled.Store(true)
 	imp := importer.New(importer.ImporterOptions{
 		HTTPClient:     httpClient,
-		Extractor:      &failingExtractor{err: fmt.Errorf("foundry HTTP 429 rate limit exceeded")},
+		Extractor:      ext,
 		WaybackBaseURL: "http://archive.example.com",
 	})
 
 	tmpDir := t.TempDir()
 	csvPath := filepath.Join(tmpDir, "bookmarks.csv")
-	if err := os.WriteFile(csvPath, []byte("group_key,title,url,description\nbeef,Healthy Recipe,http://recipes.example.com/healthy,\n"), 0o644); err != nil {
+	jsonPath := filepath.Join(tmpDir, "out.json")
+	reportPath := filepath.Join(tmpDir, "report.md")
+	csvContent := "group_key,title,url,description\nbake,Flaky Souffle,http://recipes.example.com/flaky,\nbake,Steady Scones,http://recipes.example.com/steady,\n"
+	if err := os.WriteFile(csvPath, []byte(csvContent), 0o644); err != nil {
+		t.Fatalf("write csv: %v", err)
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	// First run: /flaky fails extraction, /steady succeeds; entire run does NOT abort
+	res1, err := RunPrepare(context.Background(), PrepareConfig{
+		InputCSV:    csvPath,
+		OutputJSON:  jsonPath,
+		ReportPath:  reportPath,
+		Concurrency: 1,
+		Importer:    imp,
+		Logger:      logger,
+	})
+	if err != nil {
+		t.Fatalf("first RunPrepare unexpectedly aborted: %v", err)
+	}
+	if res1.Stats.PreparedRecipes != 1 || res1.Stats.ExtractionFailures != 1 {
+		t.Fatalf("expected 1 prepared recipe and 1 extraction failure, got stats=%+v", res1.Stats)
+	}
+	if len(res1.ExtractionFailures) != 1 || !strings.Contains(res1.ExtractionFailures[0].Reason, "Prompt Shields") {
+		t.Fatalf("unexpected extraction failures: %+v", res1.ExtractionFailures)
+	}
+	if waybackHits.Load() != 0 {
+		t.Fatalf("expected 0 Wayback requests on extractor error, got %d", waybackHits.Load())
+	}
+
+	// Second run: /steady is resumed from state file without calling extractor; /flaky is retried and succeeds
+	ext.failEnabled.Store(false)
+	callsBeforeRetry := ext.calls.Load()
+	res2, err := RunPrepare(context.Background(), PrepareConfig{
+		InputCSV:    csvPath,
+		OutputJSON:  jsonPath,
+		ReportPath:  reportPath,
+		Concurrency: 1,
+		Importer:    imp,
+		Logger:      logger,
+	})
+	if err != nil {
+		t.Fatalf("second RunPrepare failed: %v", err)
+	}
+	if res2.Stats.PreparedRecipes != 2 || res2.Stats.ExtractionFailures != 0 {
+		t.Fatalf("expected 2 prepared recipes and 0 extraction failures on retry, got stats=%+v", res2.Stats)
+	}
+	// Only /flaky should have been extracted on the second run (1 fast-model call)
+	if got := ext.calls.Load() - callsBeforeRetry; got != 1 {
+		t.Fatalf("expected 1 extractor call on retry run (/steady cached, /flaky retried), got %d", got)
+	}
+}
+
+func TestRunPrepareCheckpointWriteFailureFailsFast(t *testing.T) {
+	tmpDir := t.TempDir()
+	statePath := filepath.Join(tmpDir, "out.json.state.json")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		// Create a directory at statePath right before extraction finishes so atomic rename in checkpoint fails
+		_ = os.MkdirAll(statePath, 0o755)
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = io.WriteString(w, `<!doctype html><html><head><title>Test Recipe</title></head><body><p>1 cup flour</p></body></html>`)
+	}))
+	defer srv.Close()
+
+	httpClient := newSeedFixtureClient(t, srv)
+	imp := importer.New(importer.ImporterOptions{
+		HTTPClient: httpClient,
+		Extractor:  &fixtureExtractor{},
+	})
+
+	csvPath := filepath.Join(tmpDir, "bookmarks.csv")
+	if err := os.WriteFile(csvPath, []byte("group_key,title,url,description\nbake,Test,http://recipes.example.com/test,\n"), 0o644); err != nil {
 		t.Fatalf("write csv: %v", err)
 	}
 
 	_, err := RunPrepare(context.Background(), PrepareConfig{
 		InputCSV:    csvPath,
 		OutputJSON:  filepath.Join(tmpDir, "out.json"),
-		ReportPath:  filepath.Join(tmpDir, "report.md"),
+		StateJSON:   statePath,
 		Concurrency: 1,
 		Importer:    imp,
 		Logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
-	if err == nil || !strings.Contains(err.Error(), "foundry HTTP 429 rate limit exceeded") {
-		t.Fatalf("expected RunPrepare to fail with extractor error, got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "checkpoint prepare state") {
+		t.Fatalf("expected RunPrepare to fail fast on checkpoint write error, got %v", err)
 	}
-	if waybackHits.Load() != 0 {
-		t.Fatalf("expected 0 Wayback requests on extractor error, got %d", waybackHits.Load())
+}
+
+type failingDeleteMediaStore struct {
+	media.Store
+	deleteErr error
+}
+
+func (m *failingDeleteMediaStore) Delete(_ context.Context, _ string) error {
+	return m.deleteErr
+}
+
+func TestAttachSeedHeroImageLogsDeleteFailure(t *testing.T) {
+	tmpDir := t.TempDir()
+	heroPNG := makeFixturePNG(t, 800, 600)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(heroPNG)
+	}))
+	defer srv.Close()
+
+	st, err := store.Open(filepath.Join(tmpDir, "test.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	localMedia, err := media.NewLocalStore(filepath.Join(tmpDir, "images"))
+	if err != nil {
+		t.Fatalf("new local media store: %v", err)
+	}
+	wrappedMedia := &failingDeleteMediaStore{
+		Store:     localMedia,
+		deleteErr: fmt.Errorf("simulated blob delete failure"),
+	}
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+
+	err = attachSeedHeroImage(
+		context.Background(),
+		st,
+		wrappedMedia,
+		newSeedFixtureClient(t, srv),
+		"non-existent-recipe-id",
+		"http://cdn.example.com/hero.png",
+		logger,
+	)
+	if err == nil {
+		t.Fatalf("expected attachSeedHeroImage to fail for non-existent recipe ID")
+	}
+	if !strings.Contains(logBuf.String(), "simulated blob delete failure") {
+		t.Fatalf("expected delete error to be logged, got logs: %q", logBuf.String())
 	}
 }
 
