@@ -65,10 +65,23 @@ var otlpTracesEndpoint = '${otlpDce.properties.logsIngestion.endpoint}/datacolle
 var otlpLogsEndpoint = '${otlpDce.properties.logsIngestion.endpoint}/datacollectionRules/${otlpDcr.properties.immutableId}/streams/Microsoft-OTLP-Logs/otlp/v1/logs'
 var aiGatewayOpenAiEndpoint = 'https://${aiGateway.properties.frontend.defaultHostname}/default/models/openai/v1/'
 
-// Conservative rate/token/cost guardrails so monthly usage stays safely inside the 10,000 free requests/month tier.
+// Conservative workspace-scoped rate/token/cost guardrails so aggregate monthly usage across both models
+// and all callers stays safely inside the 10,000 free requests/month tier:
+// - requestRateLimit supports minute/hour/day periods; 250 requests/day with scope='workspace' and counterKey=[]
+//   caps aggregate workspace traffic across all models and callers to <= 7,750 requests per 31-day month.
+// - Per-identity 20 requests/minute burst protection prevents short-term spikes.
+// - Workspace-wide 200,000 tokens/day and $5/month caps enforce token and spend ceilings.
 var aiGatewayGuardrailPolicies = [
   {
     type: 'requestRateLimit'
+    scope: 'workspace'
+    count: 250
+    period: 'day'
+    counterKey: []
+  }
+  {
+    type: 'requestRateLimit'
+    scope: 'workspace'
     count: 20
     period: 'minute'
     counterKey: [
@@ -77,19 +90,18 @@ var aiGatewayGuardrailPolicies = [
   }
   {
     type: 'tokenLimit'
+    scope: 'workspace'
     count: 200000
     period: 'day'
-    counterKey: [
-      'identity'
-    ]
+    counterKey: []
   }
   {
+    id: 'workspace-monthly-cost-cap'
     type: 'costLimit'
+    scope: 'workspace'
     amount: 5
     period: 'month'
-    counterKey: [
-      'identity'
-    ]
+    counterKey: []
   }
 ]
 
@@ -389,6 +401,9 @@ resource otlpDcrRoleAssignmentOperator 'Microsoft.Authorization/roleAssignments@
 resource aiGateway 'Microsoft.ApiManagement/aigateways@2026-11-01' = {
   name: aiGatewayName
   location: location
+  dependsOn: [
+    managedIdentity
+  ]
   identity: {
     type: 'UserAssigned'
     userAssignedIdentities: {

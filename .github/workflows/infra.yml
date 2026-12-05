@@ -93,12 +93,13 @@ jobs:
               --show-values \
               -o json 2>"$SECRET_ERR_FILE"); then
               printf '%s' "$RAW_SECRETS" | python3 -c '
-import json, sys
-for item in json.loads(sys.stdin.read() or "[]"):
-    val = item.get("value") or ""
-    if val:
-        print(f"::add-mask::{val}")
-'
+          import json, sys
+          for item in json.loads(sys.stdin.read() or "[]"):
+              val = item.get("value") or ""
+              if val:
+                  escaped = val.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+                  print(f"::add-mask::{escaped}")
+          '
               EXISTING_RUNTIME_SECRETS=$(printf '%s' "$RAW_SECRETS" | python3 -c 'import json,sys; items=json.loads(sys.stdin.read() or "[]"); print(json.dumps([{"name":i["name"],"value":i["value"]} for i in items if i.get("name") and i.get("value") is not None], separators=(",",":")))')
             elif grep -q "(AuthorizationFailed)" "$SECRET_ERR_FILE"; then
               EXISTING_RUNTIME_SECRETS=$(az containerapp show \
@@ -174,12 +175,13 @@ for item in json.loads(sys.stdin.read() or "[]"):
               --show-values \
               -o json)
             printf '%s' "$RAW_SECRETS" | python3 -c '
-import json, sys
-for item in json.loads(sys.stdin.read() or "[]"):
-    val = item.get("value") or ""
-    if val:
-        print(f"::add-mask::{val}")
-'
+          import json, sys
+          for item in json.loads(sys.stdin.read() or "[]"):
+              val = item.get("value") or ""
+              if val:
+                  escaped = val.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+                  print(f"::add-mask::{escaped}")
+          '
             EXISTING_RUNTIME_SECRETS=$(printf '%s' "$RAW_SECRETS" | python3 -c 'import json,sys; items=json.loads(sys.stdin.read() or "[]"); print(json.dumps([{"name":i["name"],"value":i["value"]} for i in items if i.get("name") and i.get("value") is not None], separators=(",",":")))')
             if [[ -n "$EXISTING_RUNTIME_SECRETS" && "$EXISTING_RUNTIME_SECRETS" != "[]" ]]; then
               echo "RUNTIME_SECRETS_JSON=${EXISTING_RUNTIME_SECRETS}" >> "$GITHUB_ENV"
