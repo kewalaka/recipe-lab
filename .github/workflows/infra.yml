@@ -1,0 +1,125 @@
+name: Infra
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'infra/**'
+      - '.github/workflows/infra.yml'
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths:
+      - 'infra/**'
+      - '.github/workflows/infra.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: infra-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  id-token: write
+  contents: read
+  pull-requests: write
+
+jobs:
+  infra:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build Bicep template and parameters
+        run: |
+          az bicep build --file infra/main.bicep
+          az bicep build-params --file infra/main.bicepparam
+
+      - name: Log in to Azure (OIDC)
+        id: azure_login
+        if: vars.AZURE_RESOURCE_GROUP != '' && secrets.AZURE_CLIENT_ID != ''
+        continue-on-error: ${{ github.event_name == 'pull_request' }}
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Resolve existing container image and RBAC permissions
+        id: preflight
+        if: steps.azure_login.outcome == 'success'
+        env:
+          ACA_APP_NAME: ${{ vars.ACA_APP_NAME || 'ca-recipelab' }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+        run: |
+          EXISTING_IMAGE=$(az containerapp show \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --name "$ACA_APP_NAME" \
+            --query "properties.template.containers[0].image" \
+            -o tsv 2>/dev/null || true)
+          if [[ -n "$EXISTING_IMAGE" ]]; then
+            echo "CONTAINER_IMAGE=${EXISTING_IMAGE}" >> "$GITHUB_ENV"
+          fi
+
+          RG_SCOPE="/subscriptions/${AZURE_SUBSCRIPTION_ID}/resourceGroups/${AZURE_RESOURCE_GROUP}"
+          RBAC_ROLES=$(az role assignment list \
+            --assignee "$AZURE_CLIENT_ID" \
+            --scope "$RG_SCOPE" \
+            --include-inherited \
+            --query "[?roleDefinitionName=='Owner' || roleDefinitionName=='User Access Administrator' || roleDefinitionName=='Role Based Access Control Administrator'].roleDefinitionName" \
+            -o tsv 2>/dev/null || true)
+          if [[ -z "$RBAC_ROLES" ]]; then
+            echo "::notice::OIDC identity lacks roleAssignments/write on ${AZURE_RESOURCE_GROUP}; setting ASSIGN_RBAC=false (existing role assignments remain intact via detachAll). Run './scripts/setup-production.sh --only 3' to grant Role Based Access Control Administrator."
+            echo "ASSIGN_RBAC=false" >> "$GITHUB_ENV"
+          fi
+
+      - name: Preview infrastructure changes (what-if)
+        if: steps.azure_login.outcome == 'success'
+        env:
+          AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+        run: |
+          az deployment group what-if \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --template-file infra/main.bicep \
+            --parameters infra/main.bicepparam
+
+      - name: Deploy Azure Deployment Stack
+        if: github.event_name != 'pull_request' && steps.azure_login.outcome == 'success'
+        env:
+          ACA_APP_NAME: ${{ vars.ACA_APP_NAME || 'ca-recipelab' }}
+          AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+        run: |
+          set +x
+          RUNTIME_ENV_ARGS=()
+          while IFS=$'\t' read -r name sref val; do
+            [[ -z "$name" ]] && continue
+            if [[ -n "$sref" && "$sref" != "-" && "$sref" != "None" ]]; then
+              RUNTIME_ENV_ARGS+=("${name}=secretref:${sref}")
+            elif [[ -n "$val" && "$val" != "-" && "$val" != "None" ]]; then
+              RUNTIME_ENV_ARGS+=("${name}=${val}")
+            fi
+          done < <(
+            az containerapp show \
+              --resource-group "$AZURE_RESOURCE_GROUP" \
+              --name "$ACA_APP_NAME" \
+              --query "properties.template.containers[0].env[?name=='ORIGIN_VERIFY_SECRET' || name=='SESSION_SECRET' || name=='GOOGLE_CLIENT_ID' || name=='GOOGLE_CLIENT_SECRET' || name=='AGENT_API_TOKEN' || name=='ALLOWED_EMAILS' || name=='AGENT_USER_EMAIL'].[name, secretRef || '-', value || '-']" \
+              -o tsv 2>/dev/null || true
+          )
+
+          az stack group create \
+            --name stack-recipelab \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --template-file infra/main.bicep \
+            --parameters infra/main.bicepparam \
+            --action-on-unmanage detachAll \
+            --deny-settings-mode none \
+            --yes
+
+          if (( ${#RUNTIME_ENV_ARGS[@]} > 0 )); then
+            echo "Re-binding ${#RUNTIME_ENV_ARGS[@]} runtime environment variable(s) on ${ACA_APP_NAME}..."
+            az containerapp update \
+              --resource-group "$AZURE_RESOURCE_GROUP" \
+              --name "$ACA_APP_NAME" \
+              --set-env-vars "${RUNTIME_ENV_ARGS[@]}" \
+              -o none
+          fi

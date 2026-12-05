@@ -16,9 +16,14 @@ param smartModelVersion string = ''
 @description('Capacity (in thousands of tokens per minute) for each AI Foundry model deployment.')
 param modelCapacity int = 10
 
+@description('Whether to deploy RBAC role assignments for the Managed Identity (requires Role Based Access Control Administrator or Owner on the resource group).')
+param assignRbac bool = true
+
 var uniqueSuffix = uniqueString(resourceGroup().id)
 var identityName = 'id-${namePrefix}'
 var storageAccountName = toLower(take('st${namePrefix}${uniqueSuffix}', 24))
+var litestreamContainerName = 'litestream'
+var heroImagesContainerName = 'hero-images'
 var foundryName = toLower(take('aif-${namePrefix}-${uniqueSuffix}', 32))
 var environmentName = 'cae-${namePrefix}'
 var containerAppName = 'ca-${namePrefix}'
@@ -32,127 +37,123 @@ var cognitiveServicesOpenAIUserRoleId = subscriptionResourceId(
   '5e0bd9bd-7b93-4f28-af87-19fc36ad61bd'
 )
 
-resource managedIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
-  name: identityName
-  location: location
+var managedIdentityResourceId = resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', identityName)
+var storageAccountResourceId = resourceId('Microsoft.Storage/storageAccounts', storageAccountName)
+var foundryResourceId = resourceId('Microsoft.CognitiveServices/accounts', foundryName)
+
+module managedIdentity 'br/public:avm/res/managed-identity/user-assigned-identity:0.6.0' = {
+  name: 'avm-${identityName}'
+  params: {
+    name: identityName
+    location: location
+  }
 }
 
-resource storageAccount 'Microsoft.Storage/storageAccounts@2023-05-01' = {
-  name: storageAccountName
-  location: location
-  sku: {
-    name: 'Standard_LRS'
-  }
-  kind: 'StorageV2'
-  properties: {
+module storageAccount 'br/public:avm/res/storage/storage-account:0.33.2' = {
+  name: 'avm-${storageAccountName}'
+  params: {
+    name: storageAccountName
+    location: location
+    skuName: 'Standard_LRS'
+    kind: 'StorageV2'
     accessTier: 'Hot'
     allowBlobPublicAccess: false
     minimumTlsVersion: 'TLS1_2'
     supportsHttpsTrafficOnly: true
-  }
-}
-
-resource blobServices 'Microsoft.Storage/storageAccounts/blobServices@2023-05-01' = {
-  parent: storageAccount
-  name: 'default'
-  properties: {
-    isVersioningEnabled: true
-    deleteRetentionPolicy: {
-      enabled: true
-      days: 14
+    requireInfrastructureEncryption: false
+    publicNetworkAccess: 'Enabled'
+    networkAcls: {
+      bypass: 'AzureServices'
+      defaultAction: 'Allow'
     }
+    blobServices: {
+      isVersioningEnabled: true
+      deleteRetentionPolicyEnabled: true
+      deleteRetentionPolicyDays: 14
+      containerDeleteRetentionPolicyEnabled: false
+      containers: [
+        {
+          name: litestreamContainerName
+          publicAccess: 'None'
+        }
+        {
+          name: heroImagesContainerName
+          publicAccess: 'None'
+        }
+      ]
+    }
+    roleAssignments: assignRbac
+      ? [
+          {
+            name: guid(storageAccountResourceId, managedIdentityResourceId, storageBlobDataContributorRoleId)
+            roleDefinitionIdOrName: 'Storage Blob Data Contributor'
+            principalId: managedIdentity.outputs.principalId
+            principalType: 'ServicePrincipal'
+          }
+        ]
+      : []
   }
 }
 
-resource litestreamContainer 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = {
-  parent: blobServices
-  name: 'litestream'
-  properties: {
-    publicAccess: 'None'
-  }
-}
-
-resource heroImagesContainer 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = {
-  parent: blobServices
-  name: 'hero-images'
-  properties: {
-    publicAccess: 'None'
-  }
-}
-
-resource storageRoleAssignment 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(storageAccount.id, managedIdentity.id, storageBlobDataContributorRoleId)
-  scope: storageAccount
-  properties: {
-    roleDefinitionId: storageBlobDataContributorRoleId
-    principalId: managedIdentity.properties.principalId
-    principalType: 'ServicePrincipal'
-  }
-}
-
-resource foundry 'Microsoft.CognitiveServices/accounts@2024-10-01' = {
-  name: foundryName
-  location: location
-  kind: 'AIServices'
-  sku: {
-    name: 'S0'
-  }
-  properties: {
+module foundry 'br/public:avm/res/cognitive-services/account:0.19.3' = {
+  name: 'avm-${foundryName}'
+  params: {
+    name: foundryName
+    location: location
+    kind: 'AIServices'
+    sku: 'S0'
     customSubDomainName: foundryName
     publicNetworkAccess: 'Enabled'
-  }
-}
-
-resource fastModelDeployment 'Microsoft.CognitiveServices/accounts/deployments@2024-10-01' = {
-  parent: foundry
-  name: 'gpt-5.4-nano'
-  sku: {
-    name: 'GlobalStandard'
-    capacity: modelCapacity
-  }
-  properties: {
-    model: union(
+    restrictOutboundNetworkAccess: false
+    disableLocalAuth: false
+    deployments: [
       {
-        format: 'OpenAI'
         name: 'gpt-5.4-nano'
-      },
-      empty(fastModelVersion) ? {} : { version: fastModelVersion }
-    )
-  }
-}
-
-resource smartModelDeployment 'Microsoft.CognitiveServices/accounts/deployments@2024-10-01' = {
-  parent: foundry
-  name: 'gpt-5.4-mini'
-  sku: {
-    name: 'GlobalStandard'
-    capacity: modelCapacity
-  }
-  properties: {
-    model: union(
+        sku: {
+          name: 'GlobalStandard'
+          capacity: modelCapacity
+        }
+        model: union(
+          {
+            format: 'OpenAI'
+            name: 'gpt-5.4-nano'
+          },
+          empty(fastModelVersion) ? {} : { version: fastModelVersion }
+        )
+      }
       {
-        format: 'OpenAI'
         name: 'gpt-5.4-mini'
-      },
-      empty(smartModelVersion) ? {} : { version: smartModelVersion }
-    )
+        sku: {
+          name: 'GlobalStandard'
+          capacity: modelCapacity
+        }
+        model: union(
+          {
+            format: 'OpenAI'
+            name: 'gpt-5.4-mini'
+          },
+          empty(smartModelVersion) ? {} : { version: smartModelVersion }
+        )
+      }
+    ]
+    roleAssignments: assignRbac
+      ? [
+          {
+            name: guid(foundryResourceId, managedIdentityResourceId, cognitiveServicesOpenAIUserRoleId)
+            roleDefinitionIdOrName: 'Cognitive Services OpenAI User'
+            principalId: managedIdentity.outputs.principalId
+            principalType: 'ServicePrincipal'
+          }
+        ]
+      : []
   }
-  dependsOn: [
-    fastModelDeployment
-  ]
 }
 
-resource foundryRoleAssignment 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(foundry.id, managedIdentity.id, cognitiveServicesOpenAIUserRoleId)
-  scope: foundry
-  properties: {
-    roleDefinitionId: cognitiveServicesOpenAIUserRoleId
-    principalId: managedIdentity.properties.principalId
-    principalType: 'ServicePrincipal'
-  }
-}
-
-// ACA Express environment for fast scale-from-zero cold starts.
+// Native Bicep resources retained for ACA Express (#47):
+// - avm/res/app/managed-environment (0.17.x) targets @2026-01-01, lacks `environmentMode: 'Express'` (@2026-07-01),
+//   and unconditionally sets standard-environment properties (`zoneRedundant`, `peerTrafficEncryption`, `workloadProfiles`).
+// - avm/res/app/container-app (0.23.1) targets @2026-01-01 and unconditionally sets `template.terminationGracePeriodSeconds`,
+//   which ACA Express rejects with `ExpressTerminationGracePeriodNotSupported` (#37).
 resource environment 'Microsoft.App/managedEnvironments@2026-07-01' = {
   name: environmentName
   location: location
@@ -173,7 +174,7 @@ resource containerApp 'Microsoft.App/containerApps@2026-07-01' = {
   identity: {
     type: 'UserAssigned'
     userAssignedIdentities: {
-      '${managedIdentity.id}': {}
+      '${managedIdentityResourceId}': {}
     }
   }
   properties: {
@@ -200,11 +201,11 @@ resource containerApp 'Microsoft.App/containerApps@2026-07-01' = {
             { name: 'PORT', value: '8080' }
             { name: 'PUBLIC_BASE_URL', value: 'https://recipelab.eat' }
             { name: 'DB_PATH', value: '/data/recipelab.db' }
-            { name: 'AZURE_CLIENT_ID', value: managedIdentity.properties.clientId }
-            { name: 'AZURE_STORAGE_ACCOUNT', value: storageAccount.name }
-            { name: 'AZURE_LITESTREAM_CONTAINER', value: litestreamContainer.name }
-            { name: 'AZURE_IMAGES_CONTAINER', value: heroImagesContainer.name }
-            { name: 'AZURE_OPENAI_ENDPOINT', value: 'https://${foundryName}.openai.azure.com/openai/v1/' }
+            { name: 'AZURE_CLIENT_ID', value: managedIdentity.outputs.clientId }
+            { name: 'AZURE_STORAGE_ACCOUNT', value: storageAccount.outputs.name }
+            { name: 'AZURE_LITESTREAM_CONTAINER', value: litestreamContainerName }
+            { name: 'AZURE_IMAGES_CONTAINER', value: heroImagesContainerName }
+            { name: 'AZURE_OPENAI_ENDPOINT', value: 'https://${foundry.outputs.name}.openai.azure.com/openai/v1/' }
             { name: 'AZURE_OPENAI_MODEL_FAST', value: 'gpt-5.4-nano' }
             { name: 'AZURE_OPENAI_MODEL_SMART', value: 'gpt-5.4-mini' }
           ]
@@ -216,16 +217,12 @@ resource containerApp 'Microsoft.App/containerApps@2026-07-01' = {
       }
     }
   }
-  dependsOn: [
-    storageRoleAssignment
-    foundryRoleAssignment
-  ]
 }
 
 output acaAppName string = containerApp.name
 output acaOrigin string = 'https://${containerApp.properties.configuration.ingress.fqdn}'
-output managedIdentityClientId string = managedIdentity.properties.clientId
-output storageAccountName string = storageAccount.name
-output litestreamContainerName string = litestreamContainer.name
-output heroImagesContainerName string = heroImagesContainer.name
-output foundryEndpoint string = 'https://${foundryName}.openai.azure.com/openai/v1/'
+output managedIdentityClientId string = managedIdentity.outputs.clientId
+output storageAccountName string = storageAccount.outputs.name
+output litestreamContainerName string = litestreamContainerName
+output heroImagesContainerName string = heroImagesContainerName
+output foundryEndpoint string = 'https://${foundry.outputs.name}.openai.azure.com/openai/v1/'
