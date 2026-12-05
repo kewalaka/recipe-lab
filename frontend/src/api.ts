@@ -316,6 +316,15 @@ export interface PatchSettingsPayload {
   timezone?: string;
 }
 
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
 async function parseError(res: Response): Promise<string> {
   try {
     const body = (await res.json()) as { error?: string };
@@ -329,7 +338,7 @@ async function parseError(res: Response): Promise<string> {
 async function request(input: string, init?: RequestInit): Promise<Response> {
   const res = await fetch(input, init);
   if (!res.ok) {
-    throw new Error(await parseError(res));
+    throw new ApiError(await parseError(res), res.status);
   }
   return res;
 }
@@ -669,6 +678,26 @@ export async function logout(): Promise<void> {
   if (!res.ok) {
     throw new Error(await parseError(res));
   }
+}
+
+export interface PreviewRequestPayload {
+  name: string;
+  email: string;
+  referral_code?: string;
+  website?: string;
+}
+
+export async function submitPreviewRequest(
+  payload: PreviewRequestPayload
+): Promise<{ id?: string; status: string }> {
+  return requestJSON<{ id?: string; status: string }>('/api/preview-requests', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'fetch',
+    },
+    body: JSON.stringify(payload),
+  });
 }
 
 export async function importRecipe(payload: ImportRequest): Promise<ImportResponse> {

@@ -18,6 +18,7 @@ import {
   Recipe,
 } from './api';
 import { CookModeView } from './components/CookModeView';
+import { LandingView } from './components/LandingView';
 import { LibraryView } from './components/LibraryView';
 import { LabView } from './components/LabView';
 import { MealsAndIdeasView } from './components/MealsAndIdeasView';
@@ -66,25 +67,32 @@ export function App() {
 
   const [instanceSettings, setInstanceSettings] = useState<InstanceSettings | null>(null);
   const [currentMember, setCurrentMember] = useState<HouseholdMember | null>(null);
-  const [signedOut, setSignedOut] = useState(false);
+  const [authState, setAuthState] = useState<
+    'checking' | 'authenticated' | 'unauthenticated' | 'signed_out'
+  >('checking');
 
   useEffect(() => {
     let cancelled = false;
-    getSettings()
-      .then((loaded) => {
-        if (!cancelled) setInstanceSettings(loaded);
-      })
-      .catch(() => {
-        // Non-fatal: header falls back to default title.
-      });
     getMe()
       .then((loaded) => {
-        if (!cancelled) setCurrentMember(loaded);
+        if (cancelled) return;
+        setCurrentMember(loaded);
+        setAuthState('authenticated');
+        getSettings()
+          .then((settingsLoaded) => {
+            if (!cancelled) setInstanceSettings(settingsLoaded);
+          })
+          .catch(() => {
+            // Non-fatal: header falls back to default title.
+          });
+        void refreshLabCount();
       })
       .catch(() => {
-        // Non-fatal: profile loads on demand.
+        if (!cancelled) {
+          setCurrentMember(null);
+          setAuthState('unauthenticated');
+        }
       });
-    void refreshLabCount();
     return () => {
       cancelled = true;
     };
@@ -106,7 +114,7 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    if (tab !== 'detail' || !recipeId) return;
+    if (authState !== 'authenticated' || tab !== 'detail' || !recipeId) return;
     let cancelled = false;
     setLoadingRecipe(true);
     setLoadError(null);
@@ -127,7 +135,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [tab, recipeId]);
+  }, [authState, tab, recipeId]);
 
   const navigateTab = (next: Tab) => {
     if (next === 'import') {
@@ -140,31 +148,12 @@ export function App() {
     setTab(next);
   };
 
-  if (signedOut) {
-    return (
-      <div className="min-h-screen bg-[#FAF7F2] text-stone-900 flex items-center justify-center px-6">
-        <div className="max-w-md w-full bg-white rounded-2xl p-8 ring-1 ring-stone-200/80 text-center space-y-4">
-          <h1 className="text-xl font-semibold tracking-tight text-stone-900">Signed out</h1>
-          <p className="text-sm text-stone-500">
-            Your session has ended and cached household member data has been cleared.
-          </p>
-          <a
-            href="/api/auth/login"
-            className="inline-flex items-center justify-center rounded-full bg-stone-900 px-5 py-2.5 text-sm font-medium text-white hover:bg-stone-800 transition-colors"
-          >
-            Sign in with Google
-          </a>
-          <div className="pt-2 flex items-center justify-center gap-4 text-xs text-stone-400">
-            <a href="/privacy" className="hover:text-stone-600 underline underline-offset-2">
-              Privacy Policy
-            </a>
-            <a href="/terms" className="hover:text-stone-600 underline underline-offset-2">
-              Terms of Service
-            </a>
-          </div>
-        </div>
-      </div>
-    );
+  if (authState === 'checking') {
+    return <div className="min-h-screen bg-[#FAF7F2]" aria-busy="true" />;
+  }
+
+  if (authState === 'unauthenticated' || authState === 'signed_out') {
+    return <LandingView signedOut={authState === 'signed_out'} />;
   }
 
   if (tab === 'cook') {
@@ -414,7 +403,7 @@ export function App() {
               setCurrentMember(null);
               setInstanceSettings(null);
               setRecipe(null);
-              setSignedOut(true);
+              setAuthState('signed_out');
             }}
           />
         )}

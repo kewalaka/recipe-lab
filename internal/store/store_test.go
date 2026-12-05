@@ -26,8 +26,8 @@ func TestOpenInitializesSchemaIdempotentlyAndEnforcesConstraints(t *testing.T) {
 	if err := s.DB().QueryRowContext(ctx, "PRAGMA user_version").Scan(&userVersion); err != nil {
 		t.Fatalf("read user_version: %v", err)
 	}
-	if userVersion != 1 {
-		t.Fatalf("expected user_version 1, got %d", userVersion)
+	if userVersion != 2 {
+		t.Fatalf("expected user_version 2, got %d", userVersion)
 	}
 
 	// Verify busy_timeout is configured on connections.

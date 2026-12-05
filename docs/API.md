@@ -12,7 +12,7 @@ All JSON API endpoints live under `/api/*` and return `{ "error": "..." }` on er
 
 ### Auth Resolution Order (`/api/*`)
 
-`GET /healthz`, `GET /api/auth/login`, `GET /api/auth/callback`, and `POST /api/auth/logout` are handled outside the authenticated `/api/*` middleware. All other `/api/*` endpoints resolve identity in this order:
+`GET /healthz`, `GET /privacy`, `GET /terms`, `GET /api/auth/login`, `GET /api/auth/callback`, `POST /api/auth/logout`, and `POST /api/preview-requests` are handled outside the authenticated `/api/*` middleware. All other `/api/*` endpoints resolve identity in this order:
 
 1. **Static Bearer Token (Agent Access)**:
    - Checked first whenever an `Authorization` header is present.
@@ -43,6 +43,55 @@ Validates the OAuth `state` parameter against `recipelab_oauth_state`, exchanges
 ### `POST /api/auth/logout`
 
 Clears the `recipelab_session` cookie and returns `204 No Content`. When a session cookie is present, enforces the same CSRF check (`Origin`/`Referer` match or `X-Requested-With`).
+
+### `POST /api/preview-requests`
+
+Unauthenticated endpoint for capturing private preview access requests from the public landing page. Enforces CSRF checks (`Origin`/`Referer` match or `X-Requested-With`), a 4 KiB request body cap, a hidden `website` honeypot field, and per-IP rate limiting (5 requests per 15 minutes).
+
+**Request body (`application/json`)**
+
+```json
+{
+  "name": "Alex Rivera",
+  "email": "alex@example.com",
+  "referral_code": "KITCHEN-FRIENDS"
+}
+```
+
+- `name` (required): trimmed string, max 120 characters.
+- `email` (required): valid email address, normalized to lowercase, max 254 characters.
+- `referral_code` (optional): trimmed string, max 64 characters.
+
+**Response (`201 Created`)**
+
+```json
+{
+  "id": "b6d9f35c-...",
+  "status": "received"
+}
+```
+
+**Errors**: `400` on validation/JSON error, `403` on CSRF failure, `429` when rate-limited.
+
+### `GET /api/preview-requests`
+
+Authenticated endpoint returning captured private preview requests ordered newest first.
+
+**Response (`200 OK`)**
+
+```json
+{
+  "preview_requests": [
+    {
+      "id": "b6d9f35c-...",
+      "name": "Alex Rivera",
+      "email": "alex@example.com",
+      "referral_code": "KITCHEN-FRIENDS",
+      "created_at": "2026-12-06T00:00:00Z"
+    }
+  ]
+}
+```
 
 ### `GET /api/me`
 
