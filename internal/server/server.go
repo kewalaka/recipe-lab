@@ -189,6 +189,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
+	s.mux.HandleFunc("GET /privacy", s.handlePrivacyPolicy)
+	s.mux.HandleFunc("GET /terms", s.handleTermsOfService)
 	s.mux.HandleFunc("GET /api/auth/login", s.handleAuthLogin)
 	s.mux.HandleFunc("GET /api/auth/callback", s.handleAuthCallback)
 	s.mux.HandleFunc("POST /api/auth/logout", s.handleAuthLogout)
