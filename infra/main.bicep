@@ -14,7 +14,7 @@ param fastModelVersion string = ''
 param smartModelVersion string = ''
 
 @description('Capacity (in thousands of tokens per minute) for each AI Foundry model deployment.')
-param modelCapacity int = 10
+param modelCapacity int = 250
 
 @description('Optional Microsoft Entra user object ID granted operator RBAC (Cognitive Services OpenAI User on Foundry and AI Gateway User on AI Gateway).')
 param operatorPrincipalId string = ''
@@ -81,14 +81,14 @@ var otlpTracesEndpoint = string(appInsightsOtlp.OTLPTracesEndpoint)
 var otlpLogsEndpoint = string(appInsightsOtlp.OTLPLogsEndpoint)
 var aiGatewayOpenAiEndpoint = 'https://${aiGateway.properties.frontend.defaultHostname}/default/models/openai/v1/'
 
-// Conservative per-model (scope='resource') rate/token/cost guardrails:
-// - requestRateLimit maps to APIM rate-limit-by-key (max renewal-period 300s), so we enforce 20 req/minute per identity.
-// - 100,000 tokens/day and $3/month per-model caps enforce daily token and monthly spend ceilings.
+// Per-model (scope='resource') rate/token/cost guardrails:
+// - requestRateLimit maps to APIM rate-limit-by-key (max renewal-period 300s), so we enforce 60 req/minute per identity.
+// - 5,000,000 tokens/day and $3/month per-model caps give seed headroom while keeping a hard monthly spend ceiling.
 var aiGatewayGuardrailPolicies = [
   {
     type: 'requestRateLimit'
     scope: 'resource'
-    count: 20
+    count: 60
     period: 'minute'
     counterKey: [
       'identity'
@@ -97,7 +97,7 @@ var aiGatewayGuardrailPolicies = [
   {
     type: 'tokenLimit'
     scope: 'resource'
-    count: 100000
+    count: 5000000
     period: 'day'
     counterKey: []
   }
