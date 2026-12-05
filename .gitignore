@@ -11,3 +11,4 @@ frontend/dist/*
 !frontend/dist/.gitkeep
 frontend/playwright-report/
 frontend/test-results/
+infra/*.json

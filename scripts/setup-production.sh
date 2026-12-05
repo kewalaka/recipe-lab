@@ -111,7 +111,7 @@ ask() {
   current=$(_existing "$key" || true)
   # Readline needs the colour codes wrapped in \001..\002 to place the cursor.
   p="  $s$BOLD$e$prompt$s$RESET$e "
-  [[ -n "$current" ]] && p+="$s$DIM$e[Enter keeps current]$s$RESET$e "
+  [[ -n "$current" ]] && p+="${s}${DIM}${e}[Enter keeps current]${s}${RESET}${e} "
   read -e -r -p "$p" input || rc=1
   if (( rc )) && [[ -z "$input" ]]; then return 1; fi
   [[ -z "$input" && -n "$current" ]] && input="$current"
@@ -211,6 +211,11 @@ az_docker() {
   mkdir -p "$HOME/.azure"
   docker run --rm -i \
     -v "$HOME/.azure:/root/.azure" \
+    -v recipelab-azure-bin:/root/.azure/bin \
+    -v recipelab-bicep-cache:/root/.bicep \
+    ${CONTAINER_IMAGE:+-e "CONTAINER_IMAGE=${CONTAINER_IMAGE}"} \
+    ${ASSIGN_RBAC:+-e "ASSIGN_RBAC=${ASSIGN_RBAC}"} \
+    ${RUNTIME_ENV_JSON:+-e "RUNTIME_ENV_JSON=${RUNTIME_ENV_JSON}"} \
     -v "$PWD:/work" \
     -w /work \
     mcr.microsoft.com/azure-cli:latest \
@@ -281,39 +286,60 @@ if should_run 1; then
   set_var AZURE_RESOURCE_GROUP "$AZURE_RESOURCE_GROUP"
 fi
 
-# ── Stage 2: Provision Azure infra via Bicep ──────────────────────────────
+# ── Stage 2: Provision Azure infra via Bicep Deployment Stack ─────────────
 if should_run 2; then
-  stage "Provision Azure infrastructure via Bicep"
-  say "Deploys infra/main.bicep in australiaeast: ACA Express (0..1 replicas, Single revision),"
-  say "Hot LRS Storage (14-day soft delete + versioning), AI Foundry (gpt-5.4-nano & mini), and Managed Identity."
-  note "Uses a public placeholder image on first deploy; preserves the running image if the app already exists."
-  note "If re-running Stage 2 on an already-configured app, also re-run Stage 5 to re-bind secretref env vars."
+  stage "Provision Azure infrastructure via Bicep Deployment Stack"
+  say "Deploys infra/main.bicep + infra/main.bicepparam via Azure Deployment Stack (stack-recipelab) in australiaeast:"
+  say "ACA Express (0..1 replicas, Single revision), AVM Storage, AVM AI Foundry (gpt-5.4-nano & mini), and AVM Managed Identity."
+  note "Uses a public placeholder image on first deploy; preserves the running image and runtime env/secretRef bindings if the app already exists."
 
-  if confirm "Deploy infra/main.bicep to $AZURE_RESOURCE_GROUP now?"; then
-    EXISTING_IMAGE=$(az_docker containerapp show \
+  if confirm "Deploy stack-recipelab (infra/main.bicep + infra/main.bicepparam) to $AZURE_RESOURCE_GROUP now?"; then
+    APP_NAME_LOOKUP="${ACA_APP_NAME:-ca-recipelab}"
+    ERR_FILE=$(mktemp "${PWD}/.tmp-ca-err.XXXXXX")
+    if EXISTING_IMAGE=$(az_docker containerapp show \
       --resource-group "$AZURE_RESOURCE_GROUP" \
-      --name "${ACA_APP_NAME:-ca-recipelab}" \
+      --name "$APP_NAME_LOOKUP" \
       --query "properties.template.containers[0].image" \
-      -o tsv 2>/dev/null || true)
-
-    BICEP_PARAMS=()
-    if [[ -n "$EXISTING_IMAGE" ]]; then
-      say "Preserving existing container image: $EXISTING_IMAGE"
-      BICEP_PARAMS+=(--parameters "containerImage=${EXISTING_IMAGE}")
+      -o tsv 2>"$ERR_FILE"); then
+      rm -f "$ERR_FILE"
+      if [[ -n "$EXISTING_IMAGE" ]]; then
+        say "Preserving existing container image: $EXISTING_IMAGE"
+      fi
+      EXISTING_RUNTIME_ENV=$(
+        az_docker containerapp show \
+          --resource-group "$AZURE_RESOURCE_GROUP" \
+          --name "$APP_NAME_LOOKUP" \
+          --query "properties.template.containers[0].env" \
+          -o json | tr -d '\n\r'
+      )
+    elif grep -q "(ResourceNotFound)" "$ERR_FILE"; then
+      rm -f "$ERR_FILE"
+      note "Container App $APP_NAME_LOOKUP does not exist yet; using first-deploy defaults."
+      EXISTING_IMAGE=""
+      EXISTING_RUNTIME_ENV="[]"
+    else
+      cat "$ERR_FILE" >&2
+      rm -f "$ERR_FILE"
+      exit 1
     fi
 
-    az_docker deployment group create \
-      --resource-group "$AZURE_RESOURCE_GROUP" \
-      --name recipelab-infra \
-      --template-file infra/main.bicep \
-      "${BICEP_PARAMS[@]}" \
-      -o none
+    CONTAINER_IMAGE="${EXISTING_IMAGE:-}" \
+    RUNTIME_ENV_JSON="${EXISTING_RUNTIME_ENV:-[]}" \
+      az_docker stack group create \
+        --name stack-recipelab \
+        --resource-group "$AZURE_RESOURCE_GROUP" \
+        --template-file infra/main.bicep \
+        --parameters infra/main.bicepparam \
+        --action-on-unmanage detachAll \
+        --deny-settings-mode none \
+        --yes \
+        -o none
 
     IFS=$'\t' read -r ACA_APP_NAME ACA_ORIGIN AZURE_MANAGED_IDENTITY_CLIENT_ID AZURE_STORAGE_ACCOUNT AZURE_OPENAI_ENDPOINT < <(
-      az_docker deployment group show \
+      az_docker stack group show \
         -g "$AZURE_RESOURCE_GROUP" \
-        -n recipelab-infra \
-        --query "[[properties.outputs.acaAppName.value, properties.outputs.acaOrigin.value, properties.outputs.managedIdentityClientId.value, properties.outputs.storageAccountName.value, properties.outputs.foundryEndpoint.value]]" \
+        -n stack-recipelab \
+        --query "[[outputs.acaAppName.value, outputs.acaOrigin.value, outputs.managedIdentityClientId.value, outputs.storageAccountName.value, outputs.foundryEndpoint.value]]" \
         -o tsv
     )
 
@@ -324,7 +350,7 @@ if should_run 2; then
     write_env AZURE_OPENAI_ENDPOINT "$AZURE_OPENAI_ENDPOINT"
     set_var ACA_APP_NAME "$ACA_APP_NAME"
   else
-    SKIPPED+=("Bicep deployment of infra/main.bicep")
+    SKIPPED+=("Bicep Deployment Stack (stack-recipelab) for infra/main.bicep")
   fi
 fi
 
@@ -332,9 +358,9 @@ fi
 if should_run 3; then
   stage "GitHub Actions Azure OIDC federated credentials"
   say "Creates an Entra App Registration with a federated credential for kewalaka/recipe-lab (main)."
-  note "CI only runs 'az containerapp update --image' (never Bicep), so Contributor on the RG is sufficient."
+  note "Grants Contributor and ABAC-constrained Role Based Access Control Administrator on the RG for protected-main deployments."
 
-  if confirm "Create/verify Entra App Registration, OIDC federated credential, and Contributor role?"; then
+  if confirm "Create/verify Entra App Registration, OIDC federated credential, and RG roles?"; then
     APP_DISPLAY="recipelab-github-deploy"
     AZURE_OIDC_CLIENT_ID=$(az_docker ad app list --display-name "$APP_DISPLAY" --query '[0].appId' -o tsv)
     if [[ -z "$AZURE_OIDC_CLIENT_ID" ]]; then
@@ -358,11 +384,25 @@ if should_run 3; then
     fi
 
     RG_SCOPE="/subscriptions/${AZURE_SUBSCRIPTION_ID}/resourceGroups/${AZURE_RESOURCE_GROUP}"
+    # Constrain Role Based Access Control Administrator to only Storage Blob Data Contributor
+    # (ba92f5b4-2d11-453d-a403-e96b0029c9fe) and Cognitive Services OpenAI User
+    # (5e0bd9bd-7b93-4f28-af87-19fc36ad61bd) assigned to ServicePrincipal principals.
+    RBAC_CONDITION="((!(ActionMatches{'Microsoft.Authorization/roleAssignments/write'})) OR (@Request[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {ba92f5b4-2d11-453d-a403-e96b0029c9fe, 5e0bd9bd-7b93-4f28-af87-19fc36ad61bd} AND @Request[Microsoft.Authorization/roleAssignments:PrincipalType] ForAnyOfAnyValues:StringEqualsIgnoreCase {'ServicePrincipal'})) AND ((!(ActionMatches{'Microsoft.Authorization/roleAssignments/delete'})) OR (@Resource[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {ba92f5b4-2d11-453d-a403-e96b0029c9fe, 5e0bd9bd-7b93-4f28-af87-19fc36ad61bd} AND @Resource[Microsoft.Authorization/roleAssignments:PrincipalType] ForAnyOfAnyValues:StringEqualsIgnoreCase {'ServicePrincipal'}))"
+
     az_docker role assignment create \
       --assignee-object-id "$SP_OBJECT_ID" \
       --assignee-principal-type ServicePrincipal \
-      --role Contributor \
+      --role "Contributor" \
       --scope "$RG_SCOPE" \
+      -o none
+
+    az_docker role assignment create \
+      --assignee-object-id "$SP_OBJECT_ID" \
+      --assignee-principal-type ServicePrincipal \
+      --role "Role Based Access Control Administrator" \
+      --scope "$RG_SCOPE" \
+      --condition "$RBAC_CONDITION" \
+      --condition-version "2.0" \
       -o none
 
     write_env AZURE_OIDC_CLIENT_ID "$AZURE_OIDC_CLIENT_ID"
