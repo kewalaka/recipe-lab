@@ -65,20 +65,10 @@ var otlpTracesEndpoint = '${otlpDce.properties.logsIngestion.endpoint}/datacolle
 var otlpLogsEndpoint = '${otlpDce.properties.logsIngestion.endpoint}/datacollectionRules/${otlpDcr.properties.immutableId}/streams/Microsoft-OTLP-Logs/otlp/v1/logs'
 var aiGatewayOpenAiEndpoint = 'https://${aiGateway.properties.frontend.defaultHostname}/default/models/openai/v1/'
 
-// Conservative per-model (scope='resource') rate/token/cost guardrails so aggregate monthly usage across both models
-// stays safely inside the 10,000 free requests/month tier:
-// - requestRateLimit on a Model resource only supports scope='resource'; 150 requests/day per model across 2 models
-//   caps aggregate traffic to <= 9,300 requests per 31-day month.
-// - Per-identity 20 requests/minute burst protection prevents short-term spikes.
-// - 100,000 tokens/day and $3/month per-model caps enforce token and spend ceilings.
+// Conservative per-model (scope='resource') rate/token/cost guardrails:
+// - requestRateLimit maps to APIM rate-limit-by-key (max renewal-period 300s), so we enforce 20 req/minute per identity.
+// - 100,000 tokens/day and $3/month per-model caps enforce daily token and monthly spend ceilings.
 var aiGatewayGuardrailPolicies = [
-  {
-    type: 'requestRateLimit'
-    scope: 'resource'
-    count: 150
-    period: 'day'
-    counterKey: []
-  }
   {
     type: 'requestRateLimit'
     scope: 'resource'
