@@ -413,15 +413,43 @@ if should_run 3; then
         --audiences "api://AzureADTokenExchange" \
         -o none
     fi
+    RG_SCOPE="/subscriptions/${AZURE_SUBSCRIPTION_ID}/resourceGroups/${AZURE_RESOURCE_GROUP}"
+    WHATIF_ROLE_NAME="Recipe Lab Deployment What-If"
+    WHATIF_ROLE_JSON=$(cat <<EOF
+{
+  "Name": "${WHATIF_ROLE_NAME}",
+  "Description": "Read-only ARM deployment what-if and template validation for PR previews.",
+  "Actions": [
+    "Microsoft.Resources/deployments/whatIf/action",
+    "Microsoft.Resources/deployments/validate/action",
+    "Microsoft.Resources/deployments/read"
+  ],
+  "NotActions": [],
+  "DataActions": [],
+  "NotDataActions": [],
+  "AssignableScopes": ["${RG_SCOPE}"]
+}
+EOF
+)
+    if az_docker role definition list --custom-role-only --name "$WHATIF_ROLE_NAME" --query '[0].name' -o tsv | grep -q .; then
+      az_docker role definition update --role-definition "$WHATIF_ROLE_JSON" -o none
+    else
+      az_docker role definition create --role-definition "$WHATIF_ROLE_JSON" -o none
+    fi
     az_docker role assignment create \
       --assignee-object-id "$WHATIF_PRINCIPAL_ID" \
       --assignee-principal-type ServicePrincipal \
       --role "Reader" \
-      --scope "/subscriptions/${AZURE_SUBSCRIPTION_ID}/resourceGroups/${AZURE_RESOURCE_GROUP}" \
+      --scope "$RG_SCOPE" \
+      -o none
+    az_docker role assignment create \
+      --assignee-object-id "$WHATIF_PRINCIPAL_ID" \
+      --assignee-principal-type ServicePrincipal \
+      --role "$WHATIF_ROLE_NAME" \
+      --scope "$RG_SCOPE" \
       -o none
     set_secret AZURE_WHATIF_CLIENT_ID "$WHATIF_CLIENT_ID"
 
-    RG_SCOPE="/subscriptions/${AZURE_SUBSCRIPTION_ID}/resourceGroups/${AZURE_RESOURCE_GROUP}"
     # Constrain Role Based Access Control Administrator to only:
     # - Storage Blob Data Contributor (ba92f5b4-2d11-453d-a403-e96b0029c9fe)
     # - Cognitive Services OpenAI User (5e0bd9bd-7b93-4f28-af87-19fc36ad61bd)
