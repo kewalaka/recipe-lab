@@ -65,23 +65,23 @@ var otlpTracesEndpoint = '${otlpDce.properties.logsIngestion.endpoint}/datacolle
 var otlpLogsEndpoint = '${otlpDce.properties.logsIngestion.endpoint}/datacollectionRules/${otlpDcr.properties.immutableId}/streams/Microsoft-OTLP-Logs/otlp/v1/logs'
 var aiGatewayOpenAiEndpoint = 'https://${aiGateway.properties.frontend.defaultHostname}/default/models/openai/v1/'
 
-// Conservative workspace-scoped rate/token/cost guardrails so aggregate monthly usage across both models
-// and all callers stays safely inside the 10,000 free requests/month tier:
-// - requestRateLimit supports minute/hour/day periods; 250 requests/day with scope='workspace' and counterKey=[]
-//   caps aggregate workspace traffic across all models and callers to <= 7,750 requests per 31-day month.
+// Conservative per-model (scope='resource') rate/token/cost guardrails so aggregate monthly usage across both models
+// stays safely inside the 10,000 free requests/month tier:
+// - requestRateLimit on a Model resource only supports scope='resource'; 150 requests/day per model across 2 models
+//   caps aggregate traffic to <= 9,300 requests per 31-day month.
 // - Per-identity 20 requests/minute burst protection prevents short-term spikes.
-// - Workspace-wide 200,000 tokens/day and $5/month caps enforce token and spend ceilings.
+// - 100,000 tokens/day and $3/month per-model caps enforce token and spend ceilings.
 var aiGatewayGuardrailPolicies = [
   {
     type: 'requestRateLimit'
-    scope: 'workspace'
-    count: 250
+    scope: 'resource'
+    count: 150
     period: 'day'
     counterKey: []
   }
   {
     type: 'requestRateLimit'
-    scope: 'workspace'
+    scope: 'resource'
     count: 20
     period: 'minute'
     counterKey: [
@@ -90,16 +90,16 @@ var aiGatewayGuardrailPolicies = [
   }
   {
     type: 'tokenLimit'
-    scope: 'workspace'
-    count: 200000
+    scope: 'resource'
+    count: 100000
     period: 'day'
     counterKey: []
   }
   {
-    id: 'workspace-monthly-cost-cap'
+    id: 'model-monthly-cost-cap'
     type: 'costLimit'
-    scope: 'workspace'
-    amount: 5
+    scope: 'resource'
+    amount: 3
     period: 'month'
     counterKey: []
   }
@@ -322,7 +322,36 @@ resource otlpDcr 'Microsoft.Insights/dataCollectionRules@2024-03-11' = {
         }
       ]
     }
-    dataSources: {}
+    dataSources: {
+      otelLogs: [
+        {
+          name: 'otelLogsDataSource'
+          streams: [
+            'Microsoft-OTel-Logs'
+          ]
+          enrichWithResourceAttributes: [
+            '*'
+          ]
+          enrichWithReference: 'applicationInsightsResource'
+          replaceResourceIdWithReference: true
+        }
+      ]
+      otelTraces: [
+        {
+          name: 'otelTracesDataSource'
+          streams: [
+            'Microsoft-OTel-Traces-Spans'
+            'Microsoft-OTel-Traces-Events'
+            'Microsoft-OTel-Traces-Resources'
+          ]
+          enrichWithResourceAttributes: [
+            '*'
+          ]
+          enrichWithReference: 'applicationInsightsResource'
+          replaceResourceIdWithReference: true
+        }
+      ]
+    }
     directDataSources: {
       otelLogs: [
         {
