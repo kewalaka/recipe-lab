@@ -14,7 +14,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.event_name == 'pull_request' && format('infra-{0}', github.ref) || 'deploy-prod' }}
+  group: ${{ github.event_name == 'pull_request' && format('infra-{0}', github.ref) || 'infra-prod' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -23,10 +23,10 @@ permissions:
   pull-requests: write
 
 jobs:
-  infra:
+  validate:
     runs-on: ubuntu-latest
-    env:
-      AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+    outputs:
+      has_whatif_creds: ${{ steps.check_creds.outputs.has_whatif_creds }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -35,57 +35,118 @@ jobs:
           az bicep build --file infra/main.bicep
           az bicep build-params --file infra/main.bicepparam
 
+      - name: Check PR what-if credentials
+        id: check_creds
+        if: github.event_name == 'pull_request'
+        env:
+          AZURE_WHATIF_CLIENT_ID: ${{ secrets.AZURE_WHATIF_CLIENT_ID }}
+        run: |
+          if [[ -n "$AZURE_WHATIF_CLIENT_ID" ]]; then
+            echo "has_whatif_creds=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_whatif_creds=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  what-if:
+    needs: validate
+    if: github.event_name == 'pull_request' && vars.AZURE_RESOURCE_GROUP != '' && needs.validate.outputs.has_whatif_creds == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
       - name: Log in to Azure (OIDC)
-        id: azure_login
-        if: vars.AZURE_RESOURCE_GROUP != '' && env.AZURE_CLIENT_ID != ''
-        continue-on-error: ${{ github.event_name == 'pull_request' }}
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_WHATIF_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Resolve existing container state
+        env:
+          ACA_APP_NAME: ${{ vars.ACA_APP_NAME || 'ca-recipelab' }}
+          AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+        run: |
+          set +x
+          ERR_FILE=$(mktemp)
+          trap 'rm -f "$ERR_FILE"' EXIT
+          if EXISTING_IMAGE=$(az containerapp show \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --name "$ACA_APP_NAME" \
+            --query "properties.template.containers[0].image" \
+            -o tsv 2>"$ERR_FILE"); then
+            if [[ -n "$EXISTING_IMAGE" ]]; then
+              echo "CONTAINER_IMAGE=${EXISTING_IMAGE}" >> "$GITHUB_ENV"
+            fi
+            EXISTING_RUNTIME_ENV=$(az containerapp show \
+              --resource-group "$AZURE_RESOURCE_GROUP" \
+              --name "$ACA_APP_NAME" \
+              --query "properties.template.containers[0].env" \
+              -o json | python3 -c 'import json,sys; raw=sys.stdin.read().strip(); print(json.dumps(json.loads(raw) if raw else [], separators=(",",":")))')
+            if [[ -n "$EXISTING_RUNTIME_ENV" && "$EXISTING_RUNTIME_ENV" != "[]" ]]; then
+              echo "RUNTIME_ENV_JSON=${EXISTING_RUNTIME_ENV}" >> "$GITHUB_ENV"
+            fi
+          elif grep -q "(ResourceNotFound)" "$ERR_FILE"; then
+            echo "Container App ${ACA_APP_NAME} not found in ${AZURE_RESOURCE_GROUP}; using first-deploy defaults."
+          else
+            cat "$ERR_FILE" >&2
+            exit 1
+          fi
+
+      - name: Preview infrastructure changes (what-if)
+        env:
+          AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+        run: |
+          az deployment group what-if \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --template-file infra/main.bicep \
+            --parameters infra/main.bicepparam
+
+  deploy:
+    needs: validate
+    if: github.event_name != 'pull_request' && vars.AZURE_RESOURCE_GROUP != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Log in to Azure (OIDC)
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Resolve existing container state and RBAC permissions
-        id: preflight
-        if: steps.azure_login.outcome == 'success'
+      - name: Resolve existing container state
         env:
           ACA_APP_NAME: ${{ vars.ACA_APP_NAME || 'ca-recipelab' }}
           AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
-          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
         run: |
           set +x
-          EXISTING_IMAGE=$(az containerapp show \
+          ERR_FILE=$(mktemp)
+          trap 'rm -f "$ERR_FILE"' EXIT
+          if EXISTING_IMAGE=$(az containerapp show \
             --resource-group "$AZURE_RESOURCE_GROUP" \
             --name "$ACA_APP_NAME" \
             --query "properties.template.containers[0].image" \
-            -o tsv 2>/dev/null || true)
-          if [[ -n "$EXISTING_IMAGE" ]]; then
-            echo "CONTAINER_IMAGE=${EXISTING_IMAGE}" >> "$GITHUB_ENV"
-          fi
-
-          EXISTING_RUNTIME_ENV=$(az containerapp show \
-            --resource-group "$AZURE_RESOURCE_GROUP" \
-            --name "$ACA_APP_NAME" \
-            --query "properties.template.containers[0].env[?name=='ORIGIN_VERIFY_SECRET' || name=='SESSION_SECRET' || name=='GOOGLE_CLIENT_ID' || name=='GOOGLE_CLIENT_SECRET' || name=='AGENT_API_TOKEN' || name=='ALLOWED_EMAILS' || name=='AGENT_USER_EMAIL']" \
-            -o json 2>/dev/null | python3 -c 'import json,sys; data=json.load(sys.stdin); print(json.dumps(data, separators=(",",":")))' 2>/dev/null || true)
-          if [[ -n "$EXISTING_RUNTIME_ENV" && "$EXISTING_RUNTIME_ENV" != "[]" ]]; then
-            echo "RUNTIME_ENV_JSON=${EXISTING_RUNTIME_ENV}" >> "$GITHUB_ENV"
-          fi
-
-          RG_SCOPE="/subscriptions/${AZURE_SUBSCRIPTION_ID}/resourceGroups/${AZURE_RESOURCE_GROUP}"
-          RBAC_ROLES=$(az role assignment list \
-            --assignee "$AZURE_CLIENT_ID" \
-            --scope "$RG_SCOPE" \
-            --include-inherited \
-            --query "[?roleDefinitionName=='Owner' || roleDefinitionName=='User Access Administrator' || roleDefinitionName=='Role Based Access Control Administrator'].roleDefinitionName" \
-            -o tsv 2>/dev/null || true)
-          if [[ -z "$RBAC_ROLES" ]]; then
-            echo "::notice::OIDC identity lacks roleAssignments/write on ${AZURE_RESOURCE_GROUP}; setting ASSIGN_RBAC=false (existing role assignments remain intact via detachAll). Run './scripts/setup-production.sh --only 3' to grant Role Based Access Control Administrator."
-            echo "ASSIGN_RBAC=false" >> "$GITHUB_ENV"
+            -o tsv 2>"$ERR_FILE"); then
+            if [[ -n "$EXISTING_IMAGE" ]]; then
+              echo "CONTAINER_IMAGE=${EXISTING_IMAGE}" >> "$GITHUB_ENV"
+            fi
+            EXISTING_RUNTIME_ENV=$(az containerapp show \
+              --resource-group "$AZURE_RESOURCE_GROUP" \
+              --name "$ACA_APP_NAME" \
+              --query "properties.template.containers[0].env" \
+              -o json | python3 -c 'import json,sys; raw=sys.stdin.read().strip(); print(json.dumps(json.loads(raw) if raw else [], separators=(",",":")))')
+            if [[ -n "$EXISTING_RUNTIME_ENV" && "$EXISTING_RUNTIME_ENV" != "[]" ]]; then
+              echo "RUNTIME_ENV_JSON=${EXISTING_RUNTIME_ENV}" >> "$GITHUB_ENV"
+            fi
+          elif grep -q "(ResourceNotFound)" "$ERR_FILE"; then
+            echo "Container App ${ACA_APP_NAME} not found in ${AZURE_RESOURCE_GROUP}; using first-deploy defaults."
+          else
+            cat "$ERR_FILE" >&2
+            exit 1
           fi
 
       - name: Preview infrastructure changes (what-if)
-        if: steps.azure_login.outcome == 'success'
         env:
           AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
         run: |
@@ -95,7 +156,6 @@ jobs:
             --parameters infra/main.bicepparam
 
       - name: Deploy Azure Deployment Stack
-        if: github.event_name != 'pull_request' && steps.azure_login.outcome == 'success'
         env:
           AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
         run: |

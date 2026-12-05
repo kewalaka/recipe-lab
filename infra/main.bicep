@@ -16,10 +16,7 @@ param smartModelVersion string = ''
 @description('Capacity (in thousands of tokens per minute) for each AI Foundry model deployment.')
 param modelCapacity int = 10
 
-@description('Whether to deploy RBAC role assignments for the Managed Identity (requires Role Based Access Control Administrator or Owner on the resource group).')
-param assignRbac bool = true
-
-@description('JSON-encoded array of additional runtime container env entries (such as secretRef bindings and household settings) to preserve on existing deployments.')
+@description('JSON-encoded array of existing container env entries (such as secretRef bindings and household settings) to preserve on existing deployments.')
 param runtimeEnvJson string = '[]'
 
 var uniqueSuffix = uniqueString(resourceGroup().id)
@@ -58,7 +55,17 @@ var baseContainerEnv = [
   { name: 'AZURE_OPENAI_MODEL_SMART', value: 'gpt-5.4-mini' }
 ]
 var baseContainerEnvNames = map(baseContainerEnv, item => item.name)
-var preservedRuntimeEnv = filter(array(json(runtimeEnvJson)), item => !contains(baseContainerEnvNames, item.name))
+var preservedRuntimeEnv = map(
+  filter(array(json(runtimeEnvJson)), item => !contains(baseContainerEnvNames, item.name)),
+  item =>
+    union(
+      { name: item.name },
+      contains(item, 'secretRef') && item.secretRef != null && !empty(string(item.secretRef))
+        ? { secretRef: item.secretRef }
+        : {},
+      contains(item, 'value') && item.value != null ? { value: item.value } : {}
+    )
+)
 
 module managedIdentity 'br/public:avm/res/managed-identity/user-assigned-identity:0.6.0' = {
   name: 'avm-${identityName}'
@@ -101,16 +108,14 @@ module storageAccount 'br/public:avm/res/storage/storage-account:0.33.2' = {
         }
       ]
     }
-    roleAssignments: assignRbac
-      ? [
-          {
-            name: guid(storageAccountResourceId, managedIdentityResourceId, storageBlobDataContributorRoleId)
-            roleDefinitionIdOrName: 'Storage Blob Data Contributor'
-            principalId: managedIdentity.outputs.principalId
-            principalType: 'ServicePrincipal'
-          }
-        ]
-      : []
+    roleAssignments: [
+      {
+        name: guid(storageAccountResourceId, managedIdentityResourceId, storageBlobDataContributorRoleId)
+        roleDefinitionIdOrName: 'Storage Blob Data Contributor'
+        principalId: managedIdentity.outputs.principalId
+        principalType: 'ServicePrincipal'
+      }
+    ]
   }
 }
 
@@ -155,24 +160,22 @@ module foundry 'br/public:avm/res/cognitive-services/account:0.19.3' = {
         )
       }
     ]
-    roleAssignments: assignRbac
-      ? [
-          {
-            name: guid(foundryResourceId, managedIdentityResourceId, cognitiveServicesOpenAIUserRoleId)
-            roleDefinitionIdOrName: 'Cognitive Services OpenAI User'
-            principalId: managedIdentity.outputs.principalId
-            principalType: 'ServicePrincipal'
-          }
-        ]
-      : []
+    roleAssignments: [
+      {
+        name: guid(foundryResourceId, managedIdentityResourceId, cognitiveServicesOpenAIUserRoleId)
+        roleDefinitionIdOrName: 'Cognitive Services OpenAI User'
+        principalId: managedIdentity.outputs.principalId
+        principalType: 'ServicePrincipal'
+      }
+    ]
   }
 }
 
 // Native Bicep resources retained for ACA Express (#47):
 // - avm/res/app/managed-environment (0.17.x) targets @2026-01-01, lacks `environmentMode: 'Express'` (@2026-07-01),
 //   and unconditionally sets standard-environment properties (`zoneRedundant`, `peerTrafficEncryption`, `workloadProfiles`).
-// - avm/res/app/container-app (0.23.1) targets @2026-01-01 and unconditionally sets `template.terminationGracePeriodSeconds`,
-//   which ACA Express rejects with `ExpressTerminationGracePeriodNotSupported` (#37).
+// - avm/res/app/container-app (0.23.1) targets @2026-01-01 and unconditionally sets standard-only properties
+//   (`kind: 'containerapps'`, `maxInactiveRevisions`, `stickySessions`, `clientCertificateMode`).
 resource environment 'Microsoft.App/managedEnvironments@2026-07-01' = {
   name: environmentName
   location: location
@@ -183,10 +186,10 @@ resource environment 'Microsoft.App/managedEnvironments@2026-07-01' = {
 
 // App-level secrets (ORIGIN_VERIFY_SECRET, SESSION_SECRET, Google OIDC, AGENT_API_TOKEN)
 // are intentionally NOT declared in configuration.secrets so secret values stay out of IaC.
-// Set them via `scripts/setup-production.sh` Stage 5 (`az containerapp secret set` + `update --set-env-vars`).
-// Note: ARM PUT replaces template.containers[0].env, so CI deploys via `az containerapp update --image`
-// (never Bicep). If you re-run this template on an existing app, pass its current containerImage and
-// re-run Stage 5 (`bash scripts/setup-production.sh --from 5`) to re-bind secretref env vars.
+// Set them initially via `scripts/setup-production.sh` Stage 5 (`az containerapp secret set` + `update --set-env-vars`).
+// Stack deployments (`infra.yml` and `scripts/setup-production.sh` Stage 2) pass the existing container image
+// (`containerImage`) and existing container env array (`runtimeEnvJson`) so runtime secretRef bindings and
+// household settings are preserved in-place.
 resource containerApp 'Microsoft.App/containerApps@2026-07-01' = {
   name: containerAppName
   location: location

@@ -291,27 +291,37 @@ if should_run 2; then
   stage "Provision Azure infrastructure via Bicep Deployment Stack"
   say "Deploys infra/main.bicep + infra/main.bicepparam via Azure Deployment Stack (stack-recipelab) in australiaeast:"
   say "ACA Express (0..1 replicas, Single revision), AVM Storage, AVM AI Foundry (gpt-5.4-nano & mini), and AVM Managed Identity."
-  note "Uses a public placeholder image on first deploy; preserves the running image if the app already exists."
-  note "If re-running Stage 2 on an already-configured app, also re-run Stage 5 to re-bind secretref env vars."
+  note "Uses a public placeholder image on first deploy; preserves the running image and runtime env/secretRef bindings if the app already exists."
 
   if confirm "Deploy stack-recipelab (infra/main.bicep + infra/main.bicepparam) to $AZURE_RESOURCE_GROUP now?"; then
-    EXISTING_IMAGE=$(az_docker containerapp show \
+    APP_NAME_LOOKUP="${ACA_APP_NAME:-ca-recipelab}"
+    ERR_FILE=$(mktemp "${PWD}/.tmp-ca-err.XXXXXX")
+    if EXISTING_IMAGE=$(az_docker containerapp show \
       --resource-group "$AZURE_RESOURCE_GROUP" \
-      --name "${ACA_APP_NAME:-ca-recipelab}" \
+      --name "$APP_NAME_LOOKUP" \
       --query "properties.template.containers[0].image" \
-      -o tsv 2>/dev/null || true)
-
-    if [[ -n "$EXISTING_IMAGE" ]]; then
-      say "Preserving existing container image: $EXISTING_IMAGE"
+      -o tsv 2>"$ERR_FILE"); then
+      rm -f "$ERR_FILE"
+      if [[ -n "$EXISTING_IMAGE" ]]; then
+        say "Preserving existing container image: $EXISTING_IMAGE"
+      fi
+      EXISTING_RUNTIME_ENV=$(
+        az_docker containerapp show \
+          --resource-group "$AZURE_RESOURCE_GROUP" \
+          --name "$APP_NAME_LOOKUP" \
+          --query "properties.template.containers[0].env" \
+          -o json | tr -d '\n\r'
+      )
+    elif grep -q "(ResourceNotFound)" "$ERR_FILE"; then
+      rm -f "$ERR_FILE"
+      note "Container App $APP_NAME_LOOKUP does not exist yet; using first-deploy defaults."
+      EXISTING_IMAGE=""
+      EXISTING_RUNTIME_ENV="[]"
+    else
+      cat "$ERR_FILE" >&2
+      rm -f "$ERR_FILE"
+      exit 1
     fi
-
-    EXISTING_RUNTIME_ENV=$(
-      az_docker containerapp show \
-        --resource-group "$AZURE_RESOURCE_GROUP" \
-        --name "${ACA_APP_NAME:-ca-recipelab}" \
-        --query "properties.template.containers[0].env[?name=='ORIGIN_VERIFY_SECRET' || name=='SESSION_SECRET' || name=='GOOGLE_CLIENT_ID' || name=='GOOGLE_CLIENT_SECRET' || name=='AGENT_API_TOKEN' || name=='ALLOWED_EMAILS' || name=='AGENT_USER_EMAIL']" \
-        -o json 2>/dev/null | tr -d '\n\r' || true
-    )
 
     CONTAINER_IMAGE="${EXISTING_IMAGE:-}" \
     RUNTIME_ENV_JSON="${EXISTING_RUNTIME_ENV:-[]}" \
@@ -329,7 +339,7 @@ if should_run 2; then
       az_docker stack group show \
         -g "$AZURE_RESOURCE_GROUP" \
         -n stack-recipelab \
-        --query "[[outputs.acaAppName.value || properties.outputs.acaAppName.value, outputs.acaOrigin.value || properties.outputs.acaOrigin.value, outputs.managedIdentityClientId.value || properties.outputs.managedIdentityClientId.value, outputs.storageAccountName.value || properties.outputs.storageAccountName.value, outputs.foundryEndpoint.value || properties.outputs.foundryEndpoint.value]]" \
+        --query "[[outputs.acaAppName.value, outputs.acaOrigin.value, outputs.managedIdentityClientId.value, outputs.storageAccountName.value, outputs.foundryEndpoint.value]]" \
         -o tsv
     )
 
@@ -348,7 +358,7 @@ fi
 if should_run 3; then
   stage "GitHub Actions Azure OIDC federated credentials"
   say "Creates an Entra App Registration with a federated credential for kewalaka/recipe-lab (main)."
-  note "Grants Contributor and Role Based Access Control Administrator on the RG for protected-main deployments."
+  note "Grants Contributor and ABAC-constrained Role Based Access Control Administrator on the RG for protected-main deployments."
 
   if confirm "Create/verify Entra App Registration, OIDC federated credential, and RG roles?"; then
     APP_DISPLAY="recipelab-github-deploy"
@@ -374,14 +384,26 @@ if should_run 3; then
     fi
 
     RG_SCOPE="/subscriptions/${AZURE_SUBSCRIPTION_ID}/resourceGroups/${AZURE_RESOURCE_GROUP}"
-    for role_name in "Contributor" "Role Based Access Control Administrator"; do
-      az_docker role assignment create \
-        --assignee-object-id "$SP_OBJECT_ID" \
-        --assignee-principal-type ServicePrincipal \
-        --role "$role_name" \
-        --scope "$RG_SCOPE" \
-        -o none
-    done
+    # Constrain Role Based Access Control Administrator to only Storage Blob Data Contributor
+    # (ba92f5b4-2d11-453d-a403-e96b0029c9fe) and Cognitive Services OpenAI User
+    # (5e0bd9bd-7b93-4f28-af87-19fc36ad61bd) assigned to ServicePrincipal principals.
+    RBAC_CONDITION="((!(ActionMatches{'Microsoft.Authorization/roleAssignments/write'})) OR (@Request[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {ba92f5b4-2d11-453d-a403-e96b0029c9fe, 5e0bd9bd-7b93-4f28-af87-19fc36ad61bd} AND @Request[Microsoft.Authorization/roleAssignments:PrincipalType] ForAnyOfAnyValues:StringEqualsIgnoreCase {'ServicePrincipal'})) AND ((!(ActionMatches{'Microsoft.Authorization/roleAssignments/delete'})) OR (@Resource[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {ba92f5b4-2d11-453d-a403-e96b0029c9fe, 5e0bd9bd-7b93-4f28-af87-19fc36ad61bd} AND @Resource[Microsoft.Authorization/roleAssignments:PrincipalType] ForAnyOfAnyValues:StringEqualsIgnoreCase {'ServicePrincipal'}))"
+
+    az_docker role assignment create \
+      --assignee-object-id "$SP_OBJECT_ID" \
+      --assignee-principal-type ServicePrincipal \
+      --role "Contributor" \
+      --scope "$RG_SCOPE" \
+      -o none
+
+    az_docker role assignment create \
+      --assignee-object-id "$SP_OBJECT_ID" \
+      --assignee-principal-type ServicePrincipal \
+      --role "Role Based Access Control Administrator" \
+      --scope "$RG_SCOPE" \
+      --condition "$RBAC_CONDITION" \
+      --condition-version "2.0" \
+      -o none
 
     write_env AZURE_OIDC_CLIENT_ID "$AZURE_OIDC_CLIENT_ID"
     set_secret AZURE_CLIENT_ID "$AZURE_OIDC_CLIENT_ID"

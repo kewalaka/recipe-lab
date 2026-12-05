@@ -6,5 +6,4 @@ param containerImage = readEnvironmentVariable('CONTAINER_IMAGE', 'mcr.microsoft
 param fastModelVersion = ''
 param smartModelVersion = ''
 param modelCapacity = 10
-param assignRbac = readEnvironmentVariable('ASSIGN_RBAC', 'true') == 'true'
 param runtimeEnvJson = readEnvironmentVariable('RUNTIME_ENV_JSON', '[]')
