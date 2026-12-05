@@ -109,9 +109,10 @@ func (r ExtractionResult) Validate() error {
 	return nil
 }
 
-// ModelExtractor extracts a structured recipe using a specific model tier (fast vs smart).
+// ModelExtractor extracts or edits a structured recipe using a specific model tier (fast vs smart).
 type ModelExtractor interface {
 	ExtractWithModel(ctx context.Context, model string, input ExtractionInput) (ExtractionResult, error)
+	EditExperimentWithModel(ctx context.Context, model string, input ExperimentEditInput) (ExperimentEditResult, error)
 }
 
 // FoundryConfig configures the Azure AI Foundry OpenAI v1 extractor.

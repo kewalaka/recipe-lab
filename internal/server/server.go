@@ -23,6 +23,10 @@ type RecipeImporter interface {
 	Import(ctx context.Context, req importer.Request) (importer.Response, error)
 }
 
+type ExperimentEditor interface {
+	EditExperiment(ctx context.Context, input importer.ExperimentEditInput) (importer.ExperimentEditResult, error)
+}
+
 type Store interface {
 	Ping(ctx context.Context) error
 	GetHouseholdMember(ctx context.Context, email string) (store.HouseholdMember, error)
@@ -35,6 +39,11 @@ type Store interface {
 	ListRecipes(ctx context.Context, filter store.ListRecipesFilter) ([]store.RecipeSummary, error)
 	UpdateRecipe(ctx context.Context, id string, in store.UpdateRecipeInput) (store.Recipe, error)
 	UpdateRecipeVersion(ctx context.Context, recipeID, versionID string, in store.UpdateRecipeVersionInput) (store.RecipeVersion, error)
+	CreateExperiment(ctx context.Context, recipeID string, in store.CreateExperimentInput) (store.RecipeVersion, error)
+	ListLabExperiments(ctx context.Context) ([]store.LabExperimentItem, error)
+	MakeVersionActive(ctx context.Context, recipeID, versionID string) (store.RecipeVersion, error)
+	KeepVersionAsVariant(ctx context.Context, recipeID, versionID, name string) (store.RecipeVersion, error)
+	ArchiveVersion(ctx context.Context, recipeID, versionID, notes string) (store.RecipeVersion, error)
 	FindRecipeByCanonicalURL(ctx context.Context, canonicalURL string) (*store.DuplicateRecipe, error)
 	FindRecipeByNormalizedTitle(ctx context.Context, title string) (*store.DuplicateRecipe, error)
 	SetRecipeHeroImage(ctx context.Context, recipeID string, key *string) (*string, error)
@@ -58,6 +67,7 @@ type Config struct {
 	AgentUserEmail     string
 	OIDC               OIDCAuthenticator
 	Importer           RecipeImporter
+	ExperimentEditor   ExperimentEditor
 	HTTPClient         *http.Client
 	Media              media.Store
 	Logger             *slog.Logger
@@ -87,15 +97,16 @@ func (c Config) Validate() error {
 }
 
 type Server struct {
-	store      Store
-	importer   RecipeImporter
-	httpClient *http.Client
-	cfg        Config
-	logger     *slog.Logger
-	now        func() time.Time
-	mux        *http.ServeMux
-	webFS      fs.FS
-	imageSem   chan struct{}
+	store            Store
+	importer         RecipeImporter
+	experimentEditor ExperimentEditor
+	httpClient       *http.Client
+	cfg              Config
+	logger           *slog.Logger
+	now              func() time.Time
+	mux              *http.ServeMux
+	webFS            fs.FS
+	imageSem         chan struct{}
 }
 
 type contextKey string
@@ -132,16 +143,23 @@ func New(st Store, cfg Config, webFS fs.FS) (*Server, error) {
 	if httpClient == nil {
 		httpClient = importer.NewSafeHTTPClient(nil)
 	}
+	expEditor := cfg.ExperimentEditor
+	if expEditor == nil {
+		if ee, ok := imp.(ExperimentEditor); ok {
+			expEditor = ee
+		}
+	}
 	s := &Server{
-		store:      st,
-		importer:   imp,
-		httpClient: httpClient,
-		cfg:        cfg,
-		logger:     logger,
-		now:        nowFn,
-		mux:        http.NewServeMux(),
-		webFS:      webFS,
-		imageSem:   make(chan struct{}, 2),
+		store:            st,
+		importer:         imp,
+		experimentEditor: expEditor,
+		httpClient:       httpClient,
+		cfg:              cfg,
+		logger:           logger,
+		now:              nowFn,
+		mux:              http.NewServeMux(),
+		webFS:            webFS,
+		imageSem:         make(chan struct{}, 2),
 	}
 	s.registerRoutes()
 	return s, nil
@@ -175,7 +193,12 @@ func (s *Server) registerRoutes() {
 	apiMux.HandleFunc("POST /api/recipes", s.handleCreateRecipe)
 	apiMux.HandleFunc("GET /api/recipes/{id}", s.handleGetRecipe)
 	apiMux.HandleFunc("PATCH /api/recipes/{id}", s.handlePatchRecipe)
+	apiMux.HandleFunc("POST /api/recipes/{id}/experiments", s.handleCreateExperiment)
 	apiMux.HandleFunc("PATCH /api/recipes/{id}/versions/{vid}", s.handlePatchRecipeVersion)
+	apiMux.HandleFunc("POST /api/recipes/{id}/versions/{vid}/make-active", s.handleMakeVersionActive)
+	apiMux.HandleFunc("POST /api/recipes/{id}/versions/{vid}/keep-as-variant", s.handleKeepVersionAsVariant)
+	apiMux.HandleFunc("POST /api/recipes/{id}/versions/{vid}/archive", s.handleArchiveVersion)
+	apiMux.HandleFunc("GET /api/lab", s.handleGetLab)
 	apiMux.HandleFunc("POST /api/recipes/{id}/image", s.handleUploadRecipeImage)
 	apiMux.HandleFunc("GET /api/recipes/{id}/image", s.handleGetRecipeImage)
 	apiMux.HandleFunc("DELETE /api/recipes/{id}/image", s.handleDeleteRecipeImage)

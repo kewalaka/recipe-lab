@@ -200,6 +200,7 @@ Lists **Recipes** in the **Library** with optional status filtering, multi-tag A
   - `favourites`: non-**Retired** **Recipes** with `is_favourite = true`.
   - `untried`: non-**Retired** **Recipes** with `is_tried = false`.
   - `tried`: non-**Retired** **Recipes** with `is_tried = true`.
+  - `in_the_lab` (or `in_lab`): non-**Retired** **Recipes** that have at least one open **Experiment** (`role = 'experiment'`).
   - `retired`: **Retired** **Recipes** (`is_retired = 1`).
 - `in_cook_next` (optional): `true`/`1` or `false`/`0` to filter by **Cook Next** shortlist status (`in_cook_next`).
 - `tag` (optional, repeatable or comma-separated): flat lowercase tag filter. Multiple tags are combined with **AND** logic (e.g. `?tag=italian&tag=pasta`).
@@ -232,7 +233,10 @@ Lists **Recipes** in the **Library** with optional status filtering, multi-tag A
       "servings": 8,
       "servings_unit": "slices",
       "prep_time_min": 30,
-      "cook_time_min": 25
+      "cook_time_min": 25,
+      "in_the_lab": false,
+      "open_experiment_count": 0,
+      "variant_count": 1
     }
   ]
 }
@@ -388,9 +392,9 @@ Creates a new **Recipe** (starting **Untried**, `is_tried: false`) with its **Ac
 
 ### `GET /api/recipes/{id}`
 
-Returns a **Recipe** by ID with its **Active** **Recipe Version**, all **Recipe Versions** (`versions`, ordered with `active` first, then `variant`, `experiment`, `archived`), **Sources**, and `tags`.
+Returns a **Recipe** by ID with its **Active** **Recipe Version** (`active_version`), all **Recipe Versions** (`versions`, ordered with `active` first, then `variant`, `experiment`, `archived`), **Sources**, and `tags`.
 
-**Response (`200 OK`)**: Same JSON shape as `POST /api/recipes`.
+**Response (`200 OK`)**: Same JSON shape as `POST /api/recipes` (including `versions: [...]`).
 
 **Errors**: `401` when unauthenticated, `404 { "error": "recipe not found" }` if not found.
 
@@ -435,6 +439,8 @@ Edits an editable **Recipe Version** (`active`, `variant`, or `experiment`) in p
 
 ```json
 {
+  "name": "High-Hydration Tray Bake",
+  "what_changed": "Increased hydration and fermented overnight",
   "servings": 10,
   "servings_unit": "slices",
   "prep_time_min": 35,
@@ -456,12 +462,105 @@ Edits an editable **Recipe Version** (`active`, `variant`, or `experiment`) in p
 }
 ```
 
+- `name` and `what_changed` (optional): trimmed strings. For `variant` and `experiment` versions, `name` must not be empty when supplied.
+- When `what_changed` is supplied on an open `experiment` version without manual `ingredients` or `steps`, the AI Experiment editor applies `what_changed` against the Experiment's base version (`parent_version_id`, or the Recipe's `active` version) to update `servings`, `servings_unit`, `prep_time_min`, `cook_time_min`, `ingredients`, `steps`, and `notes`.
 - `prep_time_min` and `cook_time_min` may be set to `null` to clear the stored time.
 - `servings`, `prep_time_min`, and `cook_time_min` must not be negative.
 
 **Response (`200 OK`)**: Updated **Recipe Version** JSON.
 
-**Errors**: `400` on invalid JSON or validation failure, `401` when unauthenticated, `404 { "error": "recipe version not found" }` if not found, `409 { "error": "archived recipe versions cannot be edited" }` when targeting an immutable `archived` version.
+**Errors**: `400` on invalid JSON or validation failure, `401` when unauthenticated, `403` on cookie CSRF failure, `404 { "error": "recipe version not found" }` if not found, `409 { "error": "archived recipe versions cannot be edited" }` when targeting an immutable `archived` version, `422` when AI Experiment editing produces an invalid draft, `502` on upstream AI editor failure, `503` when the AI Experiment editor is not configured.
+
+## Lab, Experiments, Variants & History
+
+### `GET /api/lab`
+
+Returns all open **Experiments** (`role = 'experiment'`) across non-**Retired** **Recipes**, paired with each **Recipe**'s current **Active** **Recipe Version** and cook-log counts/notes for the **Experiment**.
+
+**Response (`200 OK`)**
+
+```json
+{
+  "experiments": [
+    {
+      "recipe_id": "uuid",
+      "recipe_title": "Sourdough Focaccia",
+      "hero_image_key": null,
+      "active_version": { "...": "..." },
+      "experiment": { "...": "..." },
+      "cook_count": 1,
+      "cook_logs": [
+        {
+          "id": "uuid",
+          "meal_date": "2026-06-11",
+          "notes": "Great caramelised crust",
+          "cooked_by": "stu@example.com",
+          "cooked_by_name": "Stu"
+        }
+      ],
+      "cook_notes": ["Great caramelised crust"]
+    }
+  ]
+}
+```
+
+**Errors**: `401` when unauthenticated.
+
+### `POST /api/recipes/{id}/experiments`
+
+Forks an **Active** version or **Variant** into a new open **Experiment** (`role = 'experiment'`) from a free-text `what_changed` note. Uses the AI Experiment editor (Azure AI Foundry in `prod`, deterministic rule-based editor in `dev`) to apply the described tweaks or pasted recipe changes against the parent version (`parent_version_id`, defaulting to the **Recipe**'s current **Active** version), producing structured `servings`, `servings_unit`, `prep_time_min`, `cook_time_min`, `ingredients`, `steps`, `notes`, and an editable short `name` (when `name` is omitted), and transactionally reindexes `recipes_fts`.
+
+**Request body (`application/json`)**
+
+```json
+{
+  "what_changed": "Swap butter for brown butter, double the garlic, cut bake time by 5 mins",
+  "name": "Brown Butter & 2x Garlic",
+  "parent_version_id": "uuid"
+}
+```
+
+- `what_changed` (required): non-empty string describing the tweaks, notes, or modified recipe being tried.
+- `name` (optional): custom short title; generated from the AI edit / `what_changed` when omitted.
+- `parent_version_id` (optional): ID of an `active` or `variant` **Recipe Version** on the same **Recipe**; defaults to the current `active` version.
+
+**Response (`201 Created`)**: Newly created `experiment` **Recipe Version** JSON.
+
+**Errors**: `400` on missing `what_changed` or invalid `parent_version_id`, `401` when unauthenticated, `403` on cookie CSRF failure, `404` if recipe or parent version is not found, `422` when AI Experiment editing produces an invalid draft, `502` on upstream AI editor failure, `503` when the AI Experiment editor is not configured.
+
+### `POST /api/recipes/{id}/versions/{vid}/make-active`
+
+Atomically demotes the **Recipe**'s current **Active** version (`role = 'active'`) to `archived` in **History** (assigned a fallback title if its `name` was blank) and promotes the target **Experiment** or **Variant** (`{vid}`) to `active` in a single SQLite write transaction. Preserves all existing `meal_entries` links (`version_id` references remain unchanged), enforces the single-**Active** invariant (`idx_recipe_versions_one_active`), and transactionally reindexes `recipes_fts` (excluding `archived` versions).
+
+**Response (`200 OK`)**: Promoted `active` **Recipe Version** JSON.
+
+**Errors**: `400` when targeting an `archived` version, `401` when unauthenticated, `403` on cookie CSRF failure, `404` if recipe or version is not found.
+
+### `POST /api/recipes/{id}/versions/{vid}/keep-as-variant`
+
+Converts an open **Experiment** (`role = 'experiment'`) into a named **Variant** (`role = 'variant'`) alongside the **Active** version, and transactionally reindexes `recipes_fts`.
+
+**Request body (`application/json`, optional)**
+
+```json
+{
+  "name": "Air Fryer Crisp"
+}
+```
+
+- `name` (optional): overrides the **Variant**'s name; falls back to the **Experiment**'s existing `name` (or auto-generated title from `what_changed`).
+
+**Response (`200 OK`)**: Updated `variant` **Recipe Version** JSON.
+
+**Errors**: `400` if version is not an `experiment` or resulting `name` is empty, `401` when unauthenticated, `403` on cookie CSRF failure, `404` if recipe or version is not found.
+
+### `POST /api/recipes/{id}/versions/{vid}/archive`
+
+Moves an **Experiment** or **Variant** to immutable **History** (`role = 'archived'`) and transactionally reindexes `recipes_fts` so **History** content is excluded from **Library** search. The **Active** version cannot be archived directly (`400 Bad Request`).
+
+**Response (`200 OK`)**: Updated `archived` **Recipe Version** JSON.
+
+**Errors**: `400 { "error": "cannot archive the active version" }` when targeting the `active` version, `401` when unauthenticated, `403` on cookie CSRF failure, `404` if recipe or version is not found.
 
 ### `POST /api/recipes/{id}/image`
 

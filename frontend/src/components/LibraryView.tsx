@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Check, Clock, Plus, Search, Star, Tag, X } from 'lucide-react';
+import { Check, Clock, FlaskConical, GitBranch, Plus, Search, Star, Tag, X } from 'lucide-react';
 import {
   LibrarySort,
   LibraryStatus,
@@ -19,6 +19,7 @@ const PRIMARY_STATUSES: Array<{ value: LibraryStatus; label: string }> = [
   { value: 'favourites', label: 'Favourites' },
   { value: 'untried', label: 'Untried' },
   { value: 'tried', label: 'Tried' },
+  { value: 'in_the_lab', label: 'In the Lab' },
 ];
 
 export function LibraryView({ onSelectRecipe, onNewRecipe }: LibraryViewProps) {
@@ -411,6 +412,18 @@ export function LibraryView({ onSelectRecipe, onNewRecipe }: LibraryViewProps) {
                     {r.is_retired && (
                       <span className="text-xs font-medium px-2 py-0.5 rounded-full bg-stone-200 text-stone-600">
                         Retired
+                      </span>
+                    )}
+                    {(r.in_the_lab || (r.open_experiment_count ?? 0) > 0) && (
+                      <span className="inline-flex items-center gap-1 text-xs font-medium px-2.5 py-0.5 rounded-full bg-amber-50 text-amber-800 ring-1 ring-amber-200/80">
+                        <FlaskConical className="w-3 h-3" />
+                        In the Lab
+                      </span>
+                    )}
+                    {(r.variant_count ?? 0) > 0 && (
+                      <span className="inline-flex items-center gap-1 text-xs font-medium px-2 py-0.5 rounded-full bg-stone-100 text-stone-600">
+                        <GitBranch className="w-3 h-3 text-stone-400" />
+                        {r.variant_count} {r.variant_count === 1 ? 'variant' : 'variants'}
                       </span>
                     )}
                   </div>

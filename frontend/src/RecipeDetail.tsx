@@ -1,20 +1,32 @@
-import { ChangeEvent, FormEvent, useRef, useState } from 'react';
+import { ChangeEvent, FormEvent, useEffect, useRef, useState } from 'react';
 import {
   Archive,
   Bookmark,
   Camera,
+  Check,
   CheckCircle2,
   ChefHat,
+  ChevronDown,
+  ChevronRight,
   Clock,
   ExternalLink,
+  FlaskConical,
+  GitBranch,
   Heart,
+  History,
   Pencil,
+  Plus,
   RotateCcw,
   Trash2,
   Users,
 } from 'lucide-react';
 import {
+  archiveVersion,
+  createExperiment,
   deleteRecipeImage,
+  getRecipe,
+  keepVersionAsVariant,
+  makeVersionActive,
   Recipe,
   recipeImageUrl,
   RecipeVersion,
@@ -24,7 +36,6 @@ import {
   uploadRecipeImage,
 } from './api';
 import { InlineTagEditor } from './components/InlineTagEditor';
-import { resolveCookVersion } from './components/CookModeView';
 
 interface IngredientDraft {
   group?: string;
@@ -53,30 +64,17 @@ interface RecipeDetailProps {
   onSelectVersion?: (versionId: string) => void;
   onStartCook?: (versionId: string) => void;
   onRecipeChange: (recipeId: string, updater: (prev: Recipe) => Recipe) => void;
+  onLabChanged?: () => void;
 }
 
 export function RecipeDetail({
   recipe,
-  selectedVersionId,
+  selectedVersionId: externalVersionId,
   onSelectVersion,
   onStartCook,
   onRecipeChange,
+  onLabChanged,
 }: RecipeDetailProps) {
-  const [internalVersionId, setInternalVersionId] = useState<string>(
-    selectedVersionId ?? recipe.active_version.id
-  );
-  const currentVersionId = selectedVersionId ?? internalVersionId;
-  const displayedVersion: RecipeVersion = resolveCookVersion(recipe, currentVersionId);
-  const selectableVersions =
-    recipe.versions && recipe.versions.length > 0
-      ? recipe.versions.filter((v) => v.role !== 'archived')
-      : [recipe.active_version];
-
-  const handleChooseVersion = (vid: string) => {
-    setInternalVersionId(vid);
-    onSelectVersion?.(vid);
-  };
-
   const [editing, setEditing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [savingTags, setSavingTags] = useState(false);
@@ -84,9 +82,49 @@ export function RecipeDetail({
   const [uploadingPhoto, setUploadingPhoto] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const allVersions: RecipeVersion[] =
+    recipe.versions && recipe.versions.length > 0 ? recipe.versions : [recipe.active_version];
 
-  // Edit form state
+  const [internalVersionId, setInternalVersionId] = useState<string>(
+    externalVersionId || recipe.active_version.id
+  );
+  const selectedVersionId = externalVersionId ?? internalVersionId;
+
+  const chooseVersion = (vid: string) => {
+    setInternalVersionId(vid);
+    onSelectVersion?.(vid);
+  };
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [showExperimentForm, setShowExperimentForm] = useState(false);
+  const [experimentWhatChanged, setExperimentWhatChanged] = useState('');
+  const [creatingExperiment, setCreatingExperiment] = useState(false);
+  const [resolvingVersion, setResolvingVersion] = useState(false);
+  const [expTitleDraft, setExpTitleDraft] = useState('');
+  const [expWhatChangedDraft, setExpWhatChangedDraft] = useState('');
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const syncGenRef = useRef(0);
+  const renamePromiseRef = useRef<Promise<void> | null>(null);
+
+  const selectedVersion: RecipeVersion =
+    allVersions.find((v) => v.id === selectedVersionId) ?? recipe.active_version;
+
+  const variantVersions = allVersions.filter((v) => v.role === 'variant');
+  const experimentVersions = allVersions.filter((v) => v.role === 'experiment');
+  const historyVersions = allVersions.filter((v) => v.role === 'archived');
+
+  useEffect(() => {
+    setExpTitleDraft(selectedVersion.name);
+  }, [selectedVersion.id, selectedVersion.name]);
+
+  useEffect(() => {
+    setExpWhatChangedDraft('');
+    if (selectedVersion.role === 'archived') {
+      setHistoryOpen(true);
+    }
+  }, [selectedVersion.id, selectedVersion.role]);
+
+  // Edit form state (Active version only)
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [tagsText, setTagsText] = useState('');
@@ -99,27 +137,168 @@ export function RecipeDetail({
   const [steps, setSteps] = useState<StepDraft[]>([]);
   const [sources, setSources] = useState<SourceDraft[]>([]);
 
+  const syncFreshRecipe = async (nextSelectedVersionId?: string) => {
+    const targetId = recipe.id;
+    const gen = ++syncGenRef.current;
+    const refreshed = await getRecipe(targetId);
+    if (gen !== syncGenRef.current) return;
+    onRecipeChange(targetId, () => refreshed);
+    if (nextSelectedVersionId) {
+      chooseVersion(nextSelectedVersionId);
+    } else {
+      chooseVersion(refreshed.active_version.id);
+    }
+    onLabChanged?.();
+  };
+
+  const handleStartExperiment = async (e: FormEvent) => {
+    e.preventDefault();
+    const trimmed = experimentWhatChanged.trim();
+    if (!trimmed) return;
+    setCreatingExperiment(true);
+    setActionError(null);
+    try {
+      const parentId =
+        selectedVersion.role === 'active' || selectedVersion.role === 'variant'
+          ? selectedVersion.id
+          : recipe.active_version.id;
+      const created = await createExperiment(recipe.id, {
+        what_changed: trimmed,
+        parent_version_id: parentId,
+      });
+      setExperimentWhatChanged('');
+      setShowExperimentForm(false);
+      await syncFreshRecipe(created.id);
+    } catch (err: unknown) {
+      setActionError(err instanceof Error ? err.message : 'Could not start experiment');
+    } finally {
+      setCreatingExperiment(false);
+    }
+  };
+
+  const handleRenameExperimentInline = async () => {
+    const trimmed = expTitleDraft.trim();
+    if (!trimmed || trimmed === selectedVersion.name) return;
+    const targetVid = selectedVersion.id;
+    const task = (async () => {
+      try {
+        await updateRecipeVersion(recipe.id, targetVid, { name: trimmed });
+        await syncFreshRecipe(targetVid);
+      } catch (err: unknown) {
+        setActionError(err instanceof Error ? err.message : 'Could not update title');
+      }
+    })();
+    renamePromiseRef.current = task;
+    try {
+      await task;
+    } finally {
+      if (renamePromiseRef.current === task) {
+        renamePromiseRef.current = null;
+      }
+    }
+  };
+
+  const handleIterateExperiment = async (e: FormEvent) => {
+    e.preventDefault();
+    const trimmed = expWhatChangedDraft.trim();
+    if (!trimmed) return;
+    setResolvingVersion(true);
+    setActionError(null);
+    try {
+      if (renamePromiseRef.current) {
+        await renamePromiseRef.current;
+      }
+      const payload: { what_changed: string; name?: string } = { what_changed: trimmed };
+      if (expTitleDraft.trim() && expTitleDraft.trim() !== selectedVersion.name) {
+        payload.name = expTitleDraft.trim();
+      }
+      await updateRecipeVersion(recipe.id, selectedVersion.id, payload);
+      setExpWhatChangedDraft('');
+      await syncFreshRecipe(selectedVersion.id);
+    } catch (err: unknown) {
+      setActionError(err instanceof Error ? err.message : 'Could not update experiment');
+    } finally {
+      setResolvingVersion(false);
+    }
+  };
+
+  const handleMakeSelectedActive = async () => {
+    setResolvingVersion(true);
+    setActionError(null);
+    try {
+      const targetVid = selectedVersion.id;
+      if (renamePromiseRef.current) {
+        await renamePromiseRef.current;
+      }
+      if (
+        selectedVersion.role === 'experiment' &&
+        expTitleDraft.trim() &&
+        expTitleDraft.trim() !== selectedVersion.name
+      ) {
+        await updateRecipeVersion(recipe.id, targetVid, { name: expTitleDraft.trim() });
+      }
+      const promoted = await makeVersionActive(recipe.id, targetVid);
+      await syncFreshRecipe(promoted.id);
+    } catch (err: unknown) {
+      setActionError(err instanceof Error ? err.message : 'Could not make version Active');
+    } finally {
+      setResolvingVersion(false);
+    }
+  };
+
+  const handleKeepSelectedAsVariant = async () => {
+    setResolvingVersion(true);
+    setActionError(null);
+    try {
+      if (renamePromiseRef.current) {
+        await renamePromiseRef.current;
+      }
+      const nameToUse = expTitleDraft.trim() || selectedVersion.name;
+      const variant = await keepVersionAsVariant(recipe.id, selectedVersion.id, {
+        name: nameToUse,
+      });
+      await syncFreshRecipe(variant.id);
+    } catch (err: unknown) {
+      setActionError(err instanceof Error ? err.message : 'Could not save as Variant');
+    } finally {
+      setResolvingVersion(false);
+    }
+  };
+
+  const handleArchiveSelected = async () => {
+    setResolvingVersion(true);
+    setActionError(null);
+    try {
+      if (renamePromiseRef.current) {
+        await renamePromiseRef.current;
+      }
+      await archiveVersion(recipe.id, selectedVersion.id);
+      await syncFreshRecipe(recipe.active_version.id);
+    } catch (err: unknown) {
+      setActionError(err instanceof Error ? err.message : 'Could not archive version');
+    } finally {
+      setResolvingVersion(false);
+    }
+  };
+
   const startEditing = () => {
+    if (selectedVersion.role !== 'active') return;
     setActionError(null);
     setTitle(recipe.title);
     setDescription(recipe.description);
     setTagsText(recipe.tags.join(', '));
-    setServings(String(displayedVersion.servings));
-    setServingsUnit(displayedVersion.servings_unit);
+    setServings(String(selectedVersion.servings));
+    setServingsUnit(selectedVersion.servings_unit);
     setPrepTimeMin(
-      displayedVersion.prep_time_min != null
-        ? String(displayedVersion.prep_time_min)
-        : ''
+      selectedVersion.prep_time_min != null ? String(selectedVersion.prep_time_min) : ''
     );
     setCookTimeMin(
-      displayedVersion.cook_time_min != null
-        ? String(displayedVersion.cook_time_min)
-        : ''
+      selectedVersion.cook_time_min != null ? String(selectedVersion.cook_time_min) : ''
     );
-    setNotes(displayedVersion.notes);
+    setNotes(selectedVersion.notes);
     setIngredients(
-      displayedVersion.ingredients.length > 0
-        ? displayedVersion.ingredients.map((ing) => ({
+      selectedVersion.ingredients.length > 0
+        ? selectedVersion.ingredients.map((ing) => ({
             group: ing.group,
             qty: ing.qty != null ? String(ing.qty) : '',
             unit: ing.unit ?? '',
@@ -130,8 +309,8 @@ export function RecipeDetail({
         : [{ qty: '', unit: '', item: '', note: '' }]
     );
     setSteps(
-      displayedVersion.steps.length > 0
-        ? displayedVersion.steps.map((s) => ({ section: s.section, text: s.text }))
+      selectedVersion.steps.length > 0
+        ? selectedVersion.steps.map((s) => ({ section: s.section, text: s.text }))
         : [{ text: '' }]
     );
     setSources(
@@ -206,24 +385,10 @@ export function RecipeDetail({
   const handleSaveEdit = async (e: FormEvent) => {
     e.preventDefault();
     const targetId = recipe.id;
-    const targetVersionId = displayedVersion.id;
+    const targetVersionId = selectedVersion.id;
     setSaving(true);
     setActionError(null);
     try {
-      const parsedTags = tagsText
-        .split(',')
-        .map((t) => t.trim())
-        .filter(Boolean);
-
-      const cleanSources = sources
-        .filter((s) => s.label.trim() !== '')
-        .map((s) => ({
-          kind: s.kind,
-          label: s.label.trim(),
-          url: s.url.trim(),
-          canonical_url: s.canonical_url,
-        }));
-
       const parsedServings = servings.trim() ? Number(servings) : 4;
       const parsedPrep = prepTimeMin.trim() ? Number(prepTimeMin) : null;
       const parsedCook = cookTimeMin.trim() ? Number(cookTimeMin) : null;
@@ -246,6 +411,20 @@ export function RecipeDetail({
           text: step.text.trim(),
         }));
 
+      const parsedTags = tagsText
+        .split(',')
+        .map((t) => t.trim())
+        .filter(Boolean);
+
+      const cleanSources = sources
+        .filter((s) => s.label.trim() !== '')
+        .map((s) => ({
+          kind: s.kind,
+          label: s.label.trim(),
+          url: s.url.trim(),
+          canonical_url: s.canonical_url,
+        }));
+
       const updatedRecipe = await updateRecipe(targetId, {
         title: title.trim(),
         description: description.trim(),
@@ -263,29 +442,29 @@ export function RecipeDetail({
         updated_at: updatedRecipe.updated_at,
       }));
 
-      const updatedVersion = await updateRecipeVersion(
-        targetId,
-        targetVersionId,
-        {
-          servings: parsedServings,
-          servings_unit: servingsUnit.trim(),
-          prep_time_min: parsedPrep,
-          cook_time_min: parsedCook,
-          ingredients: cleanIngredients,
-          steps: cleanSteps,
-          notes: notes.trim(),
-        }
-      );
+      const updatedVersion = await updateRecipeVersion(targetId, targetVersionId, {
+        servings: parsedServings,
+        servings_unit: servingsUnit.trim(),
+        prep_time_min: parsedPrep,
+        cook_time_min: parsedCook,
+        ingredients: cleanIngredients,
+        steps: cleanSteps,
+        notes: notes.trim(),
+      });
 
-      onRecipeChange(targetId, (prev) => ({
-        ...prev,
-        active_version:
-          prev.active_version.id === updatedVersion.id ? updatedVersion : prev.active_version,
-        versions: prev.versions
-          ? prev.versions.map((v) => (v.id === updatedVersion.id ? updatedVersion : v))
-          : [updatedVersion],
-      }));
+      onRecipeChange(targetId, (prev) => {
+        const nextVersions = (prev.versions ?? [prev.active_version]).map((v) =>
+          v.id === updatedVersion.id ? updatedVersion : v
+        );
+        return {
+          ...prev,
+          active_version:
+            updatedVersion.role === 'active' ? updatedVersion : prev.active_version,
+          versions: nextVersions,
+        };
+      });
       setEditing(false);
+      onLabChanged?.();
     } catch (err: unknown) {
       setActionError(err instanceof Error ? err.message : 'Could not save changes');
     } finally {
@@ -608,79 +787,81 @@ export function RecipeDetail({
           </div>
 
           {/* Edit Sources */}
-          <div className="space-y-3">
-            <div className="flex items-center justify-between">
-              <h2 className="text-sm font-semibold text-stone-800">Sources</h2>
-              <button
-                type="button"
-                onClick={() =>
-                  setSources((prev) => [...prev, { kind: 'url', label: '', url: '' }])
-                }
-                className="text-xs font-medium text-stone-600 hover:text-stone-900 cursor-pointer"
-              >
-                + Add source
-              </button>
-            </div>
-            {sources.map((src, idx) => (
-              <div key={idx} className="grid grid-cols-12 gap-2 items-center">
-                <select
-                  aria-label={`Source ${idx + 1} kind`}
-                  value={src.kind}
-                  onChange={(e) =>
-                    setSources((prev) =>
-                      prev.map((row, i) =>
-                        i === idx ? { ...row, kind: e.target.value as SourceKind } : row
-                      )
-                    )
-                  }
-                  className="col-span-3 rounded-xl border border-stone-200 px-2.5 py-2 text-sm bg-white"
-                >
-                  <option value="url">Web URL</option>
-                  <option value="book">Book</option>
-                  <option value="person">Person</option>
-                  <option value="wayback">Wayback</option>
-                </select>
-                <input
-                  type="text"
-                  aria-label={`Source ${idx + 1} label`}
-                  placeholder="Source label"
-                  value={src.label}
-                  onChange={(e) =>
-                    setSources((prev) =>
-                      prev.map((row, i) => (i === idx ? { ...row, label: e.target.value } : row))
-                    )
-                  }
-                  className="col-span-4 rounded-xl border border-stone-200 px-2.5 py-2 text-sm"
-                />
-                <input
-                  type="text"
-                  aria-label={`Source ${idx + 1} URL`}
-                  placeholder="https://..."
-                  value={src.url}
-                  onChange={(e) =>
-                    setSources((prev) =>
-                      prev.map((row, i) => (i === idx ? { ...row, url: e.target.value } : row))
-                    )
-                  }
-                  className="col-span-4 rounded-xl border border-stone-200 px-2.5 py-2 text-sm"
-                />
+          {selectedVersion.role === 'active' && (
+            <div className="space-y-3">
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-semibold text-stone-800">Sources</h2>
                 <button
                   type="button"
-                  aria-label={`Remove source ${idx + 1}`}
                   onClick={() =>
-                    setSources((prev) =>
-                      prev.length > 1
-                        ? prev.filter((_, i) => i !== idx)
-                        : [{ kind: 'url', label: '', url: '' }]
-                    )
+                    setSources((prev) => [...prev, { kind: 'url', label: '', url: '' }])
                   }
-                  className="col-span-1 flex justify-center text-stone-400 hover:text-stone-700 cursor-pointer"
+                  className="text-xs font-medium text-stone-600 hover:text-stone-900 cursor-pointer"
                 >
-                  <Trash2 className="w-4 h-4" />
+                  + Add source
                 </button>
               </div>
-            ))}
-          </div>
+              {sources.map((src, idx) => (
+                <div key={idx} className="grid grid-cols-12 gap-2 items-center">
+                  <select
+                    aria-label={`Source ${idx + 1} kind`}
+                    value={src.kind}
+                    onChange={(e) =>
+                      setSources((prev) =>
+                        prev.map((row, i) =>
+                          i === idx ? { ...row, kind: e.target.value as SourceKind } : row
+                        )
+                      )
+                    }
+                    className="col-span-3 rounded-xl border border-stone-200 px-2.5 py-2 text-sm bg-white"
+                  >
+                    <option value="url">Web URL</option>
+                    <option value="book">Book</option>
+                    <option value="person">Person</option>
+                    <option value="wayback">Wayback</option>
+                  </select>
+                  <input
+                    type="text"
+                    aria-label={`Source ${idx + 1} label`}
+                    placeholder="Source label"
+                    value={src.label}
+                    onChange={(e) =>
+                      setSources((prev) =>
+                        prev.map((row, i) => (i === idx ? { ...row, label: e.target.value } : row))
+                      )
+                    }
+                    className="col-span-4 rounded-xl border border-stone-200 px-2.5 py-2 text-sm"
+                  />
+                  <input
+                    type="text"
+                    aria-label={`Source ${idx + 1} URL`}
+                    placeholder="https://..."
+                    value={src.url}
+                    onChange={(e) =>
+                      setSources((prev) =>
+                        prev.map((row, i) => (i === idx ? { ...row, url: e.target.value } : row))
+                      )
+                    }
+                    className="col-span-4 rounded-xl border border-stone-200 px-2.5 py-2 text-sm"
+                  />
+                  <button
+                    type="button"
+                    aria-label={`Remove source ${idx + 1}`}
+                    onClick={() =>
+                      setSources((prev) =>
+                        prev.length > 1
+                          ? prev.filter((_, i) => i !== idx)
+                          : [{ kind: 'url', label: '', url: '' }]
+                      )
+                    }
+                    className="col-span-1 flex justify-center text-stone-400 hover:text-stone-700 cursor-pointer"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
 
           <div className="flex justify-end gap-3 pt-2">
             <button
@@ -753,55 +934,28 @@ export function RecipeDetail({
             </div>
 
             <div className="flex items-center gap-2">
-              {onStartCook && (
+              {onStartCook && selectedVersion.role !== 'archived' && (
                 <button
                   type="button"
-                  onClick={() => onStartCook(displayedVersion.id)}
+                  onClick={() => onStartCook(selectedVersion.id)}
                   className="inline-flex items-center gap-1.5 rounded-full bg-amber-600 px-4 py-2 text-sm font-semibold text-white hover:bg-amber-700 transition-colors cursor-pointer"
                 >
                   <ChefHat className="w-4 h-4" />
                   Cook Mode
                 </button>
               )}
-              <button
-                type="button"
-                onClick={startEditing}
-                className="inline-flex items-center gap-1.5 rounded-full bg-stone-100 px-4 py-2 text-sm font-medium text-stone-800 hover:bg-stone-200/70 transition-colors cursor-pointer"
-              >
-                <Pencil className="w-3.5 h-3.5" />
-                Edit
-              </button>
+              {selectedVersion.role === 'active' && (
+                <button
+                  type="button"
+                  onClick={startEditing}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-stone-100 px-4 py-2 text-sm font-medium text-stone-800 hover:bg-stone-200/70 transition-colors cursor-pointer"
+                >
+                  <Pencil className="w-3.5 h-3.5" />
+                  Edit
+                </button>
+              )}
             </div>
           </div>
-
-          {selectableVersions.length > 1 && (
-            <div className="flex flex-wrap gap-2" role="group" aria-label="Recipe versions">
-              {selectableVersions.map((v) => {
-                const active = v.id === displayedVersion.id;
-                const label =
-                  v.role === 'active'
-                    ? 'Active'
-                    : v.name
-                    ? `${v.role.charAt(0).toUpperCase() + v.role.slice(1)}: ${v.name}`
-                    : v.role;
-                return (
-                  <button
-                    key={v.id}
-                    type="button"
-                    aria-pressed={active}
-                    onClick={() => handleChooseVersion(v.id)}
-                    className={`px-3 py-1.5 rounded-full text-xs font-semibold transition-colors cursor-pointer ${
-                      active
-                        ? 'bg-stone-900 text-white'
-                        : 'bg-stone-100 text-stone-700 hover:bg-stone-200'
-                    }`}
-                  >
-                    {label}
-                  </button>
-                );
-              })}
-            </div>
-          )}
 
           {/* One-tap status controls */}
           <div className="flex flex-wrap gap-2">
@@ -875,24 +1029,358 @@ export function RecipeDetail({
             </button>
           </div>
 
+          {/* Version Switcher & + Experiment */}
+          <div className="space-y-3 border-t border-stone-100 pt-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div
+                className="flex flex-wrap items-center gap-1.5"
+                role="group"
+                aria-label="Recipe versions"
+              >
+                <button
+                  type="button"
+                  aria-pressed={selectedVersion.id === recipe.active_version.id}
+                  onClick={() => chooseVersion(recipe.active_version.id)}
+                  className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                    selectedVersion.id === recipe.active_version.id
+                      ? 'bg-stone-900 text-white'
+                      : 'bg-stone-100 text-stone-700 hover:bg-stone-200/70'
+                  }`}
+                >
+                  Active version
+                  {recipe.active_version.name ? ` · ${recipe.active_version.name}` : ''}
+                </button>
+
+                {variantVersions.map((v) => {
+                  const active = selectedVersion.id === v.id;
+                  return (
+                    <button
+                      key={v.id}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => chooseVersion(v.id)}
+                      className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-stone-900 text-white'
+                          : 'bg-stone-100 text-stone-700 hover:bg-stone-200/70'
+                      }`}
+                    >
+                      <GitBranch className="w-3 h-3" />
+                      {v.name || 'Variant'}
+                    </button>
+                  );
+                })}
+
+                {experimentVersions.map((v) => {
+                  const active = selectedVersion.id === v.id;
+                  return (
+                    <button
+                      key={v.id}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => chooseVersion(v.id)}
+                      className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-amber-800 text-white'
+                          : 'bg-amber-50 text-amber-900 ring-1 ring-amber-200 hover:bg-amber-100/80'
+                      }`}
+                    >
+                      <FlaskConical className="w-3 h-3" />
+                      {v.name || 'Experiment'}
+                    </button>
+                  );
+                })}
+
+                {historyVersions.length > 0 && (
+                  <button
+                    type="button"
+                    aria-expanded={historyOpen}
+                    onClick={() => setHistoryOpen((prev) => !prev)}
+                    className={`inline-flex items-center gap-1 rounded-full px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                      historyOpen || selectedVersion.role === 'archived'
+                        ? 'bg-stone-200 text-stone-800'
+                        : 'text-stone-500 hover:bg-stone-100 hover:text-stone-700'
+                    }`}
+                  >
+                    <History className="w-3 h-3" />
+                    History ({historyVersions.length})
+                    {historyOpen ? (
+                      <ChevronDown className="w-3 h-3" />
+                    ) : (
+                      <ChevronRight className="w-3 h-3" />
+                    )}
+                  </button>
+                )}
+              </div>
+
+              {(selectedVersion.role === 'active' || selectedVersion.role === 'variant') && (
+                <button
+                  type="button"
+                  onClick={() => setShowExperimentForm((prev) => !prev)}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-amber-100 px-3.5 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-200/80 transition-colors cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  + Experiment
+                </button>
+              )}
+            </div>
+
+            {historyOpen && historyVersions.length > 0 && (
+              <div
+                aria-label="Archived history versions"
+                className="flex flex-wrap items-center gap-1.5 rounded-xl bg-stone-50 p-2.5 ring-1 ring-stone-200/70"
+              >
+                <span className="text-xs font-medium text-stone-400 px-1.5">History:</span>
+                {historyVersions.map((v, idx) => {
+                  const active = selectedVersion.id === v.id;
+                  return (
+                    <button
+                      key={v.id}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => chooseVersion(v.id)}
+                      className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-stone-700 text-white'
+                          : 'bg-white text-stone-600 ring-1 ring-stone-200 hover:bg-stone-100'
+                      }`}
+                    >
+                      {v.name || `Archived #${idx + 1}`}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {showExperimentForm && (
+              <form
+                onSubmit={handleStartExperiment}
+                aria-label="Start an Experiment"
+                className="rounded-2xl bg-amber-50/70 border border-amber-200/80 p-4 space-y-3"
+              >
+                <div>
+                  <label
+                    htmlFor="experiment-what-changed"
+                    className="block text-xs font-semibold uppercase tracking-wide text-amber-900 mb-1.5"
+                  >
+                    What do you want to try?
+                  </label>
+                  <textarea
+                    id="experiment-what-changed"
+                    rows={5}
+                    required
+                    value={experimentWhatChanged}
+                    onChange={(e) => setExperimentWhatChanged(e.target.value)}
+                    placeholder="Swap butter for brown butter, double the garlic, cut bake time by 5 mins — or paste a modified recipe..."
+                    className="w-full min-h-[120px] rounded-xl border border-amber-300 bg-white px-3.5 py-2.5 text-sm text-stone-900 focus:outline-none focus:ring-2 focus:ring-amber-500/30"
+                  />
+                </div>
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowExperimentForm(false);
+                      setExperimentWhatChanged('');
+                    }}
+                    className="rounded-full px-3.5 py-1.5 text-xs font-medium text-stone-600 hover:bg-amber-100/60 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={creatingExperiment || !experimentWhatChanged.trim()}
+                    className="inline-flex items-center gap-1.5 rounded-full bg-stone-900 px-4 py-1.5 text-xs font-semibold text-white hover:bg-stone-800 disabled:opacity-50 cursor-pointer"
+                  >
+                    <FlaskConical className="w-3.5 h-3.5" />
+                    {creatingExperiment ? 'Applying...' : 'Start Experiment'}
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {/* Selected Version Banner (Experiment / Variant / History) */}
+            {selectedVersion.role === 'experiment' && (
+              <div className="rounded-2xl bg-amber-50/80 border border-amber-200 p-4 space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="space-y-1.5 flex-1">
+                    <div className="flex items-center gap-2">
+                      <span className="inline-flex items-center gap-1 rounded-full bg-amber-200/80 px-2.5 py-0.5 text-xs font-semibold text-amber-950">
+                        <FlaskConical className="w-3 h-3" />
+                        Open Experiment
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <label
+                        htmlFor="detail-experiment-title"
+                        className="text-xs font-medium text-amber-900"
+                      >
+                        Experiment title:
+                      </label>
+                      <input
+                        id="detail-experiment-title"
+                        type="text"
+                        aria-label="Experiment title"
+                        value={expTitleDraft}
+                        onChange={(e) => setExpTitleDraft(e.target.value)}
+                        onBlur={() => void handleRenameExperimentInline()}
+                        className="rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-sm font-semibold text-stone-900"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={resolvingVersion}
+                      onClick={() => void handleMakeSelectedActive()}
+                      className="inline-flex items-center gap-1.5 rounded-full bg-emerald-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50 cursor-pointer"
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                      Make Active
+                    </button>
+                    <button
+                      type="button"
+                      disabled={resolvingVersion}
+                      onClick={() => void handleKeepSelectedAsVariant()}
+                      className="inline-flex items-center gap-1.5 rounded-full bg-white px-3.5 py-1.5 text-xs font-semibold text-stone-800 ring-1 ring-amber-300 hover:bg-amber-100/50 disabled:opacity-50 cursor-pointer"
+                    >
+                      <GitBranch className="w-3.5 h-3.5" />
+                      Keep as Variant
+                    </button>
+                    <button
+                      type="button"
+                      disabled={resolvingVersion}
+                      onClick={() => void handleArchiveSelected()}
+                      className="inline-flex items-center gap-1.5 rounded-full bg-white px-3 py-1.5 text-xs font-medium text-stone-700 ring-1 ring-amber-300 hover:bg-amber-100/50 disabled:opacity-50 cursor-pointer"
+                    >
+                      <Archive className="w-3.5 h-3.5" />
+                      Archive
+                    </button>
+                  </div>
+                </div>
+
+                {selectedVersion.what_changed && (
+                  <p className="text-sm text-amber-900 bg-white/80 border border-amber-200/80 rounded-xl px-3.5 py-2">
+                    <span className="font-semibold">What changed:</span> {selectedVersion.what_changed}
+                  </p>
+                )}
+
+                <form onSubmit={handleIterateExperiment} className="space-y-2">
+                  <label
+                    htmlFor="detail-experiment-tweaks"
+                    className="block text-xs font-semibold uppercase tracking-wide text-amber-900"
+                  >
+                    Experiment notes &amp; tweaks
+                  </label>
+                  <textarea
+                    id="detail-experiment-tweaks"
+                    aria-label="Experiment notes and tweaks"
+                    rows={4}
+                    required
+                    value={expWhatChangedDraft}
+                    onChange={(e) => setExpWhatChangedDraft(e.target.value)}
+                    placeholder="Describe another tweak or paste updated steps/ingredients..."
+                    className="w-full min-h-[100px] rounded-xl border border-amber-300 bg-white px-3.5 py-2.5 text-sm text-stone-900 focus:outline-none focus:ring-2 focus:ring-amber-500/30"
+                  />
+                  <div className="flex justify-end">
+                    <button
+                      type="submit"
+                      disabled={resolvingVersion || !expWhatChangedDraft.trim()}
+                      className="inline-flex items-center gap-1.5 rounded-full bg-stone-900 px-4 py-1.5 text-xs font-semibold text-white hover:bg-stone-800 disabled:opacity-50 cursor-pointer"
+                    >
+                      <FlaskConical className="w-3.5 h-3.5" />
+                      {resolvingVersion ? 'Updating...' : 'Update Experiment'}
+                    </button>
+                  </div>
+                </form>
+              </div>
+            )}
+
+            {selectedVersion.role === 'variant' && (
+              <div className="rounded-2xl bg-stone-50 border border-stone-200 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2">
+                    <span className="inline-flex items-center gap-1 rounded-full bg-stone-200 px-2.5 py-0.5 text-xs font-semibold text-stone-800">
+                      <GitBranch className="w-3 h-3" />
+                      Saved Variant
+                    </span>
+                    <span className="text-sm font-semibold text-stone-900">
+                      {selectedVersion.name}
+                    </span>
+                  </div>
+                  {selectedVersion.what_changed && (
+                    <p className="text-xs text-stone-600">
+                      <span className="font-medium">What changed:</span>{' '}
+                      {selectedVersion.what_changed}
+                    </p>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={resolvingVersion}
+                    onClick={() => void handleMakeSelectedActive()}
+                    className="inline-flex items-center gap-1.5 rounded-full bg-stone-900 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-stone-800 disabled:opacity-50 cursor-pointer"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    Make Active
+                  </button>
+                  <button
+                    type="button"
+                    disabled={resolvingVersion}
+                    onClick={() => void handleArchiveSelected()}
+                    className="inline-flex items-center gap-1.5 rounded-full bg-white px-3 py-1.5 text-xs font-medium text-stone-700 ring-1 ring-stone-200 hover:bg-stone-100 disabled:opacity-50 cursor-pointer"
+                  >
+                    <Archive className="w-3.5 h-3.5" />
+                    Archive
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {selectedVersion.role === 'archived' && (
+              <div className="rounded-2xl bg-stone-100 border border-stone-200 p-4 space-y-1">
+                <div className="flex items-center gap-2">
+                  <span className="inline-flex items-center gap-1 rounded-full bg-stone-200 px-2.5 py-0.5 text-xs font-semibold text-stone-700">
+                    <History className="w-3 h-3" />
+                    History (Immutable)
+                  </span>
+                  <span className="text-sm font-semibold text-stone-800">
+                    {selectedVersion.name || 'Archived Version'}
+                  </span>
+                </div>
+                {selectedVersion.what_changed && (
+                  <p className="text-xs text-stone-600">
+                    <span className="font-medium">What changed:</span>{' '}
+                    {selectedVersion.what_changed}
+                  </p>
+                )}
+                <p className="text-xs text-stone-500">
+                  Archived versions in History are read-only records of past versions and experiments.
+                </p>
+              </div>
+            )}
+          </div>
+
           <div className="flex flex-wrap gap-4 text-sm text-stone-600 border-y border-stone-100 py-3">
             <span className="inline-flex items-center gap-1.5">
               <Users className="w-4 h-4 text-stone-400" />
-              {displayedVersion.servings}
-              {displayedVersion.servings_unit
-                ? ` ${displayedVersion.servings_unit}`
+              {selectedVersion.servings}
+              {selectedVersion.servings_unit
+                ? ` ${selectedVersion.servings_unit}`
                 : ' servings'}
             </span>
-            {displayedVersion.prep_time_min != null && (
+            {selectedVersion.prep_time_min != null && (
               <span className="inline-flex items-center gap-1.5">
                 <Clock className="w-4 h-4 text-stone-400" />
-                Prep {displayedVersion.prep_time_min}m
+                Prep {selectedVersion.prep_time_min}m
               </span>
             )}
-            {displayedVersion.cook_time_min != null && (
+            {selectedVersion.cook_time_min != null && (
               <span className="inline-flex items-center gap-1.5">
                 <Clock className="w-4 h-4 text-stone-400" />
-                Cook {displayedVersion.cook_time_min}m
+                Cook {selectedVersion.cook_time_min}m
               </span>
             )}
           </div>
@@ -902,11 +1390,11 @@ export function RecipeDetail({
               <h2 className="text-sm font-semibold uppercase tracking-wide text-stone-500">
                 Ingredients
               </h2>
-              {displayedVersion.ingredients.length === 0 ? (
+              {selectedVersion.ingredients.length === 0 ? (
                 <p className="text-sm text-stone-400">No ingredients listed.</p>
               ) : (
                 <ul className="space-y-2 text-sm">
-                  {displayedVersion.ingredients.map((ing, idx) => (
+                  {selectedVersion.ingredients.map((ing, idx) => (
                     <li key={idx} className="space-y-0.5">
                       <div className="flex gap-2">
                         <span className="font-medium text-stone-900">
@@ -934,11 +1422,11 @@ export function RecipeDetail({
               <h2 className="text-sm font-semibold uppercase tracking-wide text-stone-500">
                 Steps
               </h2>
-              {displayedVersion.steps.length === 0 ? (
+              {selectedVersion.steps.length === 0 ? (
                 <p className="text-sm text-stone-400">No steps listed.</p>
               ) : (
                 <ol className="space-y-3 text-sm text-stone-800">
-                  {displayedVersion.steps.map((step, idx) => (
+                  {selectedVersion.steps.map((step, idx) => (
                     <li key={idx} className="flex gap-3">
                       <span className="font-semibold text-stone-400 tabular-nums">
                         {idx + 1}.
@@ -951,13 +1439,13 @@ export function RecipeDetail({
             </div>
           </div>
 
-          {displayedVersion.notes && (
+          {selectedVersion.notes && (
             <div className="pt-4 border-t border-stone-100 space-y-1">
               <h2 className="text-sm font-semibold uppercase tracking-wide text-stone-500">
                 Notes
               </h2>
               <p className="text-sm text-stone-700 whitespace-pre-wrap">
-                {displayedVersion.notes}
+                {selectedVersion.notes}
               </p>
             </div>
           )}

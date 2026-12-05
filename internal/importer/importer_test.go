@@ -498,6 +498,118 @@ func TestDevExtractorUnitsAndHTMLContainerFiltering(t *testing.T) {
 	}
 }
 
+func TestFoundryEditExperimentNanoToMiniFallback(t *testing.T) {
+	ctx := context.Background()
+
+	var requestedModels []string
+	var sawExperimentSchema bool
+
+	foundryServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatalf("decode request: %v", err)
+		}
+		model, _ := body["model"].(string)
+		requestedModels = append(requestedModels, model)
+
+		if rf, ok := body["response_format"].(map[string]any); ok && rf["type"] == "json_schema" {
+			if js, ok := rf["json_schema"].(map[string]any); ok && js["name"] == "recipe_experiment_edit" && js["strict"] == true {
+				sawExperimentSchema = true
+			}
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		if model == "gpt-5.4-nano" {
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"name\":\"\",\"what_changed\":\"\",\"servings\":4,\"servings_unit\":\"servings\",\"prep_time_min\":null,\"cook_time_min\":null,\"ingredients\":[],\"steps\":[],\"notes\":\"\"}"}}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"name\":\"Brown butter & 2x garlic\",\"what_changed\":\"Swap butter for brown butter, double the garlic, cut bake time by 5 mins\",\"servings\":4,\"servings_unit\":\"servings\",\"prep_time_min\":15,\"cook_time_min\":10,\"ingredients\":[{\"group\":\"\",\"qty\":115,\"unit\":\"g\",\"item\":\"brown butter\",\"note\":\"\",\"original_text\":\"\"},{\"group\":\"\",\"qty\":4,\"unit\":\"cloves\",\"item\":\"garlic\",\"note\":\"minced\",\"original_text\":\"\"}],\"steps\":[{\"section\":\"\",\"text\":\"Toss in brown butter and garlic, then bake at 200°C for 10 minutes.\"}],\"notes\":\"Nutty aroma\"}"}}]}`))
+	}))
+	defer foundryServer.Close()
+
+	ext, err := importer.NewFoundryExtractor(importer.FoundryConfig{
+		Endpoint:   foundryServer.URL,
+		APIKey:     "test-api-key",
+		HTTPClient: foundryServer.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewFoundryExtractor: %v", err)
+	}
+	imp := importer.New(importer.ImporterOptions{Extractor: ext})
+
+	qtyButter := 115.0
+	qtyGarlic := 2.0
+	prep := 15
+	cook := 15
+	res, err := imp.EditExperiment(ctx, importer.ExperimentEditInput{
+		RecipeTitle: "Garlic Bread",
+		WhatChanged: "Swap butter for brown butter, double the garlic, cut bake time by 5 mins",
+		BaseVersion: store.RecipeVersion{
+			Servings:     4,
+			ServingsUnit: "servings",
+			PrepTimeMin:  &prep,
+			CookTimeMin:  &cook,
+			Ingredients: []store.Ingredient{
+				{Qty: &qtyButter, Unit: "g", Item: "butter"},
+				{Qty: &qtyGarlic, Unit: "cloves", Item: "garlic"},
+			},
+			Steps: []store.Step{
+				{Text: "Bake with butter and garlic for 15 minutes."},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("EditExperiment failed: %v", err)
+	}
+	if !sawExperimentSchema {
+		t.Fatal("expected strict recipe_experiment_edit json_schema")
+	}
+	if len(requestedModels) != 2 || requestedModels[0] != "gpt-5.4-nano" || requestedModels[1] != "gpt-5.4-mini" {
+		t.Fatalf("expected nano -> mini fallback, got %v", requestedModels)
+	}
+	if res.Name != "Brown butter & 2x garlic" {
+		t.Fatalf("unexpected experiment name %q", res.Name)
+	}
+	if res.CookTimeMin == nil || *res.CookTimeMin != 10 {
+		t.Fatalf("expected cook_time_min=10, got %v", res.CookTimeMin)
+	}
+	if len(res.Ingredients) != 2 || res.Ingredients[0].Item != "brown butter" || *res.Ingredients[1].Qty != 4 {
+		t.Fatalf("unexpected edited ingredients: %+v", res.Ingredients)
+	}
+	if res.PrepTimeMin == nil || *res.PrepTimeMin != 15 {
+		t.Fatalf("expected prep_time_min=15 preserved from base version, got %v", res.PrepTimeMin)
+	}
+
+	// Verify DevExtractor word-boundary ingredient matching ("remove salt" must not remove "unsalted butter").
+	devExt := importer.NewDevExtractor()
+	qtySalt := 5.0
+	devRes, err := devExt.EditExperimentWithModel(context.Background(), "dev", importer.ExperimentEditInput{
+		RecipeTitle: "Shortbread",
+		WhatChanged: "remove salt",
+		BaseVersion: store.RecipeVersion{
+			Servings:     8,
+			ServingsUnit: "pieces",
+			PrepTimeMin:  &prep,
+			CookTimeMin:  &cook,
+			Notes:        "Keep dough cold",
+			Ingredients: []store.Ingredient{
+				{Qty: &qtyButter, Unit: "g", Item: "unsalted butter"},
+				{Qty: &qtySalt, Unit: "g", Item: "flaky sea salt"},
+			},
+			Steps: []store.Step{{Text: "Bake until pale golden."}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("DevExtractor.EditExperimentWithModel failed: %v", err)
+	}
+	if len(devRes.Ingredients) != 1 || devRes.Ingredients[0].Item != "unsalted butter" {
+		t.Fatalf("expected 'unsalted butter' to be kept when removing 'salt', got %+v", devRes.Ingredients)
+	}
+	if devRes.Notes != "Keep dough cold" {
+		t.Fatalf("expected base notes preserved, got %q", devRes.Notes)
+	}
+}
+
 type fakeDuplicateFinder struct {
 	byURL   map[string]*store.DuplicateRecipe
 	byTitle map[string]*store.DuplicateRecipe
@@ -846,5 +958,9 @@ type extractorFunc func(ctx context.Context, model string, input importer.Extrac
 
 func (fn extractorFunc) ExtractWithModel(ctx context.Context, model string, input importer.ExtractionInput) (importer.ExtractionResult, error) {
 	return fn(ctx, model, input)
+}
+
+func (fn extractorFunc) EditExperimentWithModel(ctx context.Context, model string, input importer.ExperimentEditInput) (importer.ExperimentEditResult, error) {
+	return (&importer.DevExtractor{}).EditExperimentWithModel(ctx, model, input)
 }
 

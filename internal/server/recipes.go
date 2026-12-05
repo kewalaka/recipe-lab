@@ -330,6 +330,88 @@ func (s *Server) handlePatchRecipeVersion(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	// When iterating an open Experiment via its freeform what_changed text box
+	// (without manual ingredient/step arrays), apply the new tweak directly
+	// to the current Experiment version using the AI editor.
+	if req.WhatChanged != nil && req.Ingredients == nil && req.Steps == nil {
+		recipe, err := s.store.GetRecipe(r.Context(), recipeID)
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "recipe version not found")
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to load recipe")
+			return
+		}
+		var target *store.RecipeVersion
+		for i := range recipe.Versions {
+			if recipe.Versions[i].ID == versionID {
+				target = &recipe.Versions[i]
+				break
+			}
+		}
+		if target == nil {
+			writeError(w, http.StatusNotFound, "recipe version not found")
+			return
+		}
+		if target.Role == "archived" {
+			writeError(w, http.StatusConflict, "archived recipe versions cannot be edited")
+			return
+		}
+		if target.Role == "experiment" {
+			if strings.TrimSpace(*req.WhatChanged) == "" {
+				writeError(w, http.StatusBadRequest, "what_changed is required")
+				return
+			}
+			if s.experimentEditor == nil {
+				writeError(w, http.StatusServiceUnavailable, "experiment AI editor is not configured")
+				return
+			}
+			edited, err := s.experimentEditor.EditExperiment(r.Context(), importer.ExperimentEditInput{
+				RecipeTitle: recipe.Title,
+				BaseVersion: *target,
+				WhatChanged: *req.WhatChanged,
+			})
+			if err != nil {
+				if errors.Is(err, importer.ErrExperimentEditFailed) {
+					writeError(w, http.StatusUnprocessableEntity, err.Error())
+					return
+				}
+				s.logger.Error("experiment AI edit failed", "error", err)
+				writeError(w, http.StatusBadGateway, "failed to apply experiment changes")
+				return
+			}
+			if req.Servings == nil && edited.Servings > 0 {
+				req.Servings = &edited.Servings
+			}
+			if req.ServingsUnit == nil && strings.TrimSpace(edited.ServingsUnit) != "" {
+				req.ServingsUnit = &edited.ServingsUnit
+			}
+			if !req.PrepTimeMin.Set && edited.PrepTimeMin != nil {
+				req.PrepTimeMin = store.OptionalInt{Set: true, Value: edited.PrepTimeMin}
+			}
+			if !req.CookTimeMin.Set && edited.CookTimeMin != nil {
+				req.CookTimeMin = store.OptionalInt{Set: true, Value: edited.CookTimeMin}
+			}
+			req.Ingredients = &edited.Ingredients
+			req.Steps = &edited.Steps
+			combinedWhatChanged := strings.TrimSpace(edited.WhatChanged)
+			if combinedWhatChanged == "" {
+				combinedWhatChanged = strings.TrimSpace(*req.WhatChanged)
+			}
+			if prev := strings.TrimSpace(target.WhatChanged); prev != "" && !strings.Contains(strings.ToLower(combinedWhatChanged), strings.ToLower(prev)) {
+				combinedWhatChanged = prev + "; " + combinedWhatChanged
+			}
+			req.WhatChanged = &combinedWhatChanged
+			if req.Notes == nil && strings.TrimSpace(edited.Notes) != "" {
+				req.Notes = &edited.Notes
+			}
+			if req.Name == nil && strings.TrimSpace(target.Name) == "" {
+				req.Name = &edited.Name
+			}
+		}
+	}
+
 	version, err := s.store.UpdateRecipeVersion(r.Context(), recipeID, versionID, store.UpdateRecipeVersionInput{
 		Name:         req.Name,
 		Servings:     req.Servings,

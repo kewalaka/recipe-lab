@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Calendar,
@@ -8,6 +8,7 @@ import {
   UtensilsCrossed,
 } from 'lucide-react';
 import {
+  getLab,
   getMe,
   getRecipe,
   getSettings,
@@ -18,6 +19,7 @@ import {
 } from './api';
 import { CookModeView } from './components/CookModeView';
 import { LibraryView } from './components/LibraryView';
+import { LabView } from './components/LabView';
 import { MealsAndIdeasView } from './components/MealsAndIdeasView';
 import { QuickImportView } from './components/QuickImportView';
 import { SettingsView } from './components/SettingsView';
@@ -42,12 +44,26 @@ export function App() {
 
   const [tab, setTab] = useState<Tab>(parseTabFromPath(window.location.pathname));
   const [recipeId, setRecipeId] = useState<string | null>(initialRecipeId);
+  const [selectedVersionId, setSelectedVersionId] = useState<string | null>(null);
   const [recipe, setRecipe] = useState<Recipe | null>(null);
   const [loadingRecipe, setLoadingRecipe] = useState<boolean>(Boolean(initialRecipeId));
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [selectedVersionId, setSelectedVersionId] = useState<string | null>(null);
+  const [openExperimentCount, setOpenExperimentCount] = useState(0);
+  const labCountGenRef = useRef(0);
   const [cookPlannedMeal, setCookPlannedMeal] = useState<MealEntry | null>(null);
   const [cookOriginTab, setCookOriginTab] = useState<'detail' | 'meals'>('detail');
+
+  const refreshLabCount = useCallback(async () => {
+    const gen = ++labCountGenRef.current;
+    try {
+      const res = await getLab();
+      if (gen !== labCountGenRef.current) return;
+      setOpenExperimentCount(res.experiments.length);
+    } catch {
+      // Non-fatal: badge falls back to current count.
+    }
+  }, []);
+
   const [instanceSettings, setInstanceSettings] = useState<InstanceSettings | null>(null);
   const [currentMember, setCurrentMember] = useState<HouseholdMember | null>(null);
   const [signedOut, setSignedOut] = useState(false);
@@ -68,10 +84,11 @@ export function App() {
       .catch(() => {
         // Non-fatal: profile loads on demand.
       });
+    void refreshLabCount();
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [refreshLabCount]);
 
   useEffect(() => {
     const onPopState = () => {
@@ -89,7 +106,7 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    if (!recipeId) return;
+    if (tab !== 'detail' || !recipeId) return;
     let cancelled = false;
     setLoadingRecipe(true);
     setLoadError(null);
@@ -110,7 +127,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [recipeId]);
+  }, [tab, recipeId]);
 
   const navigateTab = (next: Tab) => {
     if (next === 'import') {
@@ -303,6 +320,7 @@ export function App() {
                 onRecipeChange={(targetId, updater) =>
                   setRecipe((prev) => (prev && prev.id === targetId ? updater(prev) : prev))
                 }
+                onLabChanged={() => void refreshLabCount()}
               />
             )}
           </section>
@@ -352,12 +370,15 @@ export function App() {
         )}
 
         {tab === 'lab' && (
-          <section className="bg-white rounded-2xl p-8 ring-1 ring-stone-200/80 space-y-2">
-            <h1 className="text-2xl font-semibold tracking-tight">Lab</h1>
-            <p className="text-sm text-stone-500">
-              Open cooking experiments and side-by-side comparisons will appear here.
-            </p>
-          </section>
+          <LabView
+            onSelectRecipe={(id, versionId) => {
+              setSelectedVersionId(versionId ?? null);
+              setRecipeId(id);
+              window.history.pushState({}, '', `/recipes/${encodeURIComponent(id)}`);
+              setTab('detail');
+            }}
+            onLabChanged={() => void refreshLabCount()}
+          />
         )}
 
         {tab === 'import' && (
@@ -423,6 +444,16 @@ export function App() {
             >
               <Icon className="w-4 h-4" />
               {label}
+              {key === 'lab' && openExperimentCount > 0 && (
+                <span
+                  data-testid="lab-badge-count"
+                  className={`inline-flex items-center justify-center rounded-full px-1.5 py-0.5 text-[10px] font-bold leading-none ${
+                    active ? 'bg-amber-400 text-stone-950' : 'bg-amber-600 text-white'
+                  }`}
+                >
+                  {openExperimentCount}
+                </span>
+              )}
             </button>
           );
         })}
