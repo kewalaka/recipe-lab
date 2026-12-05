@@ -85,6 +85,34 @@ jobs:
             if [[ -n "$EXISTING_RUNTIME_ENV" && "$EXISTING_RUNTIME_ENV" != "[]" ]]; then
               echo "RUNTIME_ENV_JSON=${EXISTING_RUNTIME_ENV}" >> "$GITHUB_ENV"
             fi
+            SECRET_ERR_FILE=$(mktemp)
+            trap 'rm -f "$ERR_FILE" "$SECRET_ERR_FILE"' EXIT
+            if RAW_SECRETS=$(az containerapp secret list \
+              --resource-group "$AZURE_RESOURCE_GROUP" \
+              --name "$ACA_APP_NAME" \
+              --show-values \
+              -o json 2>"$SECRET_ERR_FILE"); then
+              printf '%s' "$RAW_SECRETS" | python3 -c '
+import json, sys
+for item in json.loads(sys.stdin.read() or "[]"):
+    val = item.get("value") or ""
+    if val:
+        print(f"::add-mask::{val}")
+'
+              EXISTING_RUNTIME_SECRETS=$(printf '%s' "$RAW_SECRETS" | python3 -c 'import json,sys; items=json.loads(sys.stdin.read() or "[]"); print(json.dumps([{"name":i["name"],"value":i["value"]} for i in items if i.get("name") and i.get("value") is not None], separators=(",",":")))')
+            elif grep -q "(AuthorizationFailed)" "$SECRET_ERR_FILE"; then
+              EXISTING_RUNTIME_SECRETS=$(az containerapp show \
+                --resource-group "$AZURE_RESOURCE_GROUP" \
+                --name "$ACA_APP_NAME" \
+                --query "properties.configuration.secrets" \
+                -o json | python3 -c 'import json,sys; items=json.loads(sys.stdin.read().strip() or "[]") or []; print(json.dumps([{"name":i["name"],"value":"what-if-redacted"} for i in items if i.get("name")], separators=(",",":")))')
+            else
+              cat "$SECRET_ERR_FILE" >&2
+              exit 1
+            fi
+            if [[ -n "$EXISTING_RUNTIME_SECRETS" && "$EXISTING_RUNTIME_SECRETS" != "[]" ]]; then
+              echo "RUNTIME_SECRETS_JSON=${EXISTING_RUNTIME_SECRETS}" >> "$GITHUB_ENV"
+            fi
           elif grep -q "(ResourceNotFound)" "$ERR_FILE"; then
             echo "Container App ${ACA_APP_NAME} not found in ${AZURE_RESOURCE_GROUP}; using first-deploy defaults."
           else
@@ -95,6 +123,7 @@ jobs:
       - name: Preview infrastructure changes (what-if)
         env:
           AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+          OPERATOR_PRINCIPAL_ID: ${{ vars.OPERATOR_PRINCIPAL_ID || '' }}
         run: |
           az deployment group what-if \
             --resource-group "$AZURE_RESOURCE_GROUP" \
@@ -139,6 +168,22 @@ jobs:
             if [[ -n "$EXISTING_RUNTIME_ENV" && "$EXISTING_RUNTIME_ENV" != "[]" ]]; then
               echo "RUNTIME_ENV_JSON=${EXISTING_RUNTIME_ENV}" >> "$GITHUB_ENV"
             fi
+            RAW_SECRETS=$(az containerapp secret list \
+              --resource-group "$AZURE_RESOURCE_GROUP" \
+              --name "$ACA_APP_NAME" \
+              --show-values \
+              -o json)
+            printf '%s' "$RAW_SECRETS" | python3 -c '
+import json, sys
+for item in json.loads(sys.stdin.read() or "[]"):
+    val = item.get("value") or ""
+    if val:
+        print(f"::add-mask::{val}")
+'
+            EXISTING_RUNTIME_SECRETS=$(printf '%s' "$RAW_SECRETS" | python3 -c 'import json,sys; items=json.loads(sys.stdin.read() or "[]"); print(json.dumps([{"name":i["name"],"value":i["value"]} for i in items if i.get("name") and i.get("value") is not None], separators=(",",":")))')
+            if [[ -n "$EXISTING_RUNTIME_SECRETS" && "$EXISTING_RUNTIME_SECRETS" != "[]" ]]; then
+              echo "RUNTIME_SECRETS_JSON=${EXISTING_RUNTIME_SECRETS}" >> "$GITHUB_ENV"
+            fi
           elif grep -q "(ResourceNotFound)" "$ERR_FILE"; then
             echo "Container App ${ACA_APP_NAME} not found in ${AZURE_RESOURCE_GROUP}; using first-deploy defaults."
           else
@@ -149,6 +194,7 @@ jobs:
       - name: Preview infrastructure changes (what-if)
         env:
           AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+          OPERATOR_PRINCIPAL_ID: ${{ vars.OPERATOR_PRINCIPAL_ID || '' }}
         run: |
           az deployment group what-if \
             --resource-group "$AZURE_RESOURCE_GROUP" \
@@ -158,6 +204,7 @@ jobs:
       - name: Deploy Azure Deployment Stack
         env:
           AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+          OPERATOR_PRINCIPAL_ID: ${{ vars.OPERATOR_PRINCIPAL_ID || '' }}
         run: |
           az stack group create \
             --name stack-recipelab \

@@ -300,16 +300,56 @@ func TestParseHTMLUnquotedJSONLDGraphAndReadableFallback(t *testing.T) {
 }
 
 type fakeTokenCredential struct {
-	token string
-	calls atomic.Int32
+	token      string
+	calls      atomic.Int32
+	lastScopes []string
 }
 
-func (f *fakeTokenCredential) GetToken(_ context.Context, _ policy.TokenRequestOptions) (azcore.AccessToken, error) {
+func (f *fakeTokenCredential) GetToken(_ context.Context, opts policy.TokenRequestOptions) (azcore.AccessToken, error) {
 	f.calls.Add(1)
+	f.lastScopes = append([]string(nil), opts.Scopes...)
 	return azcore.AccessToken{
 		Token:     f.token,
 		ExpiresOn: time.Now().Add(time.Hour),
 	}, nil
+}
+
+func TestNormalizeFoundryEndpointAndTokenScope(t *testing.T) {
+	cases := []struct {
+		raw       string
+		wantURL   string
+		wantScope string
+	}{
+		{
+			raw:       "https://aif-recipelab-abc.openai.azure.com",
+			wantURL:   "https://aif-recipelab-abc.openai.azure.com/openai/v1/",
+			wantScope: "https://cognitiveservices.azure.com/.default",
+		},
+		{
+			raw:       "https://aif-recipelab-abc.openai.azure.com/openai/v1/",
+			wantURL:   "https://aif-recipelab-abc.openai.azure.com/openai/v1/",
+			wantScope: "https://cognitiveservices.azure.com/.default",
+		},
+		{
+			raw:       "https://aigw-recipelab-abc.ai.gateway.azure.com",
+			wantURL:   "https://aigw-recipelab-abc.ai.gateway.azure.com/default/models/openai/v1/",
+			wantScope: "https://ai.gateway.azure.com/.default",
+		},
+		{
+			raw:       "https://aigw-recipelab-abc.ai.gateway.azure.com/default/models/openai/v1/",
+			wantURL:   "https://aigw-recipelab-abc.ai.gateway.azure.com/default/models/openai/v1/",
+			wantScope: "https://ai.gateway.azure.com/.default",
+		},
+	}
+
+	for _, tc := range cases {
+		if got := importer.NormalizeFoundryEndpoint(tc.raw); got != tc.wantURL {
+			t.Errorf("NormalizeFoundryEndpoint(%q) = %q, want %q", tc.raw, got, tc.wantURL)
+		}
+		if got := importer.FoundryTokenScope(tc.raw); got != tc.wantScope {
+			t.Errorf("FoundryTokenScope(%q) = %q, want %q", tc.raw, got, tc.wantScope)
+		}
+	}
 }
 
 func TestFoundryExtractorNanoToMiniRetryAndManualRetry(t *testing.T) {

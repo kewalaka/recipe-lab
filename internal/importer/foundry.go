@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -29,6 +30,7 @@ const (
 	defaultFoundryTimeout = 30 * time.Second
 
 	cognitiveServicesScope = "https://cognitiveservices.azure.com/.default"
+	aiGatewayScope         = "https://ai.gateway.azure.com/.default"
 )
 
 // ErrNoRecipeFound indicates that the extractor could not identify a valid recipe with ingredients and steps.
@@ -133,17 +135,38 @@ type FoundryExtractor struct {
 	smartModel string
 }
 
-// NormalizeFoundryEndpoint ensures the Azure OpenAI endpoint ends with /openai/v1/.
+// NormalizeFoundryEndpoint ensures the Azure OpenAI or Azure AI Gateway endpoint ends with the OpenAI v1 path.
 func NormalizeFoundryEndpoint(endpoint string) string {
 	ep := strings.TrimSpace(endpoint)
 	if ep == "" {
 		return ""
 	}
 	ep = strings.TrimRight(ep, "/")
+	if parsed, err := url.Parse(ep); err == nil && strings.HasSuffix(strings.ToLower(parsed.Hostname()), ".ai.gateway.azure.com") {
+		lowerPath := strings.ToLower(strings.TrimRight(parsed.Path, "/"))
+		switch {
+		case lowerPath == "":
+			return ep + "/default/models/openai/v1/"
+		case lowerPath == "/default/models":
+			return ep + "/openai/v1/"
+		}
+	}
 	if !strings.HasSuffix(strings.ToLower(ep), "/openai/v1") {
 		ep += "/openai/v1"
 	}
 	return ep + "/"
+}
+
+// FoundryTokenScope returns the Entra ID token scope required for the given endpoint.
+// Azure AI Gateway (*.ai.gateway.azure.com) requires https://ai.gateway.azure.com/.default,
+// whereas direct Azure AI Foundry endpoints require https://cognitiveservices.azure.com/.default.
+func FoundryTokenScope(endpoint string) string {
+	if parsed, err := url.Parse(strings.TrimSpace(endpoint)); err == nil {
+		if strings.HasSuffix(strings.ToLower(parsed.Hostname()), ".ai.gateway.azure.com") {
+			return aiGatewayScope
+		}
+	}
+	return cognitiveServicesScope
 }
 
 // NewFoundryExtractor constructs an Azure AI Foundry client supporting Managed Identity
@@ -153,6 +176,7 @@ func NewFoundryExtractor(cfg FoundryConfig) (*FoundryExtractor, error) {
 	if baseURL == "" {
 		return nil, errors.New("AZURE_OPENAI_ENDPOINT is required for FoundryExtractor")
 	}
+	tokenScope := FoundryTokenScope(baseURL)
 
 	fastModel := strings.TrimSpace(cfg.FastModel)
 	if fastModel == "" {
@@ -179,7 +203,7 @@ func NewFoundryExtractor(cfg FoundryConfig) (*FoundryExtractor, error) {
 		cred := cfg.TokenCredential
 		opts = append(opts,
 			option.WithAPIKey("managed-identity"),
-			option.WithMiddleware(bearerTokenMiddleware(cred)),
+			option.WithMiddleware(bearerTokenMiddleware(cred, tokenScope)),
 		)
 	case strings.TrimSpace(cfg.APIKey) != "":
 		key := strings.TrimSpace(cfg.APIKey)
@@ -188,13 +212,21 @@ func NewFoundryExtractor(cfg FoundryConfig) (*FoundryExtractor, error) {
 			option.WithHeader("api-key", key),
 		)
 	default:
-		cred, err := azidentity.NewDefaultAzureCredential(nil)
+		var cred azcore.TokenCredential
+		var err error
+		if clientID := strings.TrimSpace(cfg.ClientID); clientID != "" {
+			cred, err = azidentity.NewManagedIdentityCredential(&azidentity.ManagedIdentityCredentialOptions{
+				ID: azidentity.ClientID(clientID),
+			})
+		} else {
+			cred, err = azidentity.NewDefaultAzureCredential(nil)
+		}
 		if err != nil {
-			return nil, fmt.Errorf("initialize Azure DefaultAzureCredential: %w", err)
+			return nil, fmt.Errorf("initialize Azure credential: %w", err)
 		}
 		opts = append(opts,
 			option.WithAPIKey("managed-identity"),
-			option.WithMiddleware(bearerTokenMiddleware(cred)),
+			option.WithMiddleware(bearerTokenMiddleware(cred, tokenScope)),
 		)
 	}
 
@@ -206,10 +238,10 @@ func NewFoundryExtractor(cfg FoundryConfig) (*FoundryExtractor, error) {
 	}, nil
 }
 
-func bearerTokenMiddleware(cred azcore.TokenCredential) option.Middleware {
+func bearerTokenMiddleware(cred azcore.TokenCredential, scope string) option.Middleware {
 	return func(req *http.Request, next option.MiddlewareNext) (*http.Response, error) {
 		tk, err := cred.GetToken(req.Context(), policy.TokenRequestOptions{
-			Scopes: []string{cognitiveServicesScope},
+			Scopes: []string{scope},
 		})
 		if err != nil {
 			return nil, fmt.Errorf("acquire Azure OpenAI token: %w", err)
