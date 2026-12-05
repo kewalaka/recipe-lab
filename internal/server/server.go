@@ -59,6 +59,8 @@ type Store interface {
 	DeleteMealEntry(ctx context.Context, id string) error
 	ListMeals(ctx context.Context, filter store.ListMealsFilter) ([]store.MealEntry, string, error)
 	ListIdeas(ctx context.Context, scope string) ([]store.RecipeSummary, error)
+	CreatePreviewRequest(ctx context.Context, in store.CreatePreviewRequestInput) (store.PreviewRequest, error)
+	ListPreviewRequests(ctx context.Context) ([]store.PreviewRequest, error)
 }
 
 type Config struct {
@@ -111,6 +113,7 @@ type Server struct {
 	mux              *http.ServeMux
 	webFS            fs.FS
 	imageSem         chan struct{}
+	previewLimiter   *previewRateLimiter
 }
 
 type contextKey string
@@ -164,6 +167,7 @@ func New(st Store, cfg Config, webFS fs.FS) (*Server, error) {
 		mux:              http.NewServeMux(),
 		webFS:            webFS,
 		imageSem:         make(chan struct{}, 2),
+		previewLimiter:   newPreviewRateLimiter(),
 	}
 	s.registerRoutes()
 	return s, nil
@@ -194,9 +198,11 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/auth/login", s.handleAuthLogin)
 	s.mux.HandleFunc("GET /api/auth/callback", s.handleAuthCallback)
 	s.mux.HandleFunc("POST /api/auth/logout", s.handleAuthLogout)
+	s.mux.HandleFunc("POST /api/preview-requests", s.handleCreatePreviewRequest)
 
 	apiMux := http.NewServeMux()
 	apiMux.HandleFunc("GET /api/me", s.handleMe)
+	apiMux.HandleFunc("GET /api/preview-requests", s.handleListPreviewRequests)
 	apiMux.HandleFunc("PATCH /api/me/profile", s.handlePatchProfile)
 	apiMux.HandleFunc("GET /api/settings", s.handleGetSettings)
 	apiMux.HandleFunc("PATCH /api/settings", s.handlePatchSettings)

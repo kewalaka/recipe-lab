@@ -93,16 +93,24 @@ func (s *Store) initSchema(ctx context.Context) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.ExecContext(ctx, schemaV1SQL); err != nil {
-		return fmt.Errorf("apply v1 schema: %w", err)
+	if version < 1 {
+		if _, err := tx.ExecContext(ctx, schemaV1SQL); err != nil {
+			return fmt.Errorf("apply v1 schema: %w", err)
+		}
+
+		now := time.Now().UTC().Format(time.RFC3339)
+		if _, err := tx.ExecContext(ctx, `
+			INSERT OR IGNORE INTO instance_config (id, cookbook_title, timezone, updated_at)
+			VALUES (1, 'Recipe Lab', 'Pacific/Auckland', ?)
+		`, now); err != nil {
+			return fmt.Errorf("seed instance_config: %w", err)
+		}
 	}
 
-	now := time.Now().UTC().Format(time.RFC3339)
-	if _, err := tx.ExecContext(ctx, `
-		INSERT OR IGNORE INTO instance_config (id, cookbook_title, timezone, updated_at)
-		VALUES (1, 'Recipe Lab', 'Pacific/Auckland', ?)
-	`, now); err != nil {
-		return fmt.Errorf("seed instance_config: %w", err)
+	if version < 2 {
+		if _, err := tx.ExecContext(ctx, schemaV2SQL); err != nil {
+			return fmt.Errorf("apply v2 schema: %w", err)
+		}
 	}
 
 	if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", currentSchemaVersion)); err != nil {
@@ -112,7 +120,7 @@ func (s *Store) initSchema(ctx context.Context) error {
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit schema init tx: %w", err)
 	}
-	return nil
+	return s.ensureHouseholdMemberIDColumn(ctx)
 }
 
 func (s *Store) ensureHouseholdMemberIDColumn(ctx context.Context) error {
