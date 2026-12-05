@@ -1,0 +1,552 @@
+package importer
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
+	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
+	"github.com/kewalaka/recipe-lab/internal/store"
+	"github.com/openai/openai-go/v3"
+	"github.com/openai/openai-go/v3/option"
+	"github.com/openai/openai-go/v3/packages/param"
+	"github.com/openai/openai-go/v3/shared"
+)
+
+const (
+	// DefaultFastModel is the fast primary extraction model deployment name.
+	DefaultFastModel = "gpt-5.4-nano"
+
+	// DefaultSmartModel is the fallback / manual retry extraction model deployment name.
+	DefaultSmartModel = "gpt-5.4-mini"
+
+	defaultFoundryTimeout = 30 * time.Second
+
+	cognitiveServicesScope = "https://cognitiveservices.azure.com/.default"
+)
+
+// ErrNoRecipeFound indicates that the extractor could not identify a valid recipe with ingredients and steps.
+var ErrNoRecipeFound = errors.New("could not find a complete recipe in the provided source")
+
+// ExtractionInput is the input passed to an Extractor.
+type ExtractionInput struct {
+	SourceURL    string
+	PageTitle    string
+	JSONLD       string
+	ReadableText string
+	RawText      string
+}
+
+// ExtractionResult is the structured recipe output returned by an Extractor.
+type ExtractionResult struct {
+	Title        string             `json:"title"`
+	Description  string             `json:"description"`
+	Servings     float64            `json:"servings"`
+	ServingsUnit string             `json:"servings_unit"`
+	PrepTimeMin  *int               `json:"prep_time_min"`
+	CookTimeMin  *int               `json:"cook_time_min"`
+	Ingredients  []store.Ingredient `json:"ingredients"`
+	Steps        []store.Step       `json:"steps"`
+	Notes        string             `json:"notes"`
+	Tags         []string           `json:"tags"`
+	SourceLabel  string             `json:"source_label"`
+}
+
+// Validate checks that the extracted recipe has a non-empty title, at least one ingredient, and at least one step.
+func (r ExtractionResult) Validate() error {
+	if strings.TrimSpace(r.Title) == "" {
+		return fmt.Errorf("%w: missing recipe title", ErrNoRecipeFound)
+	}
+	if len(r.Ingredients) == 0 {
+		return fmt.Errorf("%w: no ingredients extracted", ErrNoRecipeFound)
+	}
+	hasValidIngredient := false
+	for _, ing := range r.Ingredients {
+		if strings.TrimSpace(ing.Item) != "" {
+			hasValidIngredient = true
+			break
+		}
+	}
+	if !hasValidIngredient {
+		return fmt.Errorf("%w: ingredients are empty", ErrNoRecipeFound)
+	}
+	if len(r.Steps) == 0 {
+		return fmt.Errorf("%w: no steps extracted", ErrNoRecipeFound)
+	}
+	hasValidStep := false
+	for _, st := range r.Steps {
+		if strings.TrimSpace(st.Text) != "" {
+			hasValidStep = true
+			break
+		}
+	}
+	if !hasValidStep {
+		return fmt.Errorf("%w: steps are empty", ErrNoRecipeFound)
+	}
+	return nil
+}
+
+// ModelExtractor extracts a structured recipe using a specific model tier (fast vs smart).
+type ModelExtractor interface {
+	ExtractWithModel(ctx context.Context, model string, input ExtractionInput) (ExtractionResult, error)
+}
+
+// FoundryConfig configures the Azure AI Foundry OpenAI v1 extractor.
+type FoundryConfig struct {
+	Endpoint        string
+	FastModel       string
+	SmartModel      string
+	APIKey          string
+	ClientID        string
+	TokenCredential azcore.TokenCredential
+	HTTPClient      *http.Client
+}
+
+// FoundryExtractor implements ModelExtractor backed by Azure AI Foundry (OpenAI v1 API).
+type FoundryExtractor struct {
+	client     openai.Client
+	fastModel  string
+	smartModel string
+}
+
+// NormalizeFoundryEndpoint ensures the Azure OpenAI endpoint ends with /openai/v1/.
+func NormalizeFoundryEndpoint(endpoint string) string {
+	ep := strings.TrimSpace(endpoint)
+	if ep == "" {
+		return ""
+	}
+	ep = strings.TrimRight(ep, "/")
+	if !strings.HasSuffix(strings.ToLower(ep), "/openai/v1") {
+		ep += "/openai/v1"
+	}
+	return ep + "/"
+}
+
+// NewFoundryExtractor constructs an Azure AI Foundry client supporting Managed Identity
+// (DefaultAzureCredential, with optional user-assigned ClientID) or APIKey fallback.
+func NewFoundryExtractor(cfg FoundryConfig) (*FoundryExtractor, error) {
+	baseURL := NormalizeFoundryEndpoint(cfg.Endpoint)
+	if baseURL == "" {
+		return nil, errors.New("AZURE_OPENAI_ENDPOINT is required for FoundryExtractor")
+	}
+
+	fastModel := strings.TrimSpace(cfg.FastModel)
+	if fastModel == "" {
+		fastModel = DefaultFastModel
+	}
+	smartModel := strings.TrimSpace(cfg.SmartModel)
+	if smartModel == "" {
+		smartModel = DefaultSmartModel
+	}
+
+	httpClient := cfg.HTTPClient
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: defaultFoundryTimeout}
+	}
+
+	opts := []option.RequestOption{
+		option.WithBaseURL(baseURL),
+		option.WithHTTPClient(httpClient),
+		option.WithMaxRetries(0), // Retries are handled explicitly via nano -> mini fallback.
+	}
+
+	switch {
+	case cfg.TokenCredential != nil:
+		cred := cfg.TokenCredential
+		opts = append(opts,
+			option.WithAPIKey("managed-identity"),
+			option.WithMiddleware(bearerTokenMiddleware(cred)),
+		)
+	case strings.TrimSpace(cfg.APIKey) != "":
+		key := strings.TrimSpace(cfg.APIKey)
+		opts = append(opts,
+			option.WithAPIKey(key),
+			option.WithHeader("api-key", key),
+		)
+	default:
+		cred, err := azidentity.NewDefaultAzureCredential(nil)
+		if err != nil {
+			return nil, fmt.Errorf("initialize Azure DefaultAzureCredential: %w", err)
+		}
+		opts = append(opts,
+			option.WithAPIKey("managed-identity"),
+			option.WithMiddleware(bearerTokenMiddleware(cred)),
+		)
+	}
+
+	client := openai.NewClient(opts...)
+	return &FoundryExtractor{
+		client:     client,
+		fastModel:  fastModel,
+		smartModel: smartModel,
+	}, nil
+}
+
+func bearerTokenMiddleware(cred azcore.TokenCredential) option.Middleware {
+	return func(req *http.Request, next option.MiddlewareNext) (*http.Response, error) {
+		tk, err := cred.GetToken(req.Context(), policy.TokenRequestOptions{
+			Scopes: []string{cognitiveServicesScope},
+		})
+		if err != nil {
+			return nil, fmt.Errorf("acquire Azure OpenAI token: %w", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+tk.Token)
+		return next(req)
+	}
+}
+
+// FastModel returns the configured fast model name (default gpt-5.4-nano).
+func (f *FoundryExtractor) FastModel() string { return f.fastModel }
+
+// SmartModel returns the configured smart model name (default gpt-5.4-mini).
+func (f *FoundryExtractor) SmartModel() string { return f.smartModel }
+
+type foundrySchemaOutput struct {
+	IsRecipe     bool                     `json:"is_recipe"`
+	Title        string                   `json:"title"`
+	Description  string                   `json:"description"`
+	Servings     float64                  `json:"servings"`
+	ServingsUnit string                   `json:"servings_unit"`
+	PrepTimeMin  *int                     `json:"prep_time_min"`
+	CookTimeMin  *int                     `json:"cook_time_min"`
+	Ingredients  []foundryIngredientEntry `json:"ingredients"`
+	Steps        []foundryStepEntry       `json:"steps"`
+	Notes        string                   `json:"notes"`
+	Tags         []string                 `json:"tags"`
+	SourceLabel  string                   `json:"source_label"`
+}
+
+type foundryIngredientEntry struct {
+	Group        string   `json:"group"`
+	Qty          *float64 `json:"qty"`
+	Unit         string   `json:"unit"`
+	Item         string   `json:"item"`
+	Note         string   `json:"note"`
+	OriginalText string   `json:"original_text"`
+}
+
+type foundryStepEntry struct {
+	Section string `json:"section"`
+	Text    string `json:"text"`
+}
+
+var recipeExtractionSchema = buildRecipeExtractionSchema()
+
+func buildRecipeExtractionSchema() map[string]any {
+	vocab := make([]any, len(store.StarterVocabulary))
+	for i, tag := range store.StarterVocabulary {
+		vocab[i] = tag
+	}
+	return map[string]any{
+		"type":                 "object",
+		"additionalProperties": false,
+		"required": []string{
+			"is_recipe",
+			"title",
+			"description",
+			"servings",
+			"servings_unit",
+			"prep_time_min",
+			"cook_time_min",
+			"ingredients",
+			"steps",
+			"notes",
+			"tags",
+			"source_label",
+		},
+		"properties": map[string]any{
+			"is_recipe": map[string]any{
+				"type":        "boolean",
+				"description": "True if the source contains a recognizable recipe with ingredients and instructions; false otherwise.",
+			},
+			"title": map[string]any{
+				"type":        "string",
+				"description": "Clean recipe title without site branding.",
+			},
+			"description": map[string]any{
+				"type":        "string",
+				"description": "Concise 1-2 sentence summary of the dish.",
+			},
+			"servings": map[string]any{
+				"type":        "number",
+				"description": "Numeric yield/servings (default to 4 if unspecified).",
+			},
+			"servings_unit": map[string]any{
+				"type":        "string",
+				"description": "Yield unit such as 'servings', 'cookies', 'loaf', or 'slices' (default 'servings').",
+			},
+			"prep_time_min": map[string]any{
+				"type":        []string{"integer", "null"},
+				"description": "Preparation time in minutes, or null if unknown.",
+			},
+			"cook_time_min": map[string]any{
+				"type":        []string{"integer", "null"},
+				"description": "Cook/bake time in minutes, or null if unknown.",
+			},
+			"ingredients": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type":                 "object",
+					"additionalProperties": false,
+					"required": []string{
+						"group",
+						"qty",
+						"unit",
+						"item",
+						"note",
+						"original_text",
+					},
+					"properties": map[string]any{
+						"group": map[string]any{
+							"type":        "string",
+							"description": "Optional component group heading (e.g. 'For the Dough', 'For the Sauce') or empty string ''.",
+						},
+						"qty": map[string]any{
+							"type":        []string{"number", "null"},
+							"description": "Numeric quantity after NZ/UK metric conversion, or null for 'to taste'.",
+						},
+						"unit": map[string]any{
+							"type":        "string",
+							"description": "Metric or standard culinary unit (g, kg, ml, L, tsp, tbsp, or '' for count items).",
+						},
+						"item": map[string]any{
+							"type":        "string",
+							"description": "Ingredient name normalized to NZ/UK English (e.g. coriander, plain flour, spring onions, capsicum, courgette, aubergine, rocket, cream, icing sugar).",
+						},
+						"note": map[string]any{
+							"type":        "string",
+							"description": "Preparation note (e.g. 'finely diced', 'softened') or empty string ''.",
+						},
+						"original_text": map[string]any{
+							"type":        "string",
+							"description": "Exact original source text for this ingredient whenever a unit or US->NZ/UK term conversion was performed; empty string '' if unchanged.",
+						},
+					},
+				},
+			},
+			"steps": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type":                 "object",
+					"additionalProperties": false,
+					"required":             []string{"section", "text"},
+					"properties": map[string]any{
+						"section": map[string]any{
+							"type":        "string",
+							"description": "Optional step phase heading or empty string ''.",
+						},
+						"text": map[string]any{
+							"type":        "string",
+							"description": "Clear instruction step with oven temperatures converted to °C (preserving °F in brackets if converted, e.g. '180°C (350°F)').",
+						},
+					},
+				},
+			},
+			"notes": map[string]any{
+				"type":        "string",
+				"description": "Helpful storage, substitution, or chef tips from the source, or empty string ''.",
+			},
+			"tags": map[string]any{
+				"type":        "array",
+				"description": "3 to 5 flat lowercase tags selected from the allowed starter vocabulary.",
+				"items": map[string]any{
+					"type": "string",
+					"enum": vocab,
+				},
+			},
+			"source_label": map[string]any{
+				"type":        "string",
+				"description": "Short attribution label for the source website, author, or book (e.g. 'Serious Eats', 'NYT Cooking').",
+			},
+		},
+	}
+}
+
+const extractionSystemPrompt = `You are Recipe Lab's culinary extraction engine for a New Zealand / UK household kitchen.
+Extract a structured recipe from the provided source content and follow these rules strictly:
+1. If the content does not contain a recipe with ingredients and instructions, set "is_recipe": false and leave arrays empty.
+2. NZ/UK Metric & Unit Normalization:
+   - Convert imperial weights (oz, lb, sticks of butter) to grams (g) or kilograms (kg), rounded to clean kitchen increments (nearest 5g or 10g; 1 stick butter = 115g).
+   - Convert imperial liquid volumes (fl oz, pint, quart) and US liquid cups to millilitres (ml) or litres (L), rounded to nearest 5ml or 10ml (1 US cup liquid = 240ml).
+   - Convert US cup measures for common dry baking staples to grams (e.g. 1 cup plain/all-purpose flour = 125g, 1 cup caster/granulated sugar = 200g, 1 cup brown sugar = 200g, 1 cup icing/powdered sugar = 120g, 1 cup rolled oats = 90g, 1 cup cocoa powder = 85g).
+   - Keep tsp, tbsp, and natural count/bunch/clove/pinch units untouched.
+   - Convert oven temperatures from °F to °C rounded to the nearest 5°C or 10°C (e.g. 350°F -> 180°C, 400°F -> 200°C, 425°F -> 220°C).
+3. NZ/UK Culinary Term Normalization:
+   - Normalize US terms to NZ/UK English: cilantro -> coriander, scallions/green onions -> spring onions, all-purpose flour -> plain flour, heavy cream -> cream, powdered/confectioners' sugar -> icing sugar, bell pepper -> capsicum, zucchini -> courgette, eggplant -> aubergine, arugula -> rocket, cornstarch -> cornflour, ground beef/pork -> beef/pork mince, baking soda -> bicarbonate of soda.
+4. Preserve Original Text:
+   - Whenever you convert a unit/quantity OR normalize a US ingredient term on an ingredient, set "original_text" to the exact original source phrase (e.g. "1 cup (2 sticks) unsalted butter, softened" or "1/2 cup chopped cilantro").
+   - If an ingredient required no unit or term conversion, set "original_text" to "".
+5. Tags:
+   - Select 3 to 5 relevant tags from the starter vocabulary enum.`
+
+// ExtractWithModel invokes Azure AI Foundry Chat Completions with reasoning_effort="none"
+// and strict json_schema Structured Outputs.
+func (f *FoundryExtractor) ExtractWithModel(ctx context.Context, model string, input ExtractionInput) (ExtractionResult, error) {
+	if strings.TrimSpace(model) == "" {
+		model = f.fastModel
+	}
+
+	userPrompt := buildExtractionUserPrompt(input)
+
+	params := openai.ChatCompletionNewParams{
+		Model:           shared.ChatModel(model),
+		ReasoningEffort: shared.ReasoningEffortNone,
+		Messages: []openai.ChatCompletionMessageParamUnion{
+			openai.SystemMessage(extractionSystemPrompt),
+			openai.UserMessage(userPrompt),
+		},
+		ResponseFormat: openai.ChatCompletionNewParamsResponseFormatUnion{
+			OfJSONSchema: &shared.ResponseFormatJSONSchemaParam{
+				JSONSchema: shared.ResponseFormatJSONSchemaJSONSchemaParam{
+					Name:        "recipe_extraction",
+					Description: param.NewOpt("Structured recipe extraction with NZ/UK metric conversion"),
+					Schema:      recipeExtractionSchema,
+					Strict:      param.NewOpt(true),
+				},
+			},
+		},
+	}
+
+	completion, err := f.client.Chat.Completions.New(ctx, params)
+	if err != nil {
+		return ExtractionResult{}, fmt.Errorf("foundry completion (%s): %w", model, err)
+	}
+	if len(completion.Choices) == 0 {
+		return ExtractionResult{}, fmt.Errorf("foundry completion (%s): empty choices", model)
+	}
+	rawJSON := strings.TrimSpace(completion.Choices[0].Message.Content)
+	if rawJSON == "" {
+		return ExtractionResult{}, fmt.Errorf("foundry completion (%s): empty message content", model)
+	}
+
+	var parsed foundrySchemaOutput
+	if err := json.Unmarshal([]byte(rawJSON), &parsed); err != nil {
+		return ExtractionResult{}, fmt.Errorf("foundry completion (%s): invalid schema JSON: %w", model, err)
+	}
+	if !parsed.IsRecipe {
+		return ExtractionResult{}, ErrNoRecipeFound
+	}
+
+	ingredients := make([]store.Ingredient, 0, len(parsed.Ingredients))
+	for _, ing := range parsed.Ingredients {
+		item := strings.TrimSpace(ing.Item)
+		if item == "" {
+			continue
+		}
+		ingredients = append(ingredients, store.Ingredient{
+			Group:        strings.TrimSpace(ing.Group),
+			Qty:          ing.Qty,
+			Unit:         strings.TrimSpace(ing.Unit),
+			Item:         item,
+			Note:         strings.TrimSpace(ing.Note),
+			OriginalText: strings.TrimSpace(ing.OriginalText),
+		})
+	}
+
+	steps := make([]store.Step, 0, len(parsed.Steps))
+	for _, st := range parsed.Steps {
+		txt := strings.TrimSpace(st.Text)
+		if txt == "" {
+			continue
+		}
+		steps = append(steps, store.Step{
+			Section: strings.TrimSpace(st.Section),
+			Text:    txt,
+		})
+	}
+
+	servings := parsed.Servings
+	if servings <= 0 {
+		servings = 4
+	}
+	servingsUnit := strings.TrimSpace(parsed.ServingsUnit)
+	if servingsUnit == "" {
+		servingsUnit = "servings"
+	}
+
+	res := ExtractionResult{
+		Title:        strings.TrimSpace(parsed.Title),
+		Description:  strings.TrimSpace(parsed.Description),
+		Servings:     servings,
+		ServingsUnit: servingsUnit,
+		PrepTimeMin:  parsed.PrepTimeMin,
+		CookTimeMin:  parsed.CookTimeMin,
+		Ingredients:  ingredients,
+		Steps:        steps,
+		Notes:        strings.TrimSpace(parsed.Notes),
+		Tags:         filterStarterTags(parsed.Tags),
+		SourceLabel:  strings.TrimSpace(parsed.SourceLabel),
+	}
+
+	if err := res.Validate(); err != nil {
+		return ExtractionResult{}, err
+	}
+	return res, nil
+}
+
+func buildExtractionUserPrompt(input ExtractionInput) string {
+	var b strings.Builder
+	if input.SourceURL != "" {
+		b.WriteString("Source URL: ")
+		b.WriteString(input.SourceURL)
+		b.WriteString("\n")
+	}
+	if input.PageTitle != "" {
+		b.WriteString("Page Title: ")
+		b.WriteString(input.PageTitle)
+		b.WriteString("\n")
+	}
+	if input.JSONLD != "" {
+		b.WriteString("\n--- schema.org/Recipe JSON-LD ---\n")
+		b.WriteString(truncateUTF8(input.JSONLD, 24000))
+		b.WriteString("\n")
+	}
+	if input.ReadableText != "" {
+		b.WriteString("\n--- Cleaned Page Text ---\n")
+		maxChars := 24000
+		if input.JSONLD != "" {
+			maxChars = 8000
+		}
+		b.WriteString(truncateUTF8(input.ReadableText, maxChars))
+		b.WriteString("\n")
+	}
+	if input.RawText != "" {
+		b.WriteString("\n--- Pasted Recipe Text ---\n")
+		b.WriteString(truncateUTF8(input.RawText, 24000))
+		b.WriteString("\n")
+	}
+	return b.String()
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	return strings.ToValidUTF8(s[:maxBytes], "")
+}
+
+func filterStarterTags(tags []string) []string {
+	allowed := make(map[string]bool, len(store.StarterVocabulary))
+	for _, t := range store.StarterVocabulary {
+		allowed[t] = true
+	}
+	seen := make(map[string]bool)
+	out := make([]string, 0, 5)
+	for _, raw := range tags {
+		t := strings.ToLower(strings.TrimSpace(raw))
+		if allowed[t] && !seen[t] {
+			seen[t] = true
+			out = append(out, t)
+			if len(out) == 5 {
+				break
+			}
+		}
+	}
+	return out
+}

@@ -37,10 +37,11 @@ const COMMON_FRACTIONS: Array<{ frac: number; glyph: string }> = [
  * Formats a scaled quantity (ingredient quantity or servings count) cleanly.
  * - Returns '' when qty is null, undefined, or <= 0.
  * - Renders exact integers without decimals (e.g., 500 * 1.5 -> "750").
- * - Renders small values (< 20) whose fractional part matches a common culinary
- *   fraction (⅛, ¼, ⅓, ½, ⅔, ¾, etc.) using the Unicode fraction glyph
- *   (e.g., 0.5 -> "½", 1.5 -> "1½", 0.25 -> "¼").
- * - Falls back to up to 2 decimal places with trailing zeroes stripped.
+ * - Renders small values (< 20) whose fractional part closely matches (<= 0.005)
+ *   a common culinary fraction (⅛, ¼, ⅓, ½, ⅔, ¾, etc.) using the Unicode
+ *   fraction glyph (e.g., 0.5 -> "½", 1.5 -> "1½", 0.25 -> "¼") while keeping
+ *   metric decimals like 0.35 or 0.65 as exact decimals.
+ * - Never collapses a positive non-zero quantity to "0".
  */
 export function formatScaledQty(
   qty: number | null | undefined,
@@ -50,10 +51,13 @@ export function formatScaledQty(
     return '';
   }
   const scaled = qty * multiplier;
+  if (scaled <= 0) {
+    return '';
+  }
   const rounded = Math.round(scaled * 1000) / 1000;
 
   const nearestInt = Math.round(rounded);
-  if (Math.abs(rounded - nearestInt) < 0.005) {
+  if (nearestInt > 0 && Math.abs(rounded - nearestInt) <= 0.005) {
     return String(nearestInt);
   }
 
@@ -61,13 +65,21 @@ export function formatScaledQty(
     const whole = Math.floor(rounded + 0.005);
     const remainder = rounded - whole;
     for (const { frac, glyph } of COMMON_FRACTIONS) {
-      if (Math.abs(remainder - frac) < 0.02) {
+      if (Math.abs(remainder - frac) <= 0.005) {
         return whole > 0 ? `${whole}${glyph}` : glyph;
       }
     }
   }
 
-  return Number(rounded.toFixed(2)).toString();
+  const twoDec = Number(scaled.toFixed(2));
+  if (twoDec > 0 && Math.abs(scaled - twoDec) <= 0.0005) {
+    return twoDec.toString();
+  }
+  const fourDec = Number(scaled.toFixed(4));
+  if (fourDec > 0) {
+    return fourDec.toString();
+  }
+  return Number(scaled.toPrecision(2)).toString();
 }
 
 /**
@@ -113,8 +125,28 @@ export interface CookModeViewProps {
   versionId?: string | null;
   plannedMeal?: MealEntry | null;
   currentMember: HouseholdMember | null;
+  householdTimezone?: string | null;
   onExit: () => void;
-  onCookLogged: (loggedMeal: MealEntry) => void;
+  onCookLogged: (loggedMeal: MealEntry) => Promise<void> | void;
+}
+
+function localDateInTimezone(tz?: string | null): string {
+  const targetTz = tz?.trim() || 'Pacific/Auckland';
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: targetTz,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date());
+  } catch {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Pacific/Auckland',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date());
+  }
 }
 
 export function CookModeView({
@@ -122,6 +154,7 @@ export function CookModeView({
   versionId,
   plannedMeal,
   currentMember,
+  householdTimezone,
   onExit,
   onCookLogged,
 }: CookModeViewProps) {
@@ -146,6 +179,7 @@ export function CookModeView({
     currentMember?.display_name || currentMember?.email || ''
   );
   const cookedByTouchedRef = useRef<boolean>(false);
+  const submitInFlightRef = useRef<boolean>(false);
   const [submittingCook, setSubmittingCook] = useState<boolean>(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
@@ -240,10 +274,20 @@ export function CookModeView({
 
   const handleFinishCook = async (e: FormEvent) => {
     e.preventDefault();
+    if (submitInFlightRef.current) return;
+    submitInFlightRef.current = true;
     setSubmittingCook(true);
     setSubmitError(null);
     try {
       const trimmedCookedBy = cookedBy.trim();
+      const defaultDisplay = (currentMember?.display_name || currentMember?.email || '').trim();
+      const effectiveCookedBy =
+        !cookedByTouchedRef.current &&
+        currentMember?.email &&
+        trimmedCookedBy !== '' &&
+        trimmedCookedBy === defaultDisplay
+          ? currentMember.email
+          : trimmedCookedBy || null;
       const trimmedNotes = cookNotes.trim();
       let logged: MealEntry;
 
@@ -252,15 +296,15 @@ export function CookModeView({
           status: 'cooked',
           version_id: version.id,
           notes: trimmedNotes,
-          cooked_by: trimmedCookedBy || null,
+          cooked_by: effectiveCookedBy,
         });
       } else {
-        let mealDate = new Date().toISOString().slice(0, 10);
+        let mealDate = localDateInTimezone(householdTimezone);
         try {
           const { today } = await listMeals({ upcoming: true });
           if (today) mealDate = today;
         } catch {
-          // Fall back to local ISO date if today lookup fails.
+          // Fall back to household timezone date if today lookup fails.
         }
         logged = await createMeal({
           meal_date: mealDate,
@@ -268,15 +312,15 @@ export function CookModeView({
           version_id: version.id,
           status: 'cooked',
           notes: trimmedNotes || undefined,
-          cooked_by: trimmedCookedBy || null,
+          cooked_by: effectiveCookedBy,
         });
       }
 
-      onCookLogged(logged);
+      await onCookLogged(logged);
     } catch (err: unknown) {
-      setSubmitError(err instanceof Error ? err.message : 'Could not log cooked meal');
-    } finally {
+      submitInFlightRef.current = false;
       setSubmittingCook(false);
+      setSubmitError(err instanceof Error ? err.message : 'Could not log cooked meal');
     }
   };
 

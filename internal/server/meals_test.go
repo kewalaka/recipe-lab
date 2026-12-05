@@ -647,6 +647,44 @@ func TestCookedByDisplayNameResolutionAndRecipeVersionsInGetRecipe(t *testing.T)
 	if customCookMeal.CookedBy == nil || *customCookMeal.CookedBy != "Stu & Pete" || customCookMeal.CookedByName != "Stu & Pete" {
 		t.Fatalf("expected custom cooked_by 'Stu & Pete' preserved, got %+v", customCookMeal)
 	}
+
+	// Verify lowercase/multibyte custom names ("de Silva", "Élodie") are returned verbatim without defaultDisplayName corruption.
+	for _, customName := range []string{"de Silva", "Élodie"} {
+		patchNameRec := httptest.NewRecorder()
+		srv.ServeHTTP(patchNameRec, httptest.NewRequest(http.MethodPatch, "/api/meals/"+mealByDisplay.ID, bytes.NewBufferString(`{
+			"cooked_by": "`+customName+`"
+		}`)))
+		if patchNameRec.Code != http.StatusOK {
+			t.Fatalf("expected 200 patching custom cooked_by %q, got %d: %s", customName, patchNameRec.Code, patchNameRec.Body.String())
+		}
+		var namedMeal store.MealEntry
+		if err := json.Unmarshal(patchNameRec.Body.Bytes(), &namedMeal); err != nil {
+			t.Fatalf("decode named meal: %v", err)
+		}
+		if namedMeal.CookedBy == nil || *namedMeal.CookedBy != customName || namedMeal.CookedByName != customName {
+			t.Fatalf("expected custom cooked_by %q preserved verbatim, got cooked_by=%v cooked_by_name=%q",
+				customName, namedMeal.CookedBy, namedMeal.CookedByName)
+		}
+	}
+
+	// Verify duplicate display_name across members does not arbitrarily resolve to the wrong member's email.
+	if _, err := s.DB().ExecContext(ctx, `UPDATE household_members SET display_name = 'Alex' WHERE email IN ('stu@example.com', 'pete@example.com')`); err != nil {
+		t.Fatalf("update duplicate display_name: %v", err)
+	}
+	dupRec := httptest.NewRecorder()
+	srv.ServeHTTP(dupRec, httptest.NewRequest(http.MethodPatch, "/api/meals/"+mealByDisplay.ID, bytes.NewBufferString(`{
+		"cooked_by": "Alex"
+	}`)))
+	if dupRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 patching ambiguous display_name, got %d: %s", dupRec.Code, dupRec.Body.String())
+	}
+	var dupMeal store.MealEntry
+	if err := json.Unmarshal(dupRec.Body.Bytes(), &dupMeal); err != nil {
+		t.Fatalf("decode dupMeal: %v", err)
+	}
+	if dupMeal.CookedBy == nil || *dupMeal.CookedBy != "Alex" || dupMeal.CookedByName != "Alex" {
+		t.Fatalf("expected ambiguous display_name 'Alex' to stay 'Alex' instead of guessing a member email, got %+v", dupMeal)
+	}
 }
 
 func TestLibraryCookedRecencySorts(t *testing.T) {

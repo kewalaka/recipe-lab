@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/kewalaka/recipe-lab/internal/importer"
 	"github.com/kewalaka/recipe-lab/internal/media"
 	"github.com/kewalaka/recipe-lab/internal/store"
 )
@@ -25,6 +26,7 @@ type createRecipeRequest struct {
 	Notes        string                    `json:"notes"`
 	Sources      []store.RecipeSourceInput `json:"sources"`
 	Tags         []string                  `json:"tags"`
+	InCookNext   bool                      `json:"in_cook_next"`
 }
 
 type patchRecipeRequest struct {
@@ -70,7 +72,8 @@ func (s *Server) handleCreateRecipe(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "cook_time_min must not be negative")
 		return
 	}
-	for _, src := range req.Sources {
+	for i := range req.Sources {
+		src := &req.Sources[i]
 		if !validSourceKind(strings.TrimSpace(src.Kind)) {
 			writeError(w, http.StatusBadRequest, "source kind must be one of url, wayback, book, person")
 			return
@@ -78,6 +81,9 @@ func (s *Server) handleCreateRecipe(w http.ResponseWriter, r *http.Request) {
 		if strings.TrimSpace(src.Label) == "" {
 			writeError(w, http.StatusBadRequest, "source label is required")
 			return
+		}
+		if strings.TrimSpace(src.URL) != "" && strings.TrimSpace(src.CanonicalURL) == "" {
+			src.CanonicalURL = importer.CanonicalizeURL(src.URL)
 		}
 	}
 
@@ -94,6 +100,7 @@ func (s *Server) handleCreateRecipe(w http.ResponseWriter, r *http.Request) {
 		Notes:        req.Notes,
 		Sources:      req.Sources,
 		Tags:         req.Tags,
+		InCookNext:   req.InCookNext,
 		CreatedBy:    user.Email,
 	})
 	if err != nil {
@@ -175,7 +182,9 @@ func (s *Server) handlePatchRecipe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.Sources != nil {
-		for _, src := range *req.Sources {
+		sources := *req.Sources
+		for i := range sources {
+			src := &sources[i]
 			if !validSourceKind(strings.TrimSpace(src.Kind)) {
 				writeError(w, http.StatusBadRequest, "source kind must be one of url, wayback, book, person")
 				return
@@ -184,7 +193,11 @@ func (s *Server) handlePatchRecipe(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusBadRequest, "source label is required")
 				return
 			}
+			if strings.TrimSpace(src.URL) != "" && strings.TrimSpace(src.CanonicalURL) == "" {
+				src.CanonicalURL = importer.CanonicalizeURL(src.URL)
+			}
 		}
+		req.Sources = &sources
 	}
 
 	recipe, err := s.store.UpdateRecipe(r.Context(), id, store.UpdateRecipeInput{

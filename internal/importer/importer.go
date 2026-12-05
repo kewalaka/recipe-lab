@@ -1,0 +1,917 @@
+package importer
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"github.com/kewalaka/recipe-lab/internal/store"
+)
+
+// ErrEmptyImportInput indicates neither a URL nor pasted text was supplied.
+var ErrEmptyImportInput = errors.New("either url or text is required")
+
+// Request represents a POST /api/import request payload.
+type Request struct {
+	URL          string `json:"url"`
+	Text         string `json:"text"`
+	RetrySmarter bool   `json:"retry_smarter"`
+}
+
+// Draft represents the ephemeral recipe draft returned by POST /api/import.
+// Nothing is persisted to SQLite until the user saves via POST /api/recipes.
+type Draft struct {
+	Title             string                    `json:"title"`
+	Description       string                    `json:"description"`
+	Servings          float64                   `json:"servings"`
+	ServingsUnit      string                    `json:"servings_unit"`
+	PrepTimeMin       *int                      `json:"prep_time_min"`
+	CookTimeMin       *int                      `json:"cook_time_min"`
+	Ingredients       []store.Ingredient        `json:"ingredients"`
+	Steps             []store.Step              `json:"steps"`
+	Notes             string                    `json:"notes"`
+	Tags              []string                  `json:"tags"`
+	Sources           []store.RecipeSourceInput `json:"sources"`
+	CandidateImageURL string                    `json:"candidate_image_url,omitempty"`
+}
+
+// Response represents the JSON response from POST /api/import.
+type Response struct {
+	Status             string `json:"status"`
+	Draft              Draft  `json:"draft"`
+	RawSource          string `json:"raw_source"`
+	RetriedSmarterPass bool   `json:"retried_smarter_pass"`
+	PossibleDuplicate  any    `json:"possible_duplicate"`
+}
+
+// Importer coordinates SSRF-safe URL fetching, HTML/JSON-LD parsing, and
+// two-tier AI extraction (gpt-5.4-nano with automatic fallback to gpt-5.4-mini).
+type Importer struct {
+	httpClient *http.Client
+	extractor  ModelExtractor
+	fastModel  string
+	smartModel string
+}
+
+// ImporterOptions configures an Importer instance.
+type ImporterOptions struct {
+	HTTPClient *http.Client
+	Extractor  ModelExtractor
+	FastModel  string
+	SmartModel string
+}
+
+// New constructs an Importer with the given SSRF-safe HTTP client and ModelExtractor.
+func New(opts ImporterOptions) *Importer {
+	httpClient := opts.HTTPClient
+	if httpClient == nil {
+		httpClient = NewSafeHTTPClient(nil)
+	}
+	fastModel := strings.TrimSpace(opts.FastModel)
+	if fastModel == "" {
+		fastModel = DefaultFastModel
+	}
+	smartModel := strings.TrimSpace(opts.SmartModel)
+	if smartModel == "" {
+		smartModel = DefaultSmartModel
+	}
+	extractor := opts.Extractor
+	if extractor == nil {
+		extractor = NewDevExtractor()
+	}
+	return &Importer{
+		httpClient: httpClient,
+		extractor:  extractor,
+		fastModel:  fastModel,
+		smartModel: smartModel,
+	}
+}
+
+// Import processes a URL or pasted text into an ephemeral recipe Draft.
+// On URL imports, it fetches the HTML via the SSRF-safe client and extracts
+// schema.org/Recipe JSON-LD + cleaned readable text.
+// On AI extraction, it calls FastModel (gpt-5.4-nano) first unless RetrySmarter
+// is true; if FastModel errors or returns invalid/empty output, it automatically
+// retries once with SmartModel (gpt-5.4-mini) and sets RetriedSmarterPass=true.
+func (imp *Importer) Import(ctx context.Context, req Request) (Response, error) {
+	rawURL := strings.TrimSpace(req.URL)
+	rawText := strings.TrimSpace(req.Text)
+	if rawURL == "" && rawText == "" {
+		return Response{}, ErrEmptyImportInput
+	}
+
+	var (
+		extInput          ExtractionInput
+		rawSource         string
+		candidateImageURL string
+		finalURL          string
+		canonicalURL      string
+	)
+
+	if rawURL != "" {
+		fetched, err := FetchPage(ctx, imp.httpClient, rawURL)
+		if err != nil {
+			return Response{}, err
+		}
+		finalURL = fetched.FinalURL
+		canonicalURL = fetched.CanonicalURL
+		parsed, err := ParseHTML(bytes.NewReader(fetched.Body), fetched.FinalURL)
+		if err != nil {
+			return Response{}, fmt.Errorf("%w: failed to parse HTML: %v", ErrFetchFailed, err)
+		}
+		candidateImageURL = parsed.CandidateImageURL
+		extInput = ExtractionInput{
+			SourceURL:    fetched.FinalURL,
+			PageTitle:    parsed.Title,
+			JSONLD:       parsed.JSONLD,
+			ReadableText: parsed.ReadableText,
+		}
+		rawSource = buildRawSourceDisplay(fetched.FinalURL, parsed)
+	} else {
+		extInput = ExtractionInput{
+			RawText: rawText,
+		}
+		rawSource = rawText
+	}
+
+	var (
+		extracted      ExtractionResult
+		retriedSmarter bool
+		err            error
+	)
+
+	if req.RetrySmarter {
+		retriedSmarter = true
+		extracted, err = imp.extractor.ExtractWithModel(ctx, imp.smartModel, extInput)
+		if err != nil {
+			return Response{}, err
+		}
+		if err := extracted.Validate(); err != nil {
+			return Response{}, err
+		}
+	} else {
+		extracted, err = imp.extractor.ExtractWithModel(ctx, imp.fastModel, extInput)
+		if err == nil {
+			err = extracted.Validate()
+		}
+		if err != nil {
+			// Automatic retry once with gpt-5.4-mini on schema failure, error, or empty ingredients/steps.
+			retriedSmarter = true
+			extracted, err = imp.extractor.ExtractWithModel(ctx, imp.smartModel, extInput)
+			if err != nil {
+				return Response{}, err
+			}
+			if err := extracted.Validate(); err != nil {
+				return Response{}, err
+			}
+		}
+	}
+
+	if extracted.Servings <= 0 {
+		extracted.Servings = 4
+	}
+	if strings.TrimSpace(extracted.ServingsUnit) == "" {
+		extracted.ServingsUnit = "servings"
+	}
+	if extracted.Ingredients == nil {
+		extracted.Ingredients = []store.Ingredient{}
+	}
+	if extracted.Steps == nil {
+		extracted.Steps = []store.Step{}
+	}
+	extracted.Tags = filterStarterTags(extracted.Tags)
+
+	sources := buildDraftSources(finalURL, canonicalURL, extracted.SourceLabel)
+
+	return Response{
+		Status: "ok",
+		Draft: Draft{
+			Title:             extracted.Title,
+			Description:       extracted.Description,
+			Servings:          extracted.Servings,
+			ServingsUnit:      extracted.ServingsUnit,
+			PrepTimeMin:       extracted.PrepTimeMin,
+			CookTimeMin:       extracted.CookTimeMin,
+			Ingredients:       extracted.Ingredients,
+			Steps:             extracted.Steps,
+			Notes:             extracted.Notes,
+			Tags:              extracted.Tags,
+			Sources:           sources,
+			CandidateImageURL: candidateImageURL,
+		},
+		RawSource:          rawSource,
+		RetriedSmarterPass: retriedSmarter,
+		PossibleDuplicate:  nil,
+	}, nil
+}
+
+func buildRawSourceDisplay(sourceURL string, parsed ParsedHTML) string {
+	var parts []string
+	if sourceURL != "" {
+		parts = append(parts, "URL: "+sourceURL)
+	}
+	if parsed.JSONLD != "" {
+		parts = append(parts, "--- Extracted schema.org/Recipe JSON-LD ---\n"+parsed.JSONLD)
+	}
+	if parsed.ReadableText != "" {
+		parts = append(parts, "--- Cleaned Page Text ---\n"+parsed.ReadableText)
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+func buildDraftSources(finalURL, canonicalURL, sourceLabel string) []store.RecipeSourceInput {
+	label := strings.TrimSpace(sourceLabel)
+	if finalURL != "" {
+		if label == "" {
+			if u, err := url.Parse(finalURL); err == nil && u.Hostname() != "" {
+				label = strings.TrimPrefix(strings.ToLower(u.Hostname()), "www.")
+			} else {
+				label = "Web Import"
+			}
+		}
+		if strings.TrimSpace(canonicalURL) == "" {
+			canonicalURL = CanonicalizeURL(finalURL)
+		}
+		return []store.RecipeSourceInput{
+			{
+				Kind:         "url",
+				Label:        label,
+				URL:          finalURL,
+				CanonicalURL: canonicalURL,
+			},
+		}
+	}
+	if label != "" {
+		return []store.RecipeSourceInput{
+			{
+				Kind:  "person",
+				Label: label,
+				URL:   "",
+			},
+		}
+	}
+	return []store.RecipeSourceInput{}
+}
+
+// DevExtractor is a deterministic local extractor used in APP_ENV=dev when
+// AZURE_OPENAI_ENDPOINT is not configured (such as local dev and CI E2E runs).
+// It parses JSON-LD and pasted plain-text recipes, normalizes US units/terms to
+// NZ/UK metric equivalents while preserving original_text, and assigns starter tags.
+type DevExtractor struct{}
+
+// NewDevExtractor returns a deterministic local ModelExtractor.
+func NewDevExtractor() *DevExtractor {
+	return &DevExtractor{}
+}
+
+// ExtractWithModel deterministically extracts a recipe from JSON-LD or pasted/readable text.
+func (d *DevExtractor) ExtractWithModel(_ context.Context, _ string, input ExtractionInput) (ExtractionResult, error) {
+	if strings.TrimSpace(input.JSONLD) != "" {
+		if res, err := extractFromJSONLD(input.JSONLD, input.SourceURL); err == nil {
+			return res, nil
+		}
+	}
+	text := strings.TrimSpace(input.RawText)
+	if text == "" {
+		text = strings.TrimSpace(input.ReadableText)
+	}
+	if text == "" {
+		return ExtractionResult{}, ErrNoRecipeFound
+	}
+	return extractFromPlainText(text, input.PageTitle, input.SourceURL)
+}
+
+func extractFromJSONLD(rawJSONLD, sourceURL string) (ExtractionResult, error) {
+	var node map[string]any
+	if err := json.Unmarshal([]byte(rawJSONLD), &node); err != nil {
+		var list []map[string]any
+		if err2 := json.Unmarshal([]byte(rawJSONLD), &list); err2 != nil || len(list) == 0 {
+			return ExtractionResult{}, err
+		}
+		node = list[0]
+	}
+
+	title, _ := node["name"].(string)
+	desc, _ := node["description"].(string)
+
+	servings := 4.0
+	servingsUnit := "servings"
+	if y, ok := node["recipeYield"]; ok {
+		s, u := parseYield(y)
+		if s > 0 {
+			servings = s
+		}
+		if u != "" {
+			servingsUnit = u
+		}
+	}
+
+	prepMin := parseISODurationMinutes(node["prepTime"])
+	cookMin := parseISODurationMinutes(node["cookTime"])
+
+	var ingredients []store.Ingredient
+	if rawIngs, ok := node["recipeIngredient"].([]any); ok {
+		for _, item := range rawIngs {
+			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+				ingredients = append(ingredients, parseAndNormalizeIngredientLine(s, ""))
+			}
+		}
+	}
+
+	steps := parseJSONLDInstructions(node["recipeInstructions"])
+
+	normTitle, _ := normalizeCulinaryTerms(strings.TrimSpace(title))
+	normDesc, _ := normalizeCulinaryTerms(strings.TrimSpace(desc))
+
+	res := ExtractionResult{
+		Title:        normTitle,
+		Description:  normDesc,
+		Servings:     servings,
+		ServingsUnit: servingsUnit,
+		PrepTimeMin:  prepMin,
+		CookTimeMin:  cookMin,
+		Ingredients:  ingredients,
+		Steps:        steps,
+		Tags:         inferStarterTags(normTitle + " " + normDesc + " " + rawJSONLD),
+		SourceLabel:  hostLabel(sourceURL),
+	}
+	if err := res.Validate(); err != nil {
+		return ExtractionResult{}, err
+	}
+	return res, nil
+}
+
+func parseJSONLDInstructions(v any) []store.Step {
+	var steps []store.Step
+	var visit func(any, string)
+	visit = func(cur any, section string) {
+		switch val := cur.(type) {
+		case string:
+			for _, line := range strings.Split(val, "\n") {
+				line = strings.TrimSpace(line)
+				if line != "" {
+					steps = append(steps, store.Step{Section: section, Text: convertOvenTemperaturesInText(line)})
+				}
+			}
+		case []any:
+			for _, item := range val {
+				visit(item, section)
+			}
+		case map[string]any:
+			typ, _ := val["@type"].(string)
+			if strings.EqualFold(typ, "HowToSection") {
+				secName, _ := val["name"].(string)
+				visit(val["itemListElement"], strings.TrimSpace(secName))
+				return
+			}
+			if txt, ok := val["text"].(string); ok && strings.TrimSpace(txt) != "" {
+				steps = append(steps, store.Step{Section: section, Text: convertOvenTemperaturesInText(strings.TrimSpace(txt))})
+			} else if name, ok := val["name"].(string); ok && strings.TrimSpace(name) != "" {
+				steps = append(steps, store.Step{Section: section, Text: convertOvenTemperaturesInText(strings.TrimSpace(name))})
+			}
+		}
+	}
+	visit(v, "")
+	return steps
+}
+
+func extractFromPlainText(text, fallbackTitle, sourceURL string) (ExtractionResult, error) {
+	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+	var nonEmpty []string
+	for _, l := range lines {
+		trimmed := strings.TrimSpace(l)
+		if trimmed != "" {
+			nonEmpty = append(nonEmpty, trimmed)
+		}
+	}
+	if len(nonEmpty) < 2 {
+		return ExtractionResult{}, ErrNoRecipeFound
+	}
+
+	title := strings.TrimSpace(strings.TrimLeft(nonEmpty[0], "# "))
+	if title == "" {
+		title = strings.TrimSpace(fallbackTitle)
+	}
+
+	var (
+		description  string
+		servings     = 4.0
+		servingsUnit = "servings"
+		prepMin      *int
+		cookMin      *int
+		ingredients  []store.Ingredient
+		steps        []store.Step
+		notesLines   []string
+		mode         string // "", "ingredients", "steps", "notes"
+		currentGroup string
+	)
+
+	for _, rawLine := range nonEmpty[1:] {
+		lower := strings.ToLower(strings.TrimSuffix(strings.TrimLeft(rawLine, "#* "), ":"))
+		switch {
+		case lower == "ingredients" || lower == "ingredient":
+			mode = "ingredients"
+			continue
+		case lower == "instructions" || lower == "steps" || lower == "method" || lower == "directions" || lower == "preparation":
+			mode = "steps"
+			continue
+		case lower == "notes" || lower == "note" || lower == "chef's notes" || lower == "tips":
+			mode = "notes"
+			continue
+		}
+
+		if strings.HasPrefix(lower, "servings:") || strings.HasPrefix(lower, "serves:") || strings.HasPrefix(lower, "yield:") {
+			parts := strings.SplitN(rawLine, ":", 2)
+			if len(parts) == 2 {
+				s, u := parseYield(strings.TrimSpace(parts[1]))
+				if s > 0 {
+					servings = s
+				}
+				if u != "" {
+					servingsUnit = u
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(lower, "prep time:") || strings.HasPrefix(lower, "prep:") {
+			parts := strings.SplitN(rawLine, ":", 2)
+			if len(parts) == 2 {
+				if m := parseHumanMinutes(parts[1]); m != nil {
+					prepMin = m
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(lower, "cook time:") || strings.HasPrefix(lower, "cook:") {
+			parts := strings.SplitN(rawLine, ":", 2)
+			if len(parts) == 2 {
+				if m := parseHumanMinutes(parts[1]); m != nil {
+					cookMin = m
+				}
+			}
+			continue
+		}
+
+		switch mode {
+		case "ingredients":
+			if strings.HasSuffix(rawLine, ":") && !looksLikeIngredientLine(rawLine) {
+				currentGroup = strings.TrimSuffix(strings.TrimLeft(rawLine, "#* "), ":")
+				continue
+			}
+			ingredients = append(ingredients, parseAndNormalizeIngredientLine(rawLine, currentGroup))
+		case "steps":
+			cleanedStep := stripLeadingStepNumber(rawLine)
+			if cleanedStep != "" {
+				steps = append(steps, store.Step{Text: convertOvenTemperaturesInText(cleanedStep)})
+			}
+		case "notes":
+			notesLines = append(notesLines, rawLine)
+		default:
+			if looksLikeIngredientLine(rawLine) {
+				ingredients = append(ingredients, parseAndNormalizeIngredientLine(rawLine, currentGroup))
+			} else if looksLikeStepLine(rawLine) || len(ingredients) > 0 {
+				cleanedStep := stripLeadingStepNumber(rawLine)
+				if cleanedStep != "" {
+					steps = append(steps, store.Step{Text: convertOvenTemperaturesInText(cleanedStep)})
+				}
+			} else if description == "" {
+				description = rawLine
+			} else {
+				steps = append(steps, store.Step{Text: convertOvenTemperaturesInText(stripLeadingStepNumber(rawLine))})
+			}
+		}
+	}
+
+	normTitle, _ := normalizeCulinaryTerms(title)
+	normDesc, _ := normalizeCulinaryTerms(description)
+	for i := range steps {
+		normStep, _ := normalizeCulinaryTerms(steps[i].Text)
+		steps[i].Text = normStep
+	}
+
+	res := ExtractionResult{
+		Title:        normTitle,
+		Description:  normDesc,
+		Servings:     servings,
+		ServingsUnit: servingsUnit,
+		PrepTimeMin:  prepMin,
+		CookTimeMin:  cookMin,
+		Ingredients:  ingredients,
+		Steps:        steps,
+		Notes:        strings.Join(notesLines, "\n"),
+		Tags:         inferStarterTags(normTitle + "\n" + text),
+		SourceLabel:  hostLabel(sourceURL),
+	}
+	if err := res.Validate(); err != nil {
+		return ExtractionResult{}, err
+	}
+	return res, nil
+}
+
+var (
+	leadingBulletRe = regexp.MustCompile(`^[-*•]\s+`)
+	leadingStepRe   = regexp.MustCompile(`^(?:(?i:step)\s*)?\d+[.)]\s+`)
+	ingredientQtyRe = regexp.MustCompile(`^(\d+\s+\d+/\d+|\d+/\d+|\d+(?:\.\d+)?)\s*((?i:fl\.?\s*oz\.?|fluid\s+ounces?|fluid\s+oz\.?|[a-zA-Z]+))?\s+(.+)$`)
+	ovenTempFRe     = regexp.MustCompile(`\b(\d{3})\s*(?:°\s*F|degrees\s+Fahrenheit|degrees\s+F|\bF\b)`)
+)
+
+func looksLikeIngredientLine(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if leadingBulletRe.MatchString(trimmed) {
+		return true
+	}
+	return ingredientQtyRe.MatchString(trimmed)
+}
+
+func looksLikeStepLine(s string) bool {
+	return leadingStepRe.MatchString(strings.TrimSpace(s))
+}
+
+func stripLeadingStepNumber(s string) string {
+	s = strings.TrimSpace(s)
+	s = leadingStepRe.ReplaceAllString(s, "")
+	s = leadingBulletRe.ReplaceAllString(s, "")
+	return strings.TrimSpace(s)
+}
+
+var usToNZTermReplacements = []struct {
+	re          *regexp.Regexp
+	replacement string
+}{
+	{regexp.MustCompile(`(?i)\bcilantro\b`), "coriander"},
+	{regexp.MustCompile(`(?i)\bscallions?\b`), "spring onions"},
+	{regexp.MustCompile(`(?i)\bgreen onions?\b`), "spring onions"},
+	{regexp.MustCompile(`(?i)\ball[- ]purpose flour\b`), "plain flour"},
+	{regexp.MustCompile(`(?i)\bheavy(?:\s+whipping)?\s+cream\b`), "cream"},
+	{regexp.MustCompile(`(?i)\b(?:powdered|confectioners'?)\s+sugar\b`), "icing sugar"},
+	{regexp.MustCompile(`(?i)\bbell peppers?\b`), "capsicum"},
+	{regexp.MustCompile(`(?i)\bzucchinis?\b`), "courgette"},
+	{regexp.MustCompile(`(?i)\beggplants?\b`), "aubergine"},
+	{regexp.MustCompile(`(?i)\barugula\b`), "rocket"},
+	{regexp.MustCompile(`(?i)\bcornstarch\b`), "cornflour"},
+	{regexp.MustCompile(`(?i)\bground beef\b`), "beef mince"},
+	{regexp.MustCompile(`(?i)\bground pork\b`), "pork mince"},
+	{regexp.MustCompile(`(?i)\bground lamb\b`), "lamb mince"},
+	{regexp.MustCompile(`(?i)\bbaking soda\b`), "bicarbonate of soda"},
+}
+
+func parseAndNormalizeIngredientLine(rawLine, group string) store.Ingredient {
+	cleaned := strings.TrimSpace(leadingBulletRe.ReplaceAllString(strings.TrimSpace(rawLine), ""))
+	original := cleaned
+
+	var (
+		qty  *float64
+		unit string
+		item = cleaned
+		note string
+	)
+
+	if parts := strings.SplitN(cleaned, ",", 2); len(parts) == 2 {
+		cleaned = strings.TrimSpace(parts[0])
+		note = strings.TrimSpace(parts[1])
+		item = cleaned
+	}
+
+	if m := ingredientQtyRe.FindStringSubmatch(cleaned); len(m) == 4 {
+		if parsedQty, ok := parseFractionOrFloat(m[1]); ok {
+			qty = &parsedQty
+			candidateUnit := strings.TrimSpace(m[2])
+			rest := strings.TrimSpace(m[3])
+			if isKnownUnit(candidateUnit) {
+				unit = normalizeUnitName(candidateUnit)
+				item = rest
+			} else if candidateUnit != "" {
+				item = candidateUnit + " " + rest
+			} else {
+				item = rest
+			}
+		}
+	}
+
+	converted := false
+	normalizedItem, termChanged := normalizeCulinaryTerms(item)
+	if termChanged {
+		item = normalizedItem
+		converted = true
+	}
+
+	if qty != nil {
+		newQty, newUnit, unitChanged := convertToMetric(*qty, unit, item)
+		if unitChanged {
+			qty = &newQty
+			unit = newUnit
+			converted = true
+		}
+	}
+
+	origText := ""
+	if converted {
+		origText = original
+	}
+
+	return store.Ingredient{
+		Group:        group,
+		Qty:          qty,
+		Unit:         unit,
+		Item:         item,
+		Note:         note,
+		OriginalText: origText,
+	}
+}
+
+func normalizeCulinaryTerms(s string) (string, bool) {
+	changed := false
+	out := s
+	for _, rule := range usToNZTermReplacements {
+		if rule.re.MatchString(out) {
+			out = rule.re.ReplaceAllStringFunc(out, func(match string) string {
+				if len(match) > 0 && match[0] >= 'A' && match[0] <= 'Z' && len(rule.replacement) > 0 {
+					return strings.ToUpper(rule.replacement[:1]) + rule.replacement[1:]
+				}
+				return rule.replacement
+			})
+			changed = true
+		}
+	}
+	return out, changed
+}
+
+func normalizeRawUnitKey(u string) string {
+	s := strings.ToLower(strings.TrimSpace(u))
+	s = strings.ReplaceAll(s, ".", "")
+	return strings.Join(strings.Fields(s), " ")
+}
+
+func isKnownUnit(u string) bool {
+	switch normalizeRawUnitKey(u) {
+	case "g", "gram", "grams", "kg", "kilogram", "kilograms",
+		"ml", "milliliter", "milliliters", "millilitre", "millilitres",
+		"l", "liter", "liters", "litre", "litres",
+		"tsp", "teaspoon", "teaspoons", "tbsp", "tablespoon", "tablespoons",
+		"cup", "cups", "oz", "ounce", "ounces", "lb", "lbs", "pound", "pounds",
+		"fl oz", "floz", "fluid oz", "fluid ounce", "fluid ounces",
+		"pt", "pint", "pints", "qt", "quart", "quarts",
+		"stick", "sticks", "clove", "cloves", "can", "cans", "tin", "tins",
+		"bunch", "bunches", "pinch", "slice", "slices", "piece", "pieces":
+		return true
+	default:
+		return false
+	}
+}
+
+func normalizeUnitName(u string) string {
+	switch normalizeRawUnitKey(u) {
+	case "g", "gram", "grams":
+		return "g"
+	case "kg", "kilogram", "kilograms":
+		return "kg"
+	case "ml", "milliliter", "milliliters", "millilitre", "millilitres":
+		return "ml"
+	case "l", "liter", "liters", "litre", "litres":
+		return "L"
+	case "tsp", "teaspoon", "teaspoons":
+		return "tsp"
+	case "tbsp", "tablespoon", "tablespoons":
+		return "tbsp"
+	case "cup", "cups":
+		return "cup"
+	case "oz", "ounce", "ounces":
+		return "oz"
+	case "fl oz", "floz", "fluid oz", "fluid ounce", "fluid ounces":
+		return "fl oz"
+	case "lb", "lbs", "pound", "pounds":
+		return "lb"
+	case "stick", "sticks":
+		return "stick"
+	case "pt", "pint", "pints":
+		return "pint"
+	case "qt", "quart", "quarts":
+		return "quart"
+	default:
+		return strings.ToLower(strings.TrimSpace(u))
+	}
+}
+
+func convertToMetric(qty float64, unit, item string) (float64, string, bool) {
+	lowerItem := strings.ToLower(item)
+	switch unit {
+	case "oz":
+		return roundNearest(qty*28.35, 5), "g", true
+	case "fl oz":
+		return roundNearest(qty*29.5735, 5), "ml", true
+	case "lb":
+		grams := roundNearest(qty*453.6, 10)
+		return grams, "g", true
+	case "stick":
+		if strings.Contains(lowerItem, "butter") {
+			return roundNearest(qty*115, 5), "g", true
+		}
+		return qty, unit, false
+	case "pint":
+		return roundNearest(qty*473, 10), "ml", true
+	case "quart":
+		return roundNearest(qty*946, 10), "ml", true
+	case "cup":
+		switch {
+		case strings.Contains(lowerItem, "flour"):
+			return roundNearest(qty*125, 5), "g", true
+		case strings.Contains(lowerItem, "icing sugar"):
+			return roundNearest(qty*120, 5), "g", true
+		case strings.Contains(lowerItem, "sugar"):
+			return roundNearest(qty*200, 5), "g", true
+		case strings.Contains(lowerItem, "butter"):
+			return roundNearest(qty*225, 5), "g", true
+		case strings.Contains(lowerItem, "oats"):
+			return roundNearest(qty*90, 5), "g", true
+		case strings.Contains(lowerItem, "cocoa"):
+			return roundNearest(qty*85, 5), "g", true
+		case strings.Contains(lowerItem, "rice"):
+			return roundNearest(qty*185, 5), "g", true
+		default:
+			return roundNearest(qty*240, 10), "ml", true
+		}
+	default:
+		return qty, unit, false
+	}
+}
+
+func roundNearest(val, step float64) float64 {
+	if step <= 0 {
+		return val
+	}
+	r := math.Round(val/step) * step
+	if r <= 0 && val > 0 {
+		return step
+	}
+	return r
+}
+
+func convertOvenTemperaturesInText(s string) string {
+	return ovenTempFRe.ReplaceAllStringFunc(s, func(match string) string {
+		sub := ovenTempFRe.FindStringSubmatch(match)
+		if len(sub) < 2 {
+			return match
+		}
+		fVal, err := strconv.Atoi(sub[1])
+		if err != nil || fVal < 200 || fVal > 550 {
+			return match
+		}
+		cVal := int(roundNearest((float64(fVal)-32.0)*5.0/9.0, 5))
+		return fmt.Sprintf("%d°C (%s)", cVal, strings.TrimSpace(match))
+	})
+}
+
+func parseFractionOrFloat(s string) (float64, bool) {
+	s = strings.TrimSpace(s)
+	if parts := strings.Fields(s); len(parts) == 2 {
+		whole, err := strconv.ParseFloat(parts[0], 64)
+		if err != nil {
+			return 0, false
+		}
+		frac, ok := parseSimpleFraction(parts[1])
+		if !ok {
+			return 0, false
+		}
+		return whole + frac, true
+	}
+	if strings.Contains(s, "/") {
+		return parseSimpleFraction(s)
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	return v, err == nil
+}
+
+func parseSimpleFraction(s string) (float64, bool) {
+	parts := strings.SplitN(s, "/", 2)
+	if len(parts) != 2 {
+		return 0, false
+	}
+	num, err1 := strconv.ParseFloat(parts[0], 64)
+	den, err2 := strconv.ParseFloat(parts[1], 64)
+	if err1 != nil || err2 != nil || den == 0 {
+		return 0, false
+	}
+	return num / den, true
+}
+
+func parseYield(v any) (float64, string) {
+	switch val := v.(type) {
+	case float64:
+		return val, "servings"
+	case []any:
+		if len(val) > 0 {
+			return parseYield(val[0])
+		}
+	case string:
+		fields := strings.Fields(strings.TrimSpace(val))
+		if len(fields) > 0 {
+			if n, err := strconv.ParseFloat(fields[0], 64); err == nil && n > 0 {
+				unit := strings.Join(fields[1:], " ")
+				if unit == "" {
+					unit = "servings"
+				}
+				return n, unit
+			}
+		}
+	}
+	return 4, "servings"
+}
+
+var isoDurationRe = regexp.MustCompile(`^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?)?$`)
+
+func parseISODurationMinutes(v any) *int {
+	s, ok := v.(string)
+	if !ok {
+		return nil
+	}
+	m := isoDurationRe.FindStringSubmatch(strings.TrimSpace(strings.ToUpper(s)))
+	if len(m) != 4 {
+		return nil
+	}
+	total := 0
+	if m[1] != "" {
+		if d, err := strconv.Atoi(m[1]); err == nil {
+			total += d * 24 * 60
+		}
+	}
+	if m[2] != "" {
+		if h, err := strconv.Atoi(m[2]); err == nil {
+			total += h * 60
+		}
+	}
+	if m[3] != "" {
+		if mins, err := strconv.Atoi(m[3]); err == nil {
+			total += mins
+		}
+	}
+	if total <= 0 {
+		return nil
+	}
+	return &total
+}
+
+var humanMinutesRe = regexp.MustCompile(`(\d+)\s*(?:min|mins|minute|minutes|m\b)`)
+
+func parseHumanMinutes(s string) *int {
+	if m := humanMinutesRe.FindStringSubmatch(strings.ToLower(s)); len(m) == 2 {
+		if v, err := strconv.Atoi(m[1]); err == nil && v >= 0 {
+			return &v
+		}
+	}
+	if v, err := strconv.Atoi(strings.TrimSpace(s)); err == nil && v >= 0 {
+		return &v
+	}
+	return nil
+}
+
+func inferStarterTags(text string) []string {
+	lower := strings.ToLower(text)
+	var matched []string
+	seen := make(map[string]bool)
+	add := func(tag string) {
+		if !seen[tag] && len(matched) < 5 {
+			seen[tag] = true
+			matched = append(matched, tag)
+		}
+	}
+	for _, tag := range store.StarterVocabulary {
+		if strings.Contains(lower, tag) {
+			add(tag)
+		}
+	}
+	if strings.Contains(lower, "cookie") || strings.Contains(lower, "cake") || strings.Contains(lower, "flour") || strings.Contains(lower, "bake") {
+		add("baking")
+	}
+	if strings.Contains(lower, "taco") || strings.Contains(lower, "salsa") || strings.Contains(lower, "coriander") || strings.Contains(lower, "cilantro") {
+		add("mexican")
+	}
+	if strings.Contains(lower, "soy sauce") || strings.Contains(lower, "ginger") || strings.Contains(lower, "sesame") || strings.Contains(lower, "stir-fry") {
+		add("asian")
+	}
+	for _, fallback := range []string{"dinner", "weeknight", "quick"} {
+		if len(matched) >= 3 {
+			break
+		}
+		add(fallback)
+	}
+	return matched
+}
+
+func hostLabel(rawURL string) string {
+	if strings.TrimSpace(rawURL) == "" {
+		return ""
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Hostname() == "" {
+		return ""
+	}
+	return strings.TrimPrefix(strings.ToLower(u.Hostname()), "www.")
+}

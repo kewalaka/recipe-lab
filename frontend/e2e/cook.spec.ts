@@ -13,6 +13,14 @@ test('unit: formatScaledQty and resolveCookVersion pure helpers', () => {
   expect(formatScaledQty(500, 0.5)).toBe('250');
   expect(formatScaledQty(500, 1.5)).toBe('750');
   expect(formatScaledQty(500, 2)).toBe('1000');
+  expect(formatScaledQty(0.35, 1)).toBe('0.35');
+  expect(formatScaledQty(0.7, 0.5)).toBe('0.35');
+  expect(formatScaledQty(0.65, 1)).toBe('0.65');
+  expect(formatScaledQty(1.35, 1)).toBe('1.35');
+  expect(formatScaledQty(0.14, 1)).toBe('0.14');
+  expect(formatScaledQty(0.004, 1)).toBe('0.004');
+  expect(formatScaledQty(1 / 3, 1)).toBe('⅓');
+  expect(formatScaledQty(2 / 3, 1)).toBe('⅔');
 
   const activeVer: RecipeVersion = {
     id: 'ver-active',

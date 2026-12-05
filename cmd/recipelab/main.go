@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/kewalaka/recipe-lab/frontend"
+	"github.com/kewalaka/recipe-lab/internal/importer"
 	"github.com/kewalaka/recipe-lab/internal/media"
 	"github.com/kewalaka/recipe-lab/internal/server"
 	"github.com/kewalaka/recipe-lab/internal/store"
@@ -106,6 +107,35 @@ func main() {
 			os.Exit(1)
 		}
 		cfg.OIDC = oidcAuth
+	}
+
+	azureEndpoint := strings.TrimSpace(os.Getenv("AZURE_OPENAI_ENDPOINT"))
+	fastModel := envOrDefault("AZURE_OPENAI_MODEL_FAST", importer.DefaultFastModel)
+	smartModel := envOrDefault("AZURE_OPENAI_MODEL_SMART", importer.DefaultSmartModel)
+	if azureEndpoint != "" {
+		foundryExt, err := importer.NewFoundryExtractor(importer.FoundryConfig{
+			Endpoint:   azureEndpoint,
+			FastModel:  fastModel,
+			SmartModel: smartModel,
+			APIKey:     os.Getenv("AZURE_OPENAI_API_KEY"),
+			ClientID:   os.Getenv("AZURE_CLIENT_ID"),
+		})
+		if err != nil {
+			logger.Error("failed to initialize azure foundry extractor", "error", err)
+			os.Exit(1)
+		}
+		cfg.Importer = importer.New(importer.ImporterOptions{
+			Extractor:  foundryExt,
+			FastModel:  fastModel,
+			SmartModel: smartModel,
+		})
+	} else if cfg.AppEnv == "dev" {
+		cfg.Importer = importer.New(importer.ImporterOptions{
+			FastModel:  fastModel,
+			SmartModel: smartModel,
+		})
+	} else {
+		logger.Warn("AZURE_OPENAI_ENDPOINT is not configured; recipe import is disabled in production")
 	}
 
 	handler, err := server.New(st, cfg, webFS)

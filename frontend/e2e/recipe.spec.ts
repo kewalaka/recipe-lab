@@ -50,6 +50,43 @@ test('Countertop Dock shell renders and creates + views a Recipe', async ({ page
   await expect(page.getByRole('link', { name: 'Kenji Focaccia' })).toBeVisible();
 });
 
+test('Quick Import extracts pasted recipe text into review studio and saves to Library', async ({ page }, testInfo) => {
+  const uniqueTitle = `Zucchini & Cilantro Fritters ${testInfo.retry}-${Date.now()}`;
+  const expectedNormalizedTitle = uniqueTitle
+    .replace('Zucchini', 'Courgette')
+    .replace('Cilantro', 'Coriander');
+
+  await page.goto('/import');
+  await expect(page.getByRole('heading', { name: 'Quick Import' })).toBeVisible();
+
+  await page.getByLabel('Paste recipe text').fill(
+    `${uniqueTitle}\n\nIngredients:\n- 1 lb zucchini, grated\n- 1/2 cup chopped cilantro\n- 4 scallions, thinly sliced\n\nMethod:\n1. Preheat oven to 400°F.\n2. Squeeze liquid from zucchini, fold in herbs, and pan-fry until crisp.`,
+  );
+
+  await page.getByRole('button', { name: 'Extract Recipe' }).click();
+
+  // Review studio renders with NZ/UK normalized title, converted metric units, muted Original text, and original source drawer.
+  await expect(page.getByRole('form', { name: 'Review imported recipe' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Ingredients (NZ/UK Metric)' })).toBeVisible();
+  await expect(page.getByLabel('Title')).toHaveValue(expectedNormalizedTitle);
+  await expect(page.getByText('Original: 1 lb zucchini, grated')).toBeVisible();
+
+  // Expand "View original source" drawer to verify raw source is inspectable.
+  await page.getByRole('button', { name: 'View original source' }).click();
+  await expect(page.locator('pre')).toContainText('1 lb zucchini, grated');
+
+  // Pin to Cook Next and save to Library.
+  await page.getByRole('checkbox', { name: /Pin to Cook Next/i }).check();
+  await page.getByRole('button', { name: 'Save to Library' }).click();
+
+  // Redirects to saved Recipe detail view with Untried + Cook Next state and preserved Original text.
+  await expect(page).toHaveURL(/\/recipes\/.+/);
+  await expect(page.getByRole('heading', { name: expectedNormalizedTitle })).toBeVisible();
+  await expect(page.getByText('Untried', { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Cook Next' })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByText('Original: 1 lb zucchini, grated')).toBeVisible();
+});
+
 // Minimal valid 2x2 RGB PNG for hero photo upload smoke test.
 const samplePngBuffer = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGO4U6Fxp0KDAUIBACxuBfGKodtLAAAAAElFTkSuQmCC',
