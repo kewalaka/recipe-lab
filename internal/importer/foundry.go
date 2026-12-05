@@ -280,23 +280,21 @@ func (f *FoundryExtractor) ExtractRecipe(ctx context.Context, input ExtractionIn
 }
 
 func wrapHTTPClientWithOTel(base *http.Client, defaultTimeout time.Duration) *http.Client {
-	var timeout time.Duration
-	var baseTransport http.RoundTripper = http.DefaultTransport
+	var clientCopy http.Client
 	if base != nil {
-		timeout = base.Timeout
-		if base.Transport != nil {
-			baseTransport = base.Transport
-		}
+		clientCopy = *base
 	}
-	if timeout == 0 {
-		timeout = defaultTimeout
+	if clientCopy.Timeout <= 0 {
+		clientCopy.Timeout = defaultTimeout
 	}
-	return &http.Client{
-		Timeout: timeout,
-		Transport: &dynamicOTelTransport{
-			base: baseTransport,
-		},
+	var baseTransport http.RoundTripper = http.DefaultTransport
+	if clientCopy.Transport != nil {
+		baseTransport = clientCopy.Transport
 	}
+	clientCopy.Transport = &dynamicOTelTransport{
+		base: baseTransport,
+	}
+	return &clientCopy
 }
 
 type dynamicOTelTransport struct {

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/google/uuid"
 	_ "modernc.org/sqlite"
 )
 
@@ -143,6 +144,34 @@ func (s *Store) ensureHouseholdMemberIDColumn(ctx context.Context) error {
 	if !hasID {
 		if _, err := s.db.ExecContext(ctx, `ALTER TABLE household_members ADD COLUMN id TEXT NOT NULL DEFAULT ''`); err != nil {
 			return fmt.Errorf("add id column to household_members: %w", err)
+		}
+	}
+	return s.backfillHouseholdMemberIDs(ctx)
+}
+
+func (s *Store) backfillHouseholdMemberIDs(ctx context.Context) error {
+	rows, err := s.db.QueryContext(ctx, `SELECT email FROM household_members WHERE id = '' OR id IS NULL`)
+	if err != nil {
+		return fmt.Errorf("query household_members missing id: %w", err)
+	}
+	var emails []string
+	for rows.Next() {
+		var email string
+		if err := rows.Scan(&email); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan household_member email for id backfill: %w", err)
+		}
+		emails = append(emails, email)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("iterate household_members for id backfill: %w", err)
+	}
+	_ = rows.Close()
+
+	for _, email := range emails {
+		if _, err := s.db.ExecContext(ctx, `UPDATE household_members SET id = ? WHERE email = ? AND (id = '' OR id IS NULL)`, uuid.NewString(), email); err != nil {
+			return fmt.Errorf("backfill random uuid for household_member %q: %w", email, err)
 		}
 	}
 	return nil

@@ -180,7 +180,9 @@ func main() {
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {
 		logger.Error("graceful shutdown failed", "error", err)
 	}
-	if err := otelProvider.Shutdown(shutdownCtx); err != nil {
+	otelShutdownCtx, cancelOTel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelOTel()
+	if err := otelProvider.Shutdown(otelShutdownCtx); err != nil {
 		logger.Error("opentelemetry shutdown failed", "error", err)
 	}
 }

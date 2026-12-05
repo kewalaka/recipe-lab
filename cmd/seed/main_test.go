@@ -1110,5 +1110,38 @@ func TestRunPrepareTraceJSONLCapture(t *testing.T) {
 	if gone.Outcome != "unrecoverable" || gone.HTTPStatus != http.StatusNotFound {
 		t.Fatalf("expected unrecoverable trace record with HTTPStatus=404, got %+v", gone)
 	}
+
+	// Resume RunPrepare without --force and verify replayable trace metadata (InputText, Model, tokens) is preserved
+	if _, err := RunPrepare(context.Background(), PrepareConfig{
+		InputCSV:       csvPath,
+		OutputJSON:     jsonPath,
+		TraceJSONL:     tracePath,
+		Concurrency:    3,
+		WaybackBaseURL: "http://archive.example.com",
+		Importer:       imp,
+		Logger:         logger,
+	}); err != nil {
+		t.Fatalf("resumed RunPrepare with TraceJSONL failed: %v", err)
+	}
+	resumedRaw, err := os.ReadFile(tracePath)
+	if err != nil {
+		t.Fatalf("read resumed trace jsonl: %v", err)
+	}
+	resumedLines := strings.Split(strings.TrimSpace(string(resumedRaw)), "\n")
+	if len(resumedLines) != 5 {
+		t.Fatalf("expected 5 JSONL records after resume, got %d", len(resumedLines))
+	}
+	resumedByURL := make(map[string]PrepareTraceRecord, len(resumedLines))
+	for _, line := range resumedLines {
+		var rec PrepareTraceRecord
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("unmarshal resumed line: %v", err)
+		}
+		resumedByURL[rec.URL] = rec
+	}
+	resumedWellington := resumedByURL["http://recipes.example.com/beef-wellington"]
+	if !resumedWellington.HasJSONLD || resumedWellington.Model != "gpt-5.4-mini" || resumedWellington.InputTokens != 410 || !strings.Contains(resumedWellington.InputText, "--- schema.org/Recipe JSON-LD ---") {
+		t.Fatalf("expected resumed trace record to preserve frozen InputText and model/token metadata, got %+v", resumedWellington)
+	}
 }
 

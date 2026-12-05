@@ -365,11 +365,18 @@ func validateEndpointURL(envName, raw string) (*url.URL, error) {
 	if scheme != "http" && scheme != "https" {
 		return nil, fmt.Errorf("telemetry: invalid %s scheme %q: must be http or https", envName, parsed.Scheme)
 	}
+	if isAzureMonitorHost(parsed.Hostname()) && scheme != "https" {
+		return nil, fmt.Errorf("telemetry: invalid %s %q: Azure Monitor endpoints must use https", envName, raw)
+	}
 	return parsed, nil
 }
 
-// IsAzureMonitorEndpoint reports whether endpointURL targets an Azure Monitor Data Collection Endpoint
-// (*.ingest.monitor.azure.com).
+func isAzureMonitorHost(host string) bool {
+	return strings.HasSuffix(strings.ToLower(strings.TrimSpace(host)), azureMonitorHostSuffix)
+}
+
+// IsAzureMonitorEndpoint reports whether endpointURL targets an HTTPS Azure Monitor Data Collection Endpoint
+// (https://*.ingest.monitor.azure.com).
 func IsAzureMonitorEndpoint(endpointURL string) bool {
 	if strings.TrimSpace(endpointURL) == "" {
 		return false
@@ -378,8 +385,7 @@ func IsAzureMonitorEndpoint(endpointURL string) bool {
 	if err != nil {
 		return false
 	}
-	host := strings.ToLower(u.Hostname())
-	return strings.HasSuffix(host, azureMonitorHostSuffix)
+	return strings.EqualFold(u.Scheme, "https") && isAzureMonitorHost(u.Hostname())
 }
 
 func newAzureMonitorCredential(clientID string) (azcore.TokenCredential, error) {
@@ -401,27 +407,25 @@ func newAzureMonitorCredential(clientID string) (azcore.TokenCredential, error) 
 }
 
 func buildOTLPHTTPClient(baseClient *http.Client, endpointURL string, cred azcore.TokenCredential) *http.Client {
-	var timeout time.Duration
-	var baseTransport http.RoundTripper = http.DefaultTransport
+	var clientCopy http.Client
 	if baseClient != nil {
-		timeout = baseClient.Timeout
-		if baseClient.Transport != nil {
-			baseTransport = baseClient.Transport
-		}
+		clientCopy = *baseClient
 	}
-	if timeout == 0 {
-		timeout = 15 * time.Second
+	if clientCopy.Timeout <= 0 {
+		clientCopy.Timeout = 15 * time.Second
+	}
+	var baseTransport http.RoundTripper = http.DefaultTransport
+	if clientCopy.Transport != nil {
+		baseTransport = clientCopy.Transport
 	}
 
 	transport := baseTransport
 	if IsAzureMonitorEndpoint(endpointURL) && cred != nil {
 		transport = NewAzureMonitorRoundTripper(baseTransport, cred)
 	}
+	clientCopy.Transport = transport
 
-	return &http.Client{
-		Timeout:   timeout,
-		Transport: transport,
-	}
+	return &clientCopy
 }
 
 // azureMonitorRoundTripper injects Entra ID Bearer tokens for https://monitor.azure.com/.default
@@ -447,6 +451,9 @@ func NewAzureMonitorRoundTripper(base http.RoundTripper, cred azcore.TokenCreden
 func (rt *azureMonitorRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req == nil {
 		return nil, errors.New("telemetry: nil http request")
+	}
+	if req.URL == nil || !strings.EqualFold(req.URL.Scheme, "https") || !isAzureMonitorHost(req.URL.Hostname()) {
+		return nil, errors.New("telemetry: refusing to attach Azure Monitor bearer token to non-HTTPS or non-Azure Monitor destination")
 	}
 	if rt.cred == nil {
 		return nil, errors.New("telemetry: missing Azure credential for Azure Monitor OTLP export")
@@ -565,8 +572,8 @@ type GenAIMetricRecord struct {
 }
 
 // RecordGenAIMetrics records GenAI token usage and operation duration with strictly low-cardinality
-// attributes: ONLY {model, operation, status}. High-cardinality identifiers such as enduser.id
-// are never attached to metrics.
+// attributes: {model, operation, status} (plus gen_ai.token.type="input"|"output" on token usage).
+// High-cardinality identifiers such as enduser.id are never attached to metrics.
 func RecordGenAIMetrics(ctx context.Context, meter metric.Meter, rec GenAIMetricRecord) {
 	if meter == nil {
 		meter = otel.GetMeterProvider().Meter(DefaultServiceName)
@@ -576,23 +583,42 @@ func RecordGenAIMetrics(ctx context.Context, meter metric.Meter, rec GenAIMetric
 	if modelName == "" {
 		modelName = "unknown"
 	}
+	opName := normalizeOperation(rec.Operation)
+	statusName := normalizeStatus(rec.Status)
 
-	attrs := metric.WithAttributeSet(attribute.NewSet(
+	baseAttrs := metric.WithAttributeSet(attribute.NewSet(
 		attribute.String("model", modelName),
-		attribute.String("operation", normalizeOperation(rec.Operation)),
-		attribute.String("status", normalizeStatus(rec.Status)),
+		attribute.String("operation", opName),
+		attribute.String("status", statusName),
 	))
 
-	totalTokens := rec.InputTokens + rec.OutputTokens
-	if totalTokens < 0 {
-		totalTokens = 0
+	inputTokens := rec.InputTokens
+	if inputTokens < 0 {
+		inputTokens = 0
+	}
+	outputTokens := rec.OutputTokens
+	if outputTokens < 0 {
+		outputTokens = 0
 	}
 	if tokenCounter, err := meter.Int64Counter(
 		MetricGenAITokenUsage,
-		metric.WithDescription("Total input and output tokens consumed by GenAI client operations"),
+		metric.WithDescription("Input and output tokens consumed by GenAI client operations"),
 		metric.WithUnit("{token}"),
 	); err == nil {
-		tokenCounter.Add(ctx, totalTokens, attrs)
+		inputAttrs := metric.WithAttributeSet(attribute.NewSet(
+			attribute.String("model", modelName),
+			attribute.String("operation", opName),
+			attribute.String("status", statusName),
+			attribute.String("gen_ai.token.type", "input"),
+		))
+		outputAttrs := metric.WithAttributeSet(attribute.NewSet(
+			attribute.String("model", modelName),
+			attribute.String("operation", opName),
+			attribute.String("status", statusName),
+			attribute.String("gen_ai.token.type", "output"),
+		))
+		tokenCounter.Add(ctx, inputTokens, inputAttrs)
+		tokenCounter.Add(ctx, outputTokens, outputAttrs)
 	}
 
 	duration := rec.DurationSeconds
@@ -604,7 +630,7 @@ func RecordGenAIMetrics(ctx context.Context, meter metric.Meter, rec GenAIMetric
 		metric.WithDescription("Duration of GenAI client operations in seconds"),
 		metric.WithUnit("s"),
 	); err == nil {
-		durationHist.Record(ctx, duration, attrs)
+		durationHist.Record(ctx, duration, baseAttrs)
 	}
 }
 

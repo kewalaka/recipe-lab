@@ -14,8 +14,6 @@ import (
 var (
 	ErrNotFound     = errors.New("not found")
 	ErrInvalidInput = errors.New("invalid input")
-
-	householdMemberUUIDNamespace = uuid.MustParse("c3b5c4d2-8e71-4a52-9f01-7e6451b2a9d3")
 )
 
 type HouseholdMember struct {
@@ -27,25 +25,16 @@ type HouseholdMember struct {
 	UpdatedAt       string `json:"updated_at"`
 }
 
-// OpaqueUserID returns a deterministic UUIDv5 for the given email address so telemetry
-// can attribute requests to an opaque UUID without exposing raw email/PII.
-func OpaqueUserID(email string) string {
-	normalized := strings.ToLower(strings.TrimSpace(email))
-	if normalized == "" {
-		return ""
-	}
-	return uuid.NewSHA1(householdMemberUUIDNamespace, []byte(normalized)).String()
-}
-
-// OpaqueID returns the member's opaque UUID identifier (never raw email/PII).
+// OpaqueID returns the member's persisted random UUID identifier (never raw email or email-derived PII).
 func (m HouseholdMember) OpaqueID() string {
 	trimmed := strings.TrimSpace(m.ID)
-	if trimmed != "" {
-		if _, err := uuid.Parse(trimmed); err == nil {
-			return trimmed
-		}
+	if trimmed == "" {
+		return ""
 	}
-	return OpaqueUserID(m.Email)
+	if _, err := uuid.Parse(trimmed); err != nil {
+		return ""
+	}
+	return trimmed
 }
 
 func ParseAllowedEmails(raw string) []string {
@@ -88,7 +77,7 @@ func (s *Store) SyncHouseholdMembers(ctx context.Context, rawEmails []string) er
 
 	now := time.Now().UTC().Format(time.RFC3339)
 	for _, email := range emails {
-		memberID := OpaqueUserID(email)
+		memberID := uuid.NewString()
 		if _, err := tx.ExecContext(ctx, `
 			INSERT OR IGNORE INTO household_members (id, email, display_name, wake_lock_default, created_at, updated_at)
 			VALUES (?, ?, ?, 1, ?, ?)
@@ -98,7 +87,7 @@ func (s *Store) SyncHouseholdMembers(ctx context.Context, rawEmails []string) er
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE household_members
 			SET id = ?
-			WHERE email = ? AND id = ''
+			WHERE email = ? AND (id = '' OR id IS NULL)
 		`, memberID, email); err != nil {
 			return fmt.Errorf("backfill household member id %q: %w", email, err)
 		}
@@ -142,9 +131,6 @@ func (s *Store) GetHouseholdMember(ctx context.Context, email string) (Household
 	if err != nil {
 		return HouseholdMember{}, fmt.Errorf("get household member: %w", err)
 	}
-	if strings.TrimSpace(m.ID) == "" {
-		m.ID = OpaqueUserID(m.Email)
-	}
 	m.WakeLockDefault = wakeLock != 0
 	return m, nil
 }
@@ -175,9 +161,6 @@ func (s *Store) UpdateMemberProfile(ctx context.Context, email string, in Update
 	}
 	if err != nil {
 		return HouseholdMember{}, fmt.Errorf("select household member for update: %w", err)
-	}
-	if strings.TrimSpace(m.ID) == "" {
-		m.ID = OpaqueUserID(m.Email)
 	}
 
 	if in.DisplayName != nil {

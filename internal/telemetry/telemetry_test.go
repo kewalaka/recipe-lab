@@ -172,6 +172,25 @@ func TestAzureMonitorRoundTripperFailsClosedOnCredentialError(t *testing.T) {
 	if len(base.requests) != 0 {
 		t.Fatalf("expected 0 upstream requests when token acquisition fails, got %d", len(base.requests))
 	}
+
+	// Also verify non-HTTPS and non-Azure Monitor destinations are rejected before token acquisition.
+	validCred := &fakeTokenCredential{token: "secret-entra-token"}
+	strictRT := NewAzureMonitorRoundTripper(base, validCred)
+	for _, unsafeURL := range []string{
+		"http://dce.ingest.monitor.azure.com/dataCollectionRules/dcr/streams/Microsoft-OTLP-Traces/otlp/v1/traces",
+		"https://attacker.example.com/otlp/v1/traces",
+	} {
+		unsafeReq, err := http.NewRequestWithContext(context.Background(), http.MethodPost, unsafeURL, strings.NewReader("{}"))
+		if err != nil {
+			t.Fatalf("new unsafe request %q: %v", unsafeURL, err)
+		}
+		if _, err := strictRT.RoundTrip(unsafeReq); err == nil {
+			t.Fatalf("expected RoundTrip to reject unsafe destination %q", unsafeURL)
+		}
+	}
+	if validCred.calls != 0 || len(base.requests) != 0 {
+		t.Fatalf("expected 0 token acquisitions and 0 upstream requests for unsafe destinations, got calls=%d reqs=%d", validCred.calls, len(base.requests))
+	}
 }
 
 func TestSetupNonAzureEndpointDoesNotRequireAzureAuth(t *testing.T) {
@@ -229,30 +248,43 @@ func TestRecordGenAIMetricsStrictlyLowCardinality(t *testing.T) {
 		t.Fatalf("Collect failed: %v", err)
 	}
 
-	allowedKeys := map[attribute.Key]bool{
+	allowedDurationKeys := map[attribute.Key]bool{
 		attribute.Key("model"):     true,
 		attribute.Key("operation"): true,
 		attribute.Key("status"):    true,
 	}
+	allowedTokenKeys := map[attribute.Key]bool{
+		attribute.Key("model"):             true,
+		attribute.Key("operation"):         true,
+		attribute.Key("status"):            true,
+		attribute.Key("gen_ai.token.type"): true,
+	}
 
 	foundMetrics := map[string]bool{}
+	tokenByType := map[string]int64{}
 	for _, sm := range rm.ScopeMetrics {
 		for _, m := range sm.Metrics {
 			foundMetrics[m.Name] = true
 			switch data := m.Data.(type) {
 			case metricdata.Sum[int64]:
 				for _, dp := range data.DataPoints {
-					assertLowCardinalityAttrs(t, m.Name, dp.Attributes, allowedKeys)
-					if dp.Value != 600 {
-						t.Fatalf("expected token sum 600, got %d", dp.Value)
+					assertLowCardinalityAttrs(t, m.Name, dp.Attributes, allowedTokenKeys)
+					tokType, ok := dp.Attributes.Value(attribute.Key("gen_ai.token.type"))
+					if !ok {
+						t.Fatalf("expected gen_ai.token.type attribute on %s", m.Name)
 					}
+					tokenByType[tokType.AsString()] = dp.Value
 				}
 			case metricdata.Histogram[float64]:
 				for _, dp := range data.DataPoints {
-					assertLowCardinalityAttrs(t, m.Name, dp.Attributes, allowedKeys)
+					assertLowCardinalityAttrs(t, m.Name, dp.Attributes, allowedDurationKeys)
 				}
 			}
 		}
+	}
+
+	if tokenByType["input"] != 420 || tokenByType["output"] != 180 {
+		t.Fatalf("expected separate input=420 and output=180 token observations, got %+v", tokenByType)
 	}
 
 	if !foundMetrics[MetricGenAITokenUsage] || !foundMetrics[MetricGenAIOperationDuration] {
