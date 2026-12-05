@@ -18,13 +18,14 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
-  id-token: write
   contents: read
-  pull-requests: write
 
 jobs:
   validate:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
     outputs:
       has_whatif_creds: ${{ steps.check_creds.outputs.has_whatif_creds }}
     steps:
@@ -32,8 +33,40 @@ jobs:
 
       - name: Build Bicep template and parameters
         run: |
-          az bicep build --file infra/main.bicep
+          az bicep build --file infra/main.bicep --outfile infra/main.json
           az bicep build-params --file infra/main.bicepparam
+
+      - name: Scan compiled ARM template with Trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_MISCONFIG_SCANNERS: azure-arm
+        with:
+          version: v0.76.2
+          scan-type: config
+          scan-ref: infra/main.json
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+
+      - name: Generate ARM template SARIF report
+        if: always() && github.event.repository.private == false
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_MISCONFIG_SCANNERS: azure-arm
+        with:
+          version: v0.76.2
+          scan-type: config
+          scan-ref: infra/main.json
+          severity: CRITICAL,HIGH
+          format: sarif
+          output: trivy-arm.sarif
+          exit-code: "0"
+
+      - name: Upload ARM template SARIF to GitHub Security
+        if: always() && github.event.repository.private == false
+        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        with:
+          sarif_file: trivy-arm.sarif
+          category: trivy-arm
 
       - name: Check PR what-if credentials
         id: check_creds
@@ -51,6 +84,9 @@ jobs:
     needs: validate
     if: github.event_name == 'pull_request' && vars.AZURE_RESOURCE_GROUP != '' && needs.validate.outputs.has_whatif_creds == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -135,6 +171,9 @@ jobs:
     needs: validate
     if: github.event_name != 'pull_request' && vars.AZURE_RESOURCE_GROUP != ''
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 

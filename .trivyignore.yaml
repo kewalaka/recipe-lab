@@ -1,0 +1,15 @@
+vulnerabilities:
+  # Upstream litestream/litestream:0.5.18 binary bundles transitive Go deps with CVEs
+  # not reachable in our Azure Blob Litestream configuration.
+  # litestream v0.5.19 was released 2026-12-02 and is within our 14-day release cooldown.
+  # Re-evaluate and upgrade litestream once v0.5.19 clears the 14-day cooldown.
+  - id: CVE-2026-116587
+    paths:
+      - usr/local/bin/litestream
+    expired_at: 2026-12-20
+    statement: "Upstream litestream 0.5.18 transitive go-jose/v4 JWK DoS; waiting for v0.5.19 14-day cooldown."
+  - id: CVE-2026-78661
+    paths:
+      - usr/local/bin/litestream
+    expired_at: 2026-12-20
+    statement: "Upstream litestream 0.5.18 transitive golang.org/x/net/html DoS; waiting for v0.5.19 14-day cooldown."
