@@ -14,7 +14,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: infra-${{ github.ref }}
+  group: ${{ github.event_name == 'pull_request' && format('infra-{0}', github.ref) || 'deploy-prod' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -25,6 +25,8 @@ permissions:
 jobs:
   infra:
     runs-on: ubuntu-latest
+    env:
+      AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -35,7 +37,7 @@ jobs:
 
       - name: Log in to Azure (OIDC)
         id: azure_login
-        if: vars.AZURE_RESOURCE_GROUP != ''
+        if: vars.AZURE_RESOURCE_GROUP != '' && env.AZURE_CLIENT_ID != ''
         continue-on-error: ${{ github.event_name == 'pull_request' }}
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
@@ -43,15 +45,15 @@ jobs:
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Resolve existing container image and RBAC permissions
+      - name: Resolve existing container state and RBAC permissions
         id: preflight
         if: steps.azure_login.outcome == 'success'
         env:
           ACA_APP_NAME: ${{ vars.ACA_APP_NAME || 'ca-recipelab' }}
-          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
           AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
           AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
         run: |
+          set +x
           EXISTING_IMAGE=$(az containerapp show \
             --resource-group "$AZURE_RESOURCE_GROUP" \
             --name "$ACA_APP_NAME" \
@@ -59,6 +61,15 @@ jobs:
             -o tsv 2>/dev/null || true)
           if [[ -n "$EXISTING_IMAGE" ]]; then
             echo "CONTAINER_IMAGE=${EXISTING_IMAGE}" >> "$GITHUB_ENV"
+          fi
+
+          EXISTING_RUNTIME_ENV=$(az containerapp show \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --name "$ACA_APP_NAME" \
+            --query "properties.template.containers[0].env[?name=='ORIGIN_VERIFY_SECRET' || name=='SESSION_SECRET' || name=='GOOGLE_CLIENT_ID' || name=='GOOGLE_CLIENT_SECRET' || name=='AGENT_API_TOKEN' || name=='ALLOWED_EMAILS' || name=='AGENT_USER_EMAIL']" \
+            -o json 2>/dev/null | python3 -c 'import json,sys; data=json.load(sys.stdin); print(json.dumps(data, separators=(",",":")))' 2>/dev/null || true)
+          if [[ -n "$EXISTING_RUNTIME_ENV" && "$EXISTING_RUNTIME_ENV" != "[]" ]]; then
+            echo "RUNTIME_ENV_JSON=${EXISTING_RUNTIME_ENV}" >> "$GITHUB_ENV"
           fi
 
           RG_SCOPE="/subscriptions/${AZURE_SUBSCRIPTION_ID}/resourceGroups/${AZURE_RESOURCE_GROUP}"
@@ -86,26 +97,8 @@ jobs:
       - name: Deploy Azure Deployment Stack
         if: github.event_name != 'pull_request' && steps.azure_login.outcome == 'success'
         env:
-          ACA_APP_NAME: ${{ vars.ACA_APP_NAME || 'ca-recipelab' }}
           AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
         run: |
-          set +x
-          RUNTIME_ENV_ARGS=()
-          while IFS=$'\t' read -r name sref val; do
-            [[ -z "$name" ]] && continue
-            if [[ -n "$sref" && "$sref" != "-" && "$sref" != "None" ]]; then
-              RUNTIME_ENV_ARGS+=("${name}=secretref:${sref}")
-            elif [[ -n "$val" && "$val" != "-" && "$val" != "None" ]]; then
-              RUNTIME_ENV_ARGS+=("${name}=${val}")
-            fi
-          done < <(
-            az containerapp show \
-              --resource-group "$AZURE_RESOURCE_GROUP" \
-              --name "$ACA_APP_NAME" \
-              --query "properties.template.containers[0].env[?name=='ORIGIN_VERIFY_SECRET' || name=='SESSION_SECRET' || name=='GOOGLE_CLIENT_ID' || name=='GOOGLE_CLIENT_SECRET' || name=='AGENT_API_TOKEN' || name=='ALLOWED_EMAILS' || name=='AGENT_USER_EMAIL'].[name, secretRef || '-', value || '-']" \
-              -o tsv 2>/dev/null || true
-          )
-
           az stack group create \
             --name stack-recipelab \
             --resource-group "$AZURE_RESOURCE_GROUP" \
@@ -114,12 +107,3 @@ jobs:
             --action-on-unmanage detachAll \
             --deny-settings-mode none \
             --yes
-
-          if (( ${#RUNTIME_ENV_ARGS[@]} > 0 )); then
-            echo "Re-binding ${#RUNTIME_ENV_ARGS[@]} runtime environment variable(s) on ${ACA_APP_NAME}..."
-            az containerapp update \
-              --resource-group "$AZURE_RESOURCE_GROUP" \
-              --name "$ACA_APP_NAME" \
-              --set-env-vars "${RUNTIME_ENV_ARGS[@]}" \
-              -o none
-          fi

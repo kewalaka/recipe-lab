@@ -19,6 +19,9 @@ param modelCapacity int = 10
 @description('Whether to deploy RBAC role assignments for the Managed Identity (requires Role Based Access Control Administrator or Owner on the resource group).')
 param assignRbac bool = true
 
+@description('JSON-encoded array of additional runtime container env entries (such as secretRef bindings and household settings) to preserve on existing deployments.')
+param runtimeEnvJson string = '[]'
+
 var uniqueSuffix = uniqueString(resourceGroup().id)
 var identityName = 'id-${namePrefix}'
 var storageAccountName = toLower(take('st${namePrefix}${uniqueSuffix}', 24))
@@ -40,6 +43,22 @@ var cognitiveServicesOpenAIUserRoleId = subscriptionResourceId(
 var managedIdentityResourceId = resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', identityName)
 var storageAccountResourceId = resourceId('Microsoft.Storage/storageAccounts', storageAccountName)
 var foundryResourceId = resourceId('Microsoft.CognitiveServices/accounts', foundryName)
+
+var baseContainerEnv = [
+  { name: 'APP_ENV', value: 'prod' }
+  { name: 'PORT', value: '8080' }
+  { name: 'PUBLIC_BASE_URL', value: 'https://recipelab.eat' }
+  { name: 'DB_PATH', value: '/data/recipelab.db' }
+  { name: 'AZURE_CLIENT_ID', value: managedIdentity.outputs.clientId }
+  { name: 'AZURE_STORAGE_ACCOUNT', value: storageAccount.outputs.name }
+  { name: 'AZURE_LITESTREAM_CONTAINER', value: litestreamContainerName }
+  { name: 'AZURE_IMAGES_CONTAINER', value: heroImagesContainerName }
+  { name: 'AZURE_OPENAI_ENDPOINT', value: 'https://${foundry.outputs.name}.openai.azure.com/openai/v1/' }
+  { name: 'AZURE_OPENAI_MODEL_FAST', value: 'gpt-5.4-nano' }
+  { name: 'AZURE_OPENAI_MODEL_SMART', value: 'gpt-5.4-mini' }
+]
+var baseContainerEnvNames = map(baseContainerEnv, item => item.name)
+var preservedRuntimeEnv = filter(array(json(runtimeEnvJson)), item => !contains(baseContainerEnvNames, item.name))
 
 module managedIdentity 'br/public:avm/res/managed-identity/user-assigned-identity:0.6.0' = {
   name: 'avm-${identityName}'
@@ -196,19 +215,7 @@ resource containerApp 'Microsoft.App/containerApps@2026-07-01' = {
             cpu: json('0.25')
             memory: '0.5Gi'
           }
-          env: [
-            { name: 'APP_ENV', value: 'prod' }
-            { name: 'PORT', value: '8080' }
-            { name: 'PUBLIC_BASE_URL', value: 'https://recipelab.eat' }
-            { name: 'DB_PATH', value: '/data/recipelab.db' }
-            { name: 'AZURE_CLIENT_ID', value: managedIdentity.outputs.clientId }
-            { name: 'AZURE_STORAGE_ACCOUNT', value: storageAccount.outputs.name }
-            { name: 'AZURE_LITESTREAM_CONTAINER', value: litestreamContainerName }
-            { name: 'AZURE_IMAGES_CONTAINER', value: heroImagesContainerName }
-            { name: 'AZURE_OPENAI_ENDPOINT', value: 'https://${foundry.outputs.name}.openai.azure.com/openai/v1/' }
-            { name: 'AZURE_OPENAI_MODEL_FAST', value: 'gpt-5.4-nano' }
-            { name: 'AZURE_OPENAI_MODEL_SMART', value: 'gpt-5.4-mini' }
-          ]
+          env: concat(baseContainerEnv, preservedRuntimeEnv)
         }
       ]
       scale: {
