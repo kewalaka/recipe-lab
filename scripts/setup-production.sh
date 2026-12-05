@@ -215,7 +215,9 @@ az_docker() {
     -v recipelab-bicep-cache:/root/.bicep \
     ${CONTAINER_IMAGE:+-e "CONTAINER_IMAGE=${CONTAINER_IMAGE}"} \
     ${ASSIGN_RBAC:+-e "ASSIGN_RBAC=${ASSIGN_RBAC}"} \
+    ${OPERATOR_PRINCIPAL_ID:+-e "OPERATOR_PRINCIPAL_ID=${OPERATOR_PRINCIPAL_ID}"} \
     ${RUNTIME_ENV_JSON:+-e "RUNTIME_ENV_JSON=${RUNTIME_ENV_JSON}"} \
+    ${RUNTIME_SECRETS_JSON:+-e "RUNTIME_SECRETS_JSON=${RUNTIME_SECRETS_JSON}"} \
     -v "$PWD:/work" \
     -w /work \
     mcr.microsoft.com/azure-cli:latest \
@@ -226,8 +228,10 @@ az_docker() {
 load_saved() {
   local k v
   for k in AZURE_SUBSCRIPTION_ID AZURE_TENANT_ID AZURE_RESOURCE_GROUP \
-           ACA_APP_NAME ACA_ORIGIN AZURE_MANAGED_IDENTITY_CLIENT_ID \
-           AZURE_STORAGE_ACCOUNT AZURE_OPENAI_ENDPOINT AZURE_OIDC_CLIENT_ID \
+           OPERATOR_PRINCIPAL_ID ACA_APP_NAME ACA_ORIGIN \
+           AZURE_MANAGED_IDENTITY_CLIENT_ID AZURE_STORAGE_ACCOUNT \
+           AZURE_OPENAI_ENDPOINT OTEL_EXPORTER_OTLP_TRACES_ENDPOINT \
+           OTEL_EXPORTER_OTLP_LOGS_ENDPOINT AZURE_OIDC_CLIENT_ID \
            ORIGIN_VERIFY_SECRET SESSION_SECRET GOOGLE_CLIENT_ID \
            GOOGLE_CLIENT_SECRET AGENT_API_TOKEN ALLOWED_EMAILS AGENT_USER_EMAIL; do
     v=$(_existing "$k" || true)
@@ -290,8 +294,18 @@ fi
 if should_run 2; then
   stage "Provision Azure infrastructure via Bicep Deployment Stack"
   say "Deploys infra/main.bicep + infra/main.bicepparam via Azure Deployment Stack (stack-recipelab) in australiaeast:"
-  say "ACA Express (0..1 replicas, Single revision), AVM Storage, AVM AI Foundry (gpt-5.4-nano & mini), and AVM Managed Identity."
-  note "Uses a public placeholder image on first deploy; preserves the running image and runtime env/secretRef bindings if the app already exists."
+  say "ACA Express (0..1 replicas, Single revision), AVM Storage, AVM AI Foundry (gpt-5.4-nano & mini),"
+  say "Azure AI Gateway, AVM Log Analytics + App Insights (native OTLP), and AVM Managed Identity."
+  note "Uses a public placeholder image on first deploy; preserves the running image, secrets, and runtime env/secretRef bindings if the app already exists."
+
+  DEFAULT_OPERATOR_ID=$(az_docker ad signed-in-user show --query id -o tsv 2>/dev/null || true)
+  [[ -n "$DEFAULT_OPERATOR_ID" ]] && note "Detected signed-in Entra user object ID: $DEFAULT_OPERATOR_ID"
+  ask OPERATOR_PRINCIPAL_ID "Operator Entra user object ID (for Foundry, AI Gateway & OTLP RBAC; Enter for detected):"
+  [[ -z "${OPERATOR_PRINCIPAL_ID:-}" ]] && OPERATOR_PRINCIPAL_ID="$DEFAULT_OPERATOR_ID"
+  if [[ -n "${OPERATOR_PRINCIPAL_ID:-}" ]]; then
+    write_env OPERATOR_PRINCIPAL_ID "$OPERATOR_PRINCIPAL_ID"
+    set_var OPERATOR_PRINCIPAL_ID "$OPERATOR_PRINCIPAL_ID"
+  fi
 
   if confirm "Deploy stack-recipelab (infra/main.bicep + infra/main.bicepparam) to $AZURE_RESOURCE_GROUP now?"; then
     APP_NAME_LOOKUP="${ACA_APP_NAME:-ca-recipelab}"
@@ -312,11 +326,20 @@ if should_run 2; then
           --query "properties.template.containers[0].env" \
           -o json | tr -d '\n\r'
       )
+      EXISTING_RUNTIME_SECRETS=$(
+        az_docker containerapp secret list \
+          --resource-group "$AZURE_RESOURCE_GROUP" \
+          --name "$APP_NAME_LOOKUP" \
+          --show-values \
+          --query "[].{name:name, value:value}" \
+          -o json | tr -d '\n\r'
+      )
     elif grep -q "(ResourceNotFound)" "$ERR_FILE"; then
       rm -f "$ERR_FILE"
       note "Container App $APP_NAME_LOOKUP does not exist yet; using first-deploy defaults."
       EXISTING_IMAGE=""
       EXISTING_RUNTIME_ENV="[]"
+      EXISTING_RUNTIME_SECRETS=""
     else
       cat "$ERR_FILE" >&2
       rm -f "$ERR_FILE"
@@ -324,7 +347,9 @@ if should_run 2; then
     fi
 
     CONTAINER_IMAGE="${EXISTING_IMAGE:-}" \
+    OPERATOR_PRINCIPAL_ID="${OPERATOR_PRINCIPAL_ID:-}" \
     RUNTIME_ENV_JSON="${EXISTING_RUNTIME_ENV:-[]}" \
+    RUNTIME_SECRETS_JSON="${EXISTING_RUNTIME_SECRETS:-}" \
       az_docker stack group create \
         --name stack-recipelab \
         --resource-group "$AZURE_RESOURCE_GROUP" \
@@ -335,11 +360,11 @@ if should_run 2; then
         --yes \
         -o none
 
-    IFS=$'\t' read -r ACA_APP_NAME ACA_ORIGIN AZURE_MANAGED_IDENTITY_CLIENT_ID AZURE_STORAGE_ACCOUNT AZURE_OPENAI_ENDPOINT < <(
+    IFS=$'\t' read -r ACA_APP_NAME ACA_ORIGIN AZURE_MANAGED_IDENTITY_CLIENT_ID AZURE_STORAGE_ACCOUNT AZURE_OPENAI_ENDPOINT OTEL_EXPORTER_OTLP_TRACES_ENDPOINT OTEL_EXPORTER_OTLP_LOGS_ENDPOINT < <(
       az_docker stack group show \
         -g "$AZURE_RESOURCE_GROUP" \
         -n stack-recipelab \
-        --query "[[outputs.acaAppName.value, outputs.acaOrigin.value, outputs.managedIdentityClientId.value, outputs.storageAccountName.value, outputs.foundryEndpoint.value]]" \
+        --query "[[outputs.acaAppName.value, outputs.acaOrigin.value, outputs.managedIdentityClientId.value, outputs.storageAccountName.value, outputs.aiGatewayEndpoint.value, outputs.otlpTracesEndpoint.value, outputs.otlpLogsEndpoint.value]]" \
         -o tsv
     )
 
@@ -348,6 +373,8 @@ if should_run 2; then
     write_env AZURE_MANAGED_IDENTITY_CLIENT_ID "$AZURE_MANAGED_IDENTITY_CLIENT_ID"
     write_env AZURE_STORAGE_ACCOUNT "$AZURE_STORAGE_ACCOUNT"
     write_env AZURE_OPENAI_ENDPOINT "$AZURE_OPENAI_ENDPOINT"
+    write_env OTEL_EXPORTER_OTLP_TRACES_ENDPOINT "$OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"
+    write_env OTEL_EXPORTER_OTLP_LOGS_ENDPOINT "$OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"
     set_var ACA_APP_NAME "$ACA_APP_NAME"
   else
     SKIPPED+=("Bicep Deployment Stack (stack-recipelab) for infra/main.bicep")
@@ -384,10 +411,15 @@ if should_run 3; then
     fi
 
     RG_SCOPE="/subscriptions/${AZURE_SUBSCRIPTION_ID}/resourceGroups/${AZURE_RESOURCE_GROUP}"
-    # Constrain Role Based Access Control Administrator to only Storage Blob Data Contributor
-    # (ba92f5b4-2d11-453d-a403-e96b0029c9fe) and Cognitive Services OpenAI User
-    # (5e0bd9bd-7b93-4f28-af87-19fc36ad61bd) assigned to ServicePrincipal principals.
-    RBAC_CONDITION="((!(ActionMatches{'Microsoft.Authorization/roleAssignments/write'})) OR (@Request[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {ba92f5b4-2d11-453d-a403-e96b0029c9fe, 5e0bd9bd-7b93-4f28-af87-19fc36ad61bd} AND @Request[Microsoft.Authorization/roleAssignments:PrincipalType] ForAnyOfAnyValues:StringEqualsIgnoreCase {'ServicePrincipal'})) AND ((!(ActionMatches{'Microsoft.Authorization/roleAssignments/delete'})) OR (@Resource[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {ba92f5b4-2d11-453d-a403-e96b0029c9fe, 5e0bd9bd-7b93-4f28-af87-19fc36ad61bd} AND @Resource[Microsoft.Authorization/roleAssignments:PrincipalType] ForAnyOfAnyValues:StringEqualsIgnoreCase {'ServicePrincipal'}))"
+    # Constrain Role Based Access Control Administrator to only:
+    # - Storage Blob Data Contributor (ba92f5b4-2d11-453d-a403-e96b0029c9fe)
+    # - Cognitive Services OpenAI User (5e0bd9bd-7b93-4f28-af87-19fc36ad61bd)
+    # - Monitoring Metrics Publisher (3913510d-42f4-4e42-8a64-420c390055eb)
+    # - AI Gateway User (caad7a21-134e-43f4-a550-c5ffc17e051c)
+    # assigned to ServicePrincipal or User principals.
+    ALLOWED_ROLE_GUIDS="{ba92f5b4-2d11-453d-a403-e96b0029c9fe, 5e0bd9bd-7b93-4f28-af87-19fc36ad61bd, 3913510d-42f4-4e42-8a64-420c390055eb, caad7a21-134e-43f4-a550-c5ffc17e051c}"
+    ALLOWED_PRINCIPAL_TYPES="{'ServicePrincipal', 'User'}"
+    RBAC_CONDITION="((!(ActionMatches{'Microsoft.Authorization/roleAssignments/write'})) OR (@Request[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals ${ALLOWED_ROLE_GUIDS} AND @Request[Microsoft.Authorization/roleAssignments:PrincipalType] ForAnyOfAnyValues:StringEqualsIgnoreCase ${ALLOWED_PRINCIPAL_TYPES})) AND ((!(ActionMatches{'Microsoft.Authorization/roleAssignments/delete'})) OR (@Resource[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals ${ALLOWED_ROLE_GUIDS} AND @Resource[Microsoft.Authorization/roleAssignments:PrincipalType] ForAnyOfAnyValues:StringEqualsIgnoreCase ${ALLOWED_PRINCIPAL_TYPES}))"
 
     az_docker role assignment create \
       --assignee-object-id "$SP_OBJECT_ID" \
@@ -395,6 +427,16 @@ if should_run 3; then
       --role "Contributor" \
       --scope "$RG_SCOPE" \
       -o none
+
+    EXISTING_RBAC_ADMIN_ID=$(az_docker role assignment list \
+      --assignee "$SP_OBJECT_ID" \
+      --role "Role Based Access Control Administrator" \
+      --scope "$RG_SCOPE" \
+      --query '[0].id' \
+      -o tsv)
+    if [[ -n "$EXISTING_RBAC_ADMIN_ID" ]]; then
+      az_docker role assignment delete --ids "$EXISTING_RBAC_ADMIN_ID" -o none
+    fi
 
     az_docker role assignment create \
       --assignee-object-id "$SP_OBJECT_ID" \

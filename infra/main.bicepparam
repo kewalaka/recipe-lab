@@ -6,4 +6,6 @@ param containerImage = readEnvironmentVariable('CONTAINER_IMAGE', 'mcr.microsoft
 param fastModelVersion = ''
 param smartModelVersion = ''
 param modelCapacity = 10
+param operatorPrincipalId = readEnvironmentVariable('OPERATOR_PRINCIPAL_ID', '')
 param runtimeEnvJson = readEnvironmentVariable('RUNTIME_ENV_JSON', '[]')
+param runtimeSecretsJson = readEnvironmentVariable('RUNTIME_SECRETS_JSON', '')
