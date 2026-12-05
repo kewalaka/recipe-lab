@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/kewalaka/recipe-lab/internal/store"
 )
@@ -66,6 +67,20 @@ type Response struct {
 	Reason             string                   `json:"reason,omitempty"`
 	CanTryWayback      bool                     `json:"can_try_wayback,omitempty"`
 	AttachedSource     *store.RecipeSourceInput `json:"attached_source,omitempty"`
+
+	// Trace/eval metadata populated during Import (excluded from /api/import wire JSON via MarshalJSON).
+	FinalURL     string `json:"-"`
+	CanonicalURL string `json:"-"`
+	ViaWayback   bool   `json:"-"`
+	WaybackURL   string `json:"-"`
+	HTTPStatus   int    `json:"-"`
+	HasJSONLD    bool   `json:"-"`
+	InputText    string `json:"-"`
+	Model        string `json:"-"`
+	InputTokens  int64  `json:"-"`
+	OutputTokens int64  `json:"-"`
+	FinishReason string `json:"-"`
+	LatencyMs    int64  `json:"-"`
 }
 
 // MarshalJSON serializes only the fields belonging to the active Status variant
@@ -223,6 +238,9 @@ func (imp *Importer) Import(ctx context.Context, req Request) (Response, error) 
 		finalURL          string
 		canonicalURL      string
 		waybackURL        string
+		viaWayback        bool
+		httpStatus        int
+		hasJSONLD         bool
 	)
 
 	if rawURL != "" {
@@ -245,6 +263,8 @@ func (imp *Importer) Import(ctx context.Context, req Request) (Response, error) 
 				return Response{
 					Status:         "duplicate",
 					ExistingRecipe: dup,
+					FinalURL:       rawURL,
+					CanonicalURL:   reqCanonical,
 				}, nil
 			}
 		}
@@ -260,6 +280,8 @@ func (imp *Importer) Import(ctx context.Context, req Request) (Response, error) 
 					URL:           rawURL,
 					Reason:        "No archived snapshot was found on the Wayback Machine for this URL.",
 					CanTryWayback: false,
+					FinalURL:      rawURL,
+					CanonicalURL:  reqCanonical,
 				}, nil
 			}
 			fetched, err := FetchPage(ctx, imp.httpClient, snapURL)
@@ -267,20 +289,32 @@ func (imp *Importer) Import(ctx context.Context, req Request) (Response, error) 
 				if errors.Is(err, ErrBlockedAddress) || errors.Is(err, ErrInvalidURL) || errors.Is(err, ErrBodyTooLarge) {
 					return Response{}, err
 				}
+				var statusErr *HTTPStatusError
+				if errors.As(err, &statusErr) {
+					httpStatus = statusErr.StatusCode
+				}
 				return Response{
 					Status:        "dead",
 					URL:           rawURL,
 					Reason:        "Found a Wayback Machine snapshot, but fetching the archived page failed.",
 					CanTryWayback: false,
+					FinalURL:      rawURL,
+					CanonicalURL:  reqCanonical,
+					ViaWayback:    true,
+					WaybackURL:    snapURL,
+					HTTPStatus:    httpStatus,
 				}, nil
 			}
 			finalURL = rawURL
 			canonicalURL = reqCanonical
 			waybackURL = snapURL
+			viaWayback = true
+			httpStatus = fetched.StatusCode
 			parsed, err := ParseHTML(bytes.NewReader(fetched.Body), fetched.FinalURL)
 			if err != nil {
 				return Response{}, fmt.Errorf("%w: failed to parse Wayback HTML: %v", ErrFetchFailed, err)
 			}
+			hasJSONLD = strings.TrimSpace(parsed.JSONLD) != ""
 			candidateImageURL = parsed.CandidateImageURL
 			extInput = ExtractionInput{
 				SourceURL:    rawURL,
@@ -296,25 +330,35 @@ func (imp *Importer) Import(ctx context.Context, req Request) (Response, error) 
 					return Response{}, err
 				}
 				var statusErr *HTTPStatusError
-				if errors.As(err, &statusErr) && isBlockedHTTPStatus(statusErr.StatusCode) {
-					attached := buildSingleURLSource(rawURL, reqCanonical, "")
-					return Response{
-						Status:         "blocked",
-						URL:            rawURL,
-						Reason:         blockedReasonForStatus(statusErr.StatusCode),
-						AttachedSource: &attached,
-					}, nil
+				if errors.As(err, &statusErr) {
+					httpStatus = statusErr.StatusCode
+					if isBlockedHTTPStatus(statusErr.StatusCode) {
+						attached := buildSingleURLSource(rawURL, reqCanonical, "")
+						return Response{
+							Status:         "blocked",
+							URL:            rawURL,
+							Reason:         blockedReasonForStatus(statusErr.StatusCode),
+							AttachedSource: &attached,
+							FinalURL:       rawURL,
+							CanonicalURL:   reqCanonical,
+							HTTPStatus:     httpStatus,
+						}, nil
+					}
 				}
 				return Response{
 					Status:        "dead",
 					URL:           rawURL,
 					Reason:        deadReasonForError(err),
 					CanTryWayback: true,
+					FinalURL:      rawURL,
+					CanonicalURL:  reqCanonical,
+					HTTPStatus:    httpStatus,
 				}, nil
 			}
 
 			finalURL = fetched.FinalURL
 			canonicalURL = fetched.CanonicalURL
+			httpStatus = fetched.StatusCode
 
 			// If the URL redirected to a different canonical URL, check Stage 1 duplicates before AI extraction.
 			if !req.IgnoreDuplicate && !req.RetrySmarter && imp.duplicates != nil && canonicalURL != "" && canonicalURL != reqCanonical {
@@ -326,6 +370,9 @@ func (imp *Importer) Import(ctx context.Context, req Request) (Response, error) 
 					return Response{
 						Status:         "duplicate",
 						ExistingRecipe: dup,
+						FinalURL:       finalURL,
+						CanonicalURL:   canonicalURL,
+						HTTPStatus:     httpStatus,
 					}, nil
 				}
 			}
@@ -334,6 +381,7 @@ func (imp *Importer) Import(ctx context.Context, req Request) (Response, error) 
 			if err != nil {
 				return Response{}, fmt.Errorf("%w: failed to parse HTML: %v", ErrFetchFailed, err)
 			}
+			hasJSONLD = strings.TrimSpace(parsed.JSONLD) != ""
 
 			// Detect HTTP 200 JS/WAF bot-challenge pages.
 			if parsed.JSONLD == "" && isBlockedChallengePage(parsed.Title, parsed.ReadableText, string(fetched.Body)) {
@@ -343,6 +391,10 @@ func (imp *Importer) Import(ctx context.Context, req Request) (Response, error) 
 					URL:            rawURL,
 					Reason:         "This site presented a JavaScript or bot-protection challenge that blocked automated reading.",
 					AttachedSource: &attached,
+					FinalURL:       finalURL,
+					CanonicalURL:   canonicalURL,
+					HTTPStatus:     httpStatus,
+					HasJSONLD:      hasJSONLD,
 				}, nil
 			}
 
@@ -353,6 +405,10 @@ func (imp *Importer) Import(ctx context.Context, req Request) (Response, error) 
 					URL:           rawURL,
 					Reason:        softDeadReason,
 					CanTryWayback: true,
+					FinalURL:      finalURL,
+					CanonicalURL:  canonicalURL,
+					HTTPStatus:    httpStatus,
+					HasJSONLD:     hasJSONLD,
 				}, nil
 			}
 
@@ -372,31 +428,80 @@ func (imp *Importer) Import(ctx context.Context, req Request) (Response, error) 
 		rawSource = rawText
 	}
 
+	frozenInputText := BuildExtractionInputText(extInput)
+
 	var (
 		extracted      ExtractionResult
 		retriedSmarter bool
 		err            error
+		totalInTokens  int64
+		totalOutTokens int64
+		totalLatencyMs int64
+		usedModel      string
+		finishReason   string
 	)
+
+	runExtractPass := func(targetModel string) (ExtractionResult, error) {
+		callStart := time.Now()
+		res, callErr := imp.extractor.ExtractWithModel(ctx, targetModel, extInput)
+		elapsedMs := time.Since(callStart).Milliseconds()
+
+		var nrErr *NotRecipeError
+		if errors.As(callErr, &nrErr) {
+			if res.Model == "" && nrErr.Model != "" {
+				res.Model = nrErr.Model
+			}
+			if res.InputTokens == 0 && nrErr.InputTokens > 0 {
+				res.InputTokens = nrErr.InputTokens
+			}
+			if res.OutputTokens == 0 && nrErr.OutputTokens > 0 {
+				res.OutputTokens = nrErr.OutputTokens
+			}
+			if res.FinishReason == "" && nrErr.FinishReason != "" {
+				res.FinishReason = nrErr.FinishReason
+			}
+			if res.LatencyMs == 0 && nrErr.LatencyMs > 0 {
+				res.LatencyMs = nrErr.LatencyMs
+			}
+			if res.InputText == "" && nrErr.InputText != "" {
+				res.InputText = nrErr.InputText
+			}
+		}
+
+		if strings.TrimSpace(res.Model) != "" {
+			usedModel = strings.TrimSpace(res.Model)
+		} else {
+			usedModel = targetModel
+		}
+		totalInTokens += res.InputTokens
+		totalOutTokens += res.OutputTokens
+		if res.LatencyMs > 0 {
+			totalLatencyMs += res.LatencyMs
+		} else {
+			totalLatencyMs += elapsedMs
+		}
+		if strings.TrimSpace(res.FinishReason) != "" {
+			finishReason = strings.TrimSpace(res.FinishReason)
+		}
+		if strings.TrimSpace(res.InputText) != "" {
+			frozenInputText = res.InputText
+		}
+		if callErr == nil {
+			callErr = res.Validate()
+		}
+		return res, callErr
+	}
 
 	if req.RetrySmarter {
 		retriedSmarter = true
-		extracted, err = imp.extractor.ExtractWithModel(ctx, imp.smartModel, extInput)
-		if err == nil {
-			err = extracted.Validate()
-		}
+		extracted, err = runExtractPass(imp.smartModel)
 	} else {
-		extracted, err = imp.extractor.ExtractWithModel(ctx, imp.fastModel, extInput)
-		if err == nil {
-			err = extracted.Validate()
-		}
+		extracted, err = runExtractPass(imp.fastModel)
 		var notRecipeErr *NotRecipeError
 		if err != nil && !errors.As(err, &notRecipeErr) {
 			// Automatic retry once with gpt-5.4-mini on schema failure, error, or empty ingredients/steps.
 			retriedSmarter = true
-			extracted, err = imp.extractor.ExtractWithModel(ctx, imp.smartModel, extInput)
-			if err == nil {
-				err = extracted.Validate()
-			}
+			extracted, err = runExtractPass(imp.smartModel)
 		}
 	}
 
@@ -415,9 +520,34 @@ func (imp *Importer) Import(ctx context.Context, req Request) (Response, error) 
 				URL:            rawURL,
 				Reason:         notRecipeReason(err, extInput.PageTitle),
 				AttachedSource: attached,
+				FinalURL:       finalURL,
+				CanonicalURL:   canonicalURL,
+				ViaWayback:     viaWayback,
+				WaybackURL:     waybackURL,
+				HTTPStatus:     httpStatus,
+				HasJSONLD:      hasJSONLD,
+				InputText:      frozenInputText,
+				Model:          usedModel,
+				InputTokens:    totalInTokens,
+				OutputTokens:   totalOutTokens,
+				FinishReason:   finishReason,
+				LatencyMs:      totalLatencyMs,
 			}, nil
 		}
-		return Response{}, err
+		return Response{
+			FinalURL:     finalURL,
+			CanonicalURL: canonicalURL,
+			ViaWayback:   viaWayback,
+			WaybackURL:   waybackURL,
+			HTTPStatus:   httpStatus,
+			HasJSONLD:    hasJSONLD,
+			InputText:    frozenInputText,
+			Model:        usedModel,
+			InputTokens:  totalInTokens,
+			OutputTokens: totalOutTokens,
+			FinishReason: finishReason,
+			LatencyMs:    totalLatencyMs,
+		}, err
 	}
 
 	if extracted.Servings <= 0 {
@@ -465,6 +595,18 @@ func (imp *Importer) Import(ctx context.Context, req Request) (Response, error) 
 		RawSource:          rawSource,
 		RetriedSmarterPass: retriedSmarter,
 		PossibleDuplicate:  possibleDuplicate,
+		FinalURL:           finalURL,
+		CanonicalURL:       canonicalURL,
+		ViaWayback:         viaWayback,
+		WaybackURL:         waybackURL,
+		HTTPStatus:         httpStatus,
+		HasJSONLD:          hasJSONLD,
+		InputText:          frozenInputText,
+		Model:              usedModel,
+		InputTokens:        totalInTokens,
+		OutputTokens:       totalOutTokens,
+		FinishReason:       finishReason,
+		LatencyMs:          totalLatencyMs,
 	}, nil
 }
 
@@ -781,10 +923,27 @@ func NewDevExtractor() *DevExtractor {
 	return &DevExtractor{}
 }
 
+// ExtractRecipe deterministically extracts a recipe using the default fast model name.
+func (d *DevExtractor) ExtractRecipe(ctx context.Context, input ExtractionInput) (ExtractionResult, error) {
+	return d.ExtractWithModel(ctx, DefaultFastModel, input)
+}
+
 // ExtractWithModel deterministically extracts a recipe from JSON-LD or pasted/readable text.
-func (d *DevExtractor) ExtractWithModel(_ context.Context, _ string, input ExtractionInput) (ExtractionResult, error) {
-	if strings.TrimSpace(input.JSONLD) != "" {
+func (d *DevExtractor) ExtractWithModel(_ context.Context, model string, input ExtractionInput) (ExtractionResult, error) {
+	start := time.Now()
+	if strings.TrimSpace(model) == "" {
+		model = "dev-deterministic"
+	}
+	frozenInput := BuildExtractionInputText(input)
+	hasJSONLD := strings.TrimSpace(input.JSONLD) != ""
+
+	if hasJSONLD {
 		if res, err := extractFromJSONLD(input.JSONLD, input.SourceURL); err == nil {
+			res.Model = model
+			res.FinishReason = "stop"
+			res.LatencyMs = time.Since(start).Milliseconds()
+			res.HasJSONLD = true
+			res.InputText = frozenInput
 			return res, nil
 		}
 	}
@@ -793,9 +952,21 @@ func (d *DevExtractor) ExtractWithModel(_ context.Context, _ string, input Extra
 		text = strings.TrimSpace(input.ReadableText)
 	}
 	if text == "" {
-		return ExtractionResult{}, ErrNoRecipeFound
+		return ExtractionResult{
+			Model:        model,
+			FinishReason: "stop",
+			LatencyMs:    time.Since(start).Milliseconds(),
+			HasJSONLD:    hasJSONLD,
+			InputText:    frozenInput,
+		}, ErrNoRecipeFound
 	}
-	return extractFromPlainText(text, input.PageTitle, input.SourceURL)
+	res, err := extractFromPlainText(text, input.PageTitle, input.SourceURL)
+	res.Model = model
+	res.FinishReason = "stop"
+	res.LatencyMs = time.Since(start).Milliseconds()
+	res.HasJSONLD = hasJSONLD
+	res.InputText = frozenInput
+	return res, err
 }
 
 func extractFromJSONLD(rawJSONLD, sourceURL string) (ExtractionResult, error) {

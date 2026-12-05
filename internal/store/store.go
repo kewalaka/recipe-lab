@@ -80,7 +80,7 @@ func (s *Store) initSchema(ctx context.Context) error {
 	}
 
 	if version == currentSchemaVersion {
-		return nil
+		return s.ensureHouseholdMemberIDColumn(ctx)
 	}
 	if version > currentSchemaVersion {
 		return fmt.Errorf("database schema version %d is newer than supported version %d", version, currentSchemaVersion)
@@ -110,6 +110,40 @@ func (s *Store) initSchema(ctx context.Context) error {
 
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit schema init tx: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) ensureHouseholdMemberIDColumn(ctx context.Context) error {
+	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(household_members)`)
+	if err != nil {
+		return fmt.Errorf("inspect household_members columns: %w", err)
+	}
+	hasID := false
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notNull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notNull, &dflt, &pk); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan household_members column info: %w", err)
+		}
+		if name == "id" {
+			hasID = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("iterate household_members column info: %w", err)
+	}
+	_ = rows.Close()
+
+	if !hasID {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE household_members ADD COLUMN id TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("add id column to household_members: %w", err)
+		}
 	}
 	return nil
 }

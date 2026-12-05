@@ -25,6 +25,11 @@ import (
 	"github.com/kewalaka/recipe-lab/internal/media"
 	"github.com/kewalaka/recipe-lab/internal/server"
 	"github.com/kewalaka/recipe-lab/internal/store"
+	"github.com/kewalaka/recipe-lab/internal/telemetry"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
 func newTestStore(t *testing.T, allowedEmails ...string) *store.Store {
@@ -1741,5 +1746,99 @@ func TestQuickImportPart2AllOutcomesAndHeroPhotoOnSave(t *testing.T) {
 		}
 	}
 }
+
+type contextCapturingExtractor struct {
+	lastEndUserID atomic.Value
+	lastOperation atomic.Value
+}
+
+func (c *contextCapturingExtractor) ExtractWithModel(ctx context.Context, model string, input importer.ExtractionInput) (importer.ExtractionResult, error) {
+	c.lastEndUserID.Store(telemetry.EndUserIDFromContext(ctx))
+	c.lastOperation.Store(telemetry.OperationFromContext(ctx, ""))
+	return (&importer.DevExtractor{}).ExtractWithModel(ctx, model, input)
+}
+
+func (c *contextCapturingExtractor) EditExperimentWithModel(ctx context.Context, model string, input importer.ExperimentEditInput) (importer.ExperimentEditResult, error) {
+	c.lastEndUserID.Store(telemetry.EndUserIDFromContext(ctx))
+	c.lastOperation.Store(telemetry.OperationFromContext(ctx, ""))
+	return (&importer.DevExtractor{}).EditExperimentWithModel(ctx, model, input)
+}
+
+func (c *contextCapturingExtractor) EditExperiment(ctx context.Context, input importer.ExperimentEditInput) (importer.ExperimentEditResult, error) {
+	return c.EditExperimentWithModel(ctx, importer.DefaultSmartModel, input)
+}
+
+func TestServerOTelSpanAndOpaqueEndUserID(t *testing.T) {
+	spanExp := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(spanExp))
+	prevTP := otel.GetTracerProvider()
+	otel.SetTracerProvider(tp)
+	t.Cleanup(func() {
+		_ = tp.Shutdown(context.Background())
+		otel.SetTracerProvider(prevTP)
+	})
+
+	s := newTestStore(t, "stu@example.com")
+	member, err := s.GetHouseholdMember(context.Background(), "stu@example.com")
+	if err != nil {
+		t.Fatalf("GetHouseholdMember: %v", err)
+	}
+	expectedOpaqueID := member.OpaqueID()
+	if expectedOpaqueID == "" || strings.Contains(expectedOpaqueID, "@") || strings.Contains(expectedOpaqueID, "stu") {
+		t.Fatalf("expected opaque UUID without email PII, got %q", expectedOpaqueID)
+	}
+
+	capturingExt := &contextCapturingExtractor{}
+	imp := importer.New(importer.ImporterOptions{
+		Extractor:  capturingExt,
+		Duplicates: s,
+	})
+
+	srv, err := server.New(s, server.Config{
+		AppEnv:           "dev",
+		DevUserEmail:     "stu@example.com",
+		Importer:         imp,
+		ExperimentEditor: capturingExt,
+	}, nil)
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/import", bytes.NewBufferString(`{
+		"text": "Cheese Toastie\nIngredients:\n- 2 slices sourdough\n- 80 g cheddar\nMethod:\n1. Toast until melted."
+	}`))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/import failed (%d): %s", rec.Code, rec.Body.String())
+	}
+
+	if gotUser, _ := capturingExt.lastEndUserID.Load().(string); gotUser != expectedOpaqueID {
+		t.Fatalf("downstream ctx enduser.id = %q, want opaque UUID %q", gotUser, expectedOpaqueID)
+	}
+	if gotOp, _ := capturingExt.lastOperation.Load().(string); gotOp != telemetry.OperationImport {
+		t.Fatalf("downstream ctx operation = %q, want %q", gotOp, telemetry.OperationImport)
+	}
+
+	spans := spanExp.GetSpans()
+	if len(spans) == 0 {
+		t.Fatalf("expected HTTP server span to be recorded")
+	}
+	var foundOpaqueID bool
+	for _, sp := range spans {
+		for _, kv := range sp.Attributes {
+			if strings.Contains(kv.Value.Emit(), "stu@example.com") {
+				t.Fatalf("raw email leaked into span %q attribute %s=%s", sp.Name, kv.Key, kv.Value.Emit())
+			}
+			if kv.Key == attribute.Key("enduser.id") && kv.Value.AsString() == expectedOpaqueID {
+				foundOpaqueID = true
+			}
+		}
+	}
+	if !foundOpaqueID {
+		t.Fatalf("expected HTTP span to carry enduser.id=%q, got spans=%+v", expectedOpaqueID, spans)
+	}
+}
+
 
 

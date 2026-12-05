@@ -8,11 +8,16 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/kewalaka/recipe-lab/internal/store"
+	"github.com/kewalaka/recipe-lab/internal/telemetry"
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/packages/param"
 	"github.com/openai/openai-go/v3/shared"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // ErrExperimentEditFailed indicates that the AI editor could not produce a valid modified recipe version.
@@ -234,6 +239,42 @@ func (f *FoundryExtractor) EditExperimentWithModel(ctx context.Context, model st
 	}
 
 	userPrompt := fmt.Sprintf("Base Recipe Version:\n%s\n\nExperiment Notes / Tweaks:\n%s", string(baseJSON), truncateUTF8(input.WhatChanged, 16000))
+	start := time.Now()
+
+	tracer := otel.GetTracerProvider().Tracer(telemetry.DefaultServiceName)
+	spanCtx, span := tracer.Start(
+		ctx,
+		"chat "+model,
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(
+			telemetry.AttrGenAISystem.String("azure.ai.openai"),
+			telemetry.AttrGenAIOperationName.String("chat"),
+			telemetry.AttrGenAIRequestModel.String(model),
+		),
+	)
+	defer span.End()
+
+	if endUserID := telemetry.EndUserIDFromContext(spanCtx); endUserID != "" {
+		telemetry.SetEndUserIDOnSpan(span, endUserID)
+	}
+
+	var (
+		respModel    = model
+		inputTokens  int64
+		outputTokens int64
+		finishReason string
+		metricStatus = telemetry.StatusOK
+	)
+	defer func() {
+		telemetry.RecordGenAIMetrics(spanCtx, otel.GetMeterProvider().Meter(telemetry.DefaultServiceName), telemetry.GenAIMetricRecord{
+			Model:           respModel,
+			Operation:       telemetry.OperationFromContext(spanCtx, telemetry.OperationExperiment),
+			Status:          metricStatus,
+			InputTokens:     inputTokens,
+			OutputTokens:    outputTokens,
+			DurationSeconds: time.Since(start).Seconds(),
+		})
+	}()
 
 	params := openai.ChatCompletionNewParams{
 		Model:           shared.ChatModel(model),
@@ -254,21 +295,54 @@ func (f *FoundryExtractor) EditExperimentWithModel(ctx context.Context, model st
 		},
 	}
 
-	completion, err := f.client.Chat.Completions.New(ctx, params)
+	completion, err := f.client.Chat.Completions.New(spanCtx, params)
 	if err != nil {
+		metricStatus = telemetry.StatusError
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
 		return ExperimentEditResult{}, fmt.Errorf("foundry experiment edit (%s): %w", model, err)
 	}
+
+	if trimmedModel := strings.TrimSpace(completion.Model); trimmedModel != "" {
+		respModel = trimmedModel
+	}
+	inputTokens = completion.Usage.PromptTokens
+	outputTokens = completion.Usage.CompletionTokens
+	if len(completion.Choices) > 0 {
+		finishReason = strings.TrimSpace(string(completion.Choices[0].FinishReason))
+	}
+	span.SetAttributes(
+		telemetry.AttrGenAIResponseModel.String(respModel),
+		telemetry.AttrGenAIUsageInputTokens.Int64(inputTokens),
+		telemetry.AttrGenAIUsageOutputTokens.Int64(outputTokens),
+	)
+	if finishReason != "" {
+		span.SetAttributes(telemetry.AttrGenAIResponseFinishReasons.StringSlice([]string{finishReason}))
+	}
+
 	if len(completion.Choices) == 0 {
-		return ExperimentEditResult{}, fmt.Errorf("foundry experiment edit (%s): empty choices", model)
+		metricStatus = telemetry.StatusError
+		err := fmt.Errorf("foundry experiment edit (%s): empty choices", model)
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return ExperimentEditResult{}, err
 	}
 	rawJSON := strings.TrimSpace(completion.Choices[0].Message.Content)
 	if rawJSON == "" {
-		return ExperimentEditResult{}, fmt.Errorf("foundry experiment edit (%s): empty content", model)
+		metricStatus = telemetry.StatusError
+		err := fmt.Errorf("foundry experiment edit (%s): empty content", model)
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return ExperimentEditResult{}, err
 	}
 
 	var parsed foundryExperimentOutput
 	if err := json.Unmarshal([]byte(rawJSON), &parsed); err != nil {
-		return ExperimentEditResult{}, fmt.Errorf("foundry experiment edit (%s): invalid JSON: %w", model, err)
+		metricStatus = telemetry.StatusError
+		wrappedErr := fmt.Errorf("foundry experiment edit (%s): invalid JSON: %w", model, err)
+		span.RecordError(wrappedErr)
+		span.SetStatus(codes.Error, wrappedErr.Error())
+		return ExperimentEditResult{}, wrappedErr
 	}
 
 	ingredients := make([]store.Ingredient, 0, len(parsed.Ingredients))
@@ -312,6 +386,9 @@ func (f *FoundryExtractor) EditExperimentWithModel(ctx context.Context, model st
 	}
 	res = normalizeExperimentResult(res, input)
 	if err := res.Validate(input.BaseVersion); err != nil {
+		metricStatus = telemetry.StatusError
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
 		return ExperimentEditResult{}, err
 	}
 	return res, nil

@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS instance_config (
 );
 
 CREATE TABLE IF NOT EXISTS household_members (
+  id TEXT NOT NULL DEFAULT '',
   email TEXT PRIMARY KEY,
   display_name TEXT NOT NULL,
   wake_lock_default INTEGER NOT NULL DEFAULT 1,

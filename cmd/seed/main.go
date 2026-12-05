@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -22,11 +23,13 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/kewalaka/recipe-lab/internal/importer"
 	"github.com/kewalaka/recipe-lab/internal/media"
 	"github.com/kewalaka/recipe-lab/internal/store"
+	"github.com/kewalaka/recipe-lab/internal/telemetry"
 )
 
 const (
@@ -135,12 +138,34 @@ type PreparedSeedFile struct {
 	DuplicateURLs      []DuplicateURLEntry `json:"duplicate_urls"`
 }
 
+// PrepareTraceRecord represents one JSONL eval trace entry written when --trace-jsonl is set on seed prepare.
+type PrepareTraceRecord struct {
+	URL           string      `json:"url"`
+	CanonicalURL  string      `json:"canonical_url"`
+	FinalURL      string      `json:"final_url"`
+	BookmarkTitle string      `json:"bookmark_title"`
+	ViaWayback    bool        `json:"via_wayback"`
+	WaybackURL    string      `json:"wayback_url,omitempty"`
+	HTTPStatus    int         `json:"http_status"`
+	HasJSONLD     bool        `json:"has_json_ld"`
+	InputText     string      `json:"input_text"`
+	Model         string      `json:"model"`
+	InputTokens   int64       `json:"input_tokens"`
+	OutputTokens  int64       `json:"output_tokens"`
+	LatencyMs     int64       `json:"latency_ms"`
+	FinishReason  string      `json:"finish_reason"`
+	Outcome       string      `json:"outcome"`
+	Recipe        *SeedRecipe `json:"recipe,omitempty"`
+	ErrorReason   string      `json:"error_reason,omitempty"`
+}
+
 // PrepareConfig configures the prepare subcommand.
 type PrepareConfig struct {
 	InputCSV       string
 	OutputJSON     string
 	StateJSON      string
 	ReportPath     string
+	TraceJSONL     string
 	Limit          int
 	Concurrency    int
 	Force          bool
@@ -175,9 +200,25 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
-	if err := runCLI(ctx, os.Args[1:], os.Stdout, logger); err != nil {
-		logger.Error("seed command failed", "error", err)
+	baseHandler := slog.NewTextHandler(os.Stderr, nil)
+	otelProvider, err := telemetry.SetupFromEnv(ctx, "recipelab-seed")
+	if err != nil {
+		slog.New(baseHandler).Error("failed to initialize opentelemetry", "error", err)
+		os.Exit(1)
+	}
+	logger := slog.New(otelProvider.WrapSlogHandler(baseHandler))
+	slog.SetDefault(logger)
+
+	runErr := runCLI(ctx, os.Args[1:], os.Stdout, logger)
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	if shutdownErr := otelProvider.Shutdown(shutdownCtx); shutdownErr != nil {
+		logger.Error("opentelemetry shutdown failed", "error", shutdownErr)
+	}
+	cancel()
+
+	if runErr != nil {
+		logger.Error("seed command failed", "error", runErr)
 		os.Exit(1)
 	}
 }
@@ -198,6 +239,7 @@ func runCLI(ctx context.Context, args []string, stdout io.Writer, logger *slog.L
 		outputJSON := fs.String("output", defaultOutputJSON, "Path to output prepared JSON file")
 		stateJSON := fs.String("state", "", "Path to prepare resume state file (defaults to <output>.state.json)")
 		reportPath := fs.String("report", defaultReportPath, "Path to output Markdown summary report")
+		traceJSONL := fs.String("trace-jsonl", "", "Optional path to write replayable JSONL eval traces")
 		limit := fs.Int("limit", 0, "Optional maximum number of unique candidate URLs to process (0 = all)")
 		concurrency := fs.Int("concurrency", 4, "Number of concurrent extraction workers")
 		force := fs.Bool("force", false, "Overwrite output file even if it was hand-edited outside prepare")
@@ -216,6 +258,7 @@ func runCLI(ctx context.Context, args []string, stdout io.Writer, logger *slog.L
 			OutputJSON:     *outputJSON,
 			StateJSON:      *stateJSON,
 			ReportPath:     *reportPath,
+			TraceJSONL:     *traceJSONL,
 			Limit:          *limit,
 			Concurrency:    *concurrency,
 			Force:          *force,
@@ -424,6 +467,72 @@ type candidateOutcome struct {
 	recipe         SeedRecipe
 	duplicateMatch string
 	reason         string
+	trace          PrepareTraceRecord
+}
+
+type traceJSONLWriter struct {
+	mu   sync.Mutex
+	file *os.File
+	buf  *bufio.Writer
+}
+
+func newTraceJSONLWriter(path string) (*traceJSONLWriter, error) {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return nil, nil
+	}
+	if err := cleanupStaleTempFiles(trimmed); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Dir(trimmed), 0o755); err != nil {
+		return nil, fmt.Errorf("create trace directory for %q: %w", trimmed, err)
+	}
+	f, err := os.OpenFile(trimmed, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return nil, fmt.Errorf("open trace jsonl file %q: %w", trimmed, err)
+	}
+	return &traceJSONLWriter{
+		file: f,
+		buf:  bufio.NewWriter(f),
+	}, nil
+}
+
+func (w *traceJSONLWriter) WriteRecord(rec PrepareTraceRecord) error {
+	if w == nil {
+		return nil
+	}
+	line, err := json.Marshal(rec)
+	if err != nil {
+		return fmt.Errorf("marshal trace jsonl record: %w", err)
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if _, err := w.buf.Write(line); err != nil {
+		return fmt.Errorf("write trace jsonl record: %w", err)
+	}
+	if err := w.buf.WriteByte('\n'); err != nil {
+		return fmt.Errorf("write trace jsonl newline: %w", err)
+	}
+	if err := w.buf.Flush(); err != nil {
+		return fmt.Errorf("flush trace jsonl buffer: %w", err)
+	}
+	return nil
+}
+
+func (w *traceJSONLWriter) Close() error {
+	if w == nil {
+		return nil
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.file == nil {
+		return nil
+	}
+	flushErr := w.buf.Flush()
+	syncErr := w.file.Sync()
+	closeErr := w.file.Close()
+	w.file = nil
+	return errors.Join(flushErr, syncErr, closeErr)
 }
 
 // prepareStateFile stores checkpointed extraction state separately from the editable output JSON.
@@ -449,6 +558,8 @@ func sha256Hex(data []byte) string {
 // excludes non-recipes, auto-recovers dead/WAF/paywalled links via Wayback Machine,
 // computes cross-site same-dish clusters, and atomically writes the JSON file and Markdown report.
 func RunPrepare(ctx context.Context, cfg PrepareConfig) (*PreparedSeedFile, error) {
+	ctx = telemetry.WithOperation(ctx, telemetry.OperationSeed)
+
 	if strings.TrimSpace(cfg.InputCSV) == "" {
 		cfg.InputCSV = defaultInputCSV
 	}
@@ -490,6 +601,16 @@ func RunPrepare(ctx context.Context, cfg PrepareConfig) (*PreparedSeedFile, erro
 		}
 	}
 
+	traceWriter, err := newTraceJSONLWriter(cfg.TraceJSONL)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if traceWriter != nil {
+			_ = traceWriter.Close()
+		}
+	}()
+
 	rows, err := readBookmarksCSV(cfg.InputCSV)
 	if err != nil {
 		return nil, err
@@ -514,6 +635,18 @@ func RunPrepare(ctx context.Context, cfg PrepareConfig) (*PreparedSeedFile, erro
 				BookmarkTitle:       row.Title,
 				Stage:               "pre_fetch_canonical",
 			})
+			if traceWriter != nil {
+				if err := traceWriter.WriteRecord(PrepareTraceRecord{
+					URL:           row.URL,
+					CanonicalURL:  row.CanonicalURL,
+					FinalURL:      row.URL,
+					BookmarkTitle: row.Title,
+					Outcome:       "duplicate",
+					ErrorReason:   "pre_fetch_canonical duplicate of " + row.CanonicalURL,
+				}); err != nil {
+					return nil, err
+				}
+			}
 			continue
 		}
 		seenPreFetch[row.CanonicalURL] = row.URL
@@ -531,6 +664,7 @@ func RunPrepare(ctx context.Context, cfg PrepareConfig) (*PreparedSeedFile, erro
 
 	outcomes := make([]candidateOutcome, len(candidates))
 	var outcomesMu sync.Mutex
+	seenTraceCanonical := make(map[string]string, len(candidates)*2)
 
 	type workItem struct {
 		idx int
@@ -540,20 +674,57 @@ func RunPrepare(ctx context.Context, cfg PrepareConfig) (*PreparedSeedFile, erro
 	for i, cand := range candidates {
 		if existingRec, ok := resumeRecipes[cand.CanonicalURL]; ok {
 			recordRecipeInTracker(dupTracker, cand.CanonicalURL, existingRec)
+			recCopy := existingRec
+			seenTraceCanonical[cand.CanonicalURL] = cand.URL
+			for _, src := range existingRec.Sources {
+				if src.CanonicalURL != "" {
+					seenTraceCanonical[src.CanonicalURL] = src.URL
+				}
+			}
+			traceRec := PrepareTraceRecord{
+				URL:           cand.URL,
+				CanonicalURL:  cand.CanonicalURL,
+				FinalURL:      cand.URL,
+				BookmarkTitle: cand.Title,
+				ViaWayback:    existingRec.RecoveredWayback,
+				Outcome:       "prepared",
+				Recipe:        &recCopy,
+			}
 			outcomes[i] = candidateOutcome{
 				done:   true,
 				row:    cand,
 				kind:   "recipe",
 				recipe: existingRec,
+				trace:  traceRec,
+			}
+			if traceWriter != nil {
+				if err := traceWriter.WriteRecord(traceRec); err != nil {
+					return nil, err
+				}
 			}
 			continue
 		}
 		if existingSkip, ok := resumeNonRecipes[cand.CanonicalURL]; ok {
+			seenTraceCanonical[cand.CanonicalURL] = cand.URL
+			traceRec := PrepareTraceRecord{
+				URL:           cand.URL,
+				CanonicalURL:  cand.CanonicalURL,
+				FinalURL:      cand.URL,
+				BookmarkTitle: cand.Title,
+				Outcome:       "not_recipe",
+				ErrorReason:   existingSkip.Reason,
+			}
 			outcomes[i] = candidateOutcome{
 				done:   true,
 				row:    cand,
 				kind:   "not_recipe",
 				reason: existingSkip.Reason,
+				trace:  traceRec,
+			}
+			if traceWriter != nil {
+				if err := traceWriter.WriteRecord(traceRec); err != nil {
+					return nil, err
+				}
 			}
 			continue
 		}
@@ -587,7 +758,55 @@ func RunPrepare(ctx context.Context, cfg PrepareConfig) (*PreparedSeedFile, erro
 				}
 				out.done = true
 				outcomesMu.Lock()
+				if out.kind == "recipe" {
+					var matchedCan string
+					if _, exists := seenTraceCanonical[out.row.CanonicalURL]; exists {
+						matchedCan = out.row.CanonicalURL
+					}
+					if matchedCan == "" {
+						for _, src := range out.recipe.Sources {
+							can := src.CanonicalURL
+							if can == "" && src.URL != "" {
+								can = importer.CanonicalizeURL(src.URL)
+							}
+							if can != "" {
+								if _, exists := seenTraceCanonical[can]; exists {
+									matchedCan = can
+									break
+								}
+							}
+						}
+					}
+					if matchedCan != "" {
+						out.trace.Outcome = "duplicate"
+						out.trace.Recipe = nil
+						out.trace.ErrorReason = "post_redirect_final_url duplicate of " + matchedCan
+					} else {
+						seenTraceCanonical[out.row.CanonicalURL] = out.row.URL
+						for _, src := range out.recipe.Sources {
+							can := src.CanonicalURL
+							if can == "" && src.URL != "" {
+								can = importer.CanonicalizeURL(src.URL)
+							}
+							if can != "" {
+								seenTraceCanonical[can] = src.URL
+							}
+						}
+					}
+				} else if out.kind == "not_recipe" {
+					seenTraceCanonical[out.row.CanonicalURL] = out.row.URL
+				}
 				outcomes[item.idx] = out
+				if traceWriter != nil {
+					if trErr := traceWriter.WriteRecord(out.trace); trErr != nil {
+						if firstErr == nil {
+							firstErr = trErr
+							cancelWork()
+						}
+						outcomesMu.Unlock()
+						return
+					}
+				}
 				snapshot := assemblePreparedFile(len(rows), len(candidates), preFetchDuplicates, outcomes)
 				if cpErr := writePrepareStateAtomically(statePath, &prepareStateFile{
 					OutputSHA256:      prevOutputSHA,
@@ -606,6 +825,11 @@ func RunPrepare(ctx context.Context, cfg PrepareConfig) (*PreparedSeedFile, erro
 		}()
 	}
 	wg.Wait()
+
+	if err := traceWriter.Close(); err != nil {
+		return nil, fmt.Errorf("flush trace jsonl %q: %w", cfg.TraceJSONL, err)
+	}
+	traceWriter = nil
 
 	if firstErr != nil {
 		return nil, firstErr
@@ -804,6 +1028,32 @@ func isBookmarkInputError(err error) bool {
 		errors.Is(err, importer.ErrBodyTooLarge)
 }
 
+func buildTraceFromResponse(row csvBookmarkRow, resp importer.Response, outcome string, rec *SeedRecipe, errReason string) PrepareTraceRecord {
+	finalURL := strings.TrimSpace(resp.FinalURL)
+	if finalURL == "" {
+		finalURL = row.URL
+	}
+	return PrepareTraceRecord{
+		URL:           row.URL,
+		CanonicalURL:  row.CanonicalURL,
+		FinalURL:      finalURL,
+		BookmarkTitle: row.Title,
+		ViaWayback:    resp.ViaWayback,
+		WaybackURL:    resp.WaybackURL,
+		HTTPStatus:    resp.HTTPStatus,
+		HasJSONLD:     resp.HasJSONLD,
+		InputText:     resp.InputText,
+		Model:         resp.Model,
+		InputTokens:   resp.InputTokens,
+		OutputTokens:  resp.OutputTokens,
+		LatencyMs:     resp.LatencyMs,
+		FinishReason:  resp.FinishReason,
+		Outcome:       outcome,
+		Recipe:        rec,
+		ErrorReason:   errReason,
+	}
+}
+
 func processCandidate(
 	ctx context.Context,
 	imp *importer.Importer,
@@ -817,10 +1067,20 @@ func processCandidate(
 
 	if existingRec, ok := resumeRecipes[reqCan]; ok {
 		recordRecipeInTracker(dupTracker, reqCan, existingRec)
+		recCopy := existingRec
 		return candidateOutcome{
 			row:    row,
 			kind:   "recipe",
 			recipe: existingRec,
+			trace: PrepareTraceRecord{
+				URL:           row.URL,
+				CanonicalURL:  reqCan,
+				FinalURL:      row.URL,
+				BookmarkTitle: row.Title,
+				ViaWayback:    existingRec.RecoveredWayback,
+				Outcome:       "prepared",
+				Recipe:        &recCopy,
+			},
 		}, nil
 	}
 
@@ -829,6 +1089,14 @@ func processCandidate(
 			row:    row,
 			kind:   "not_recipe",
 			reason: existingSkip.Reason,
+			trace: PrepareTraceRecord{
+				URL:           row.URL,
+				CanonicalURL:  reqCan,
+				FinalURL:      row.URL,
+				BookmarkTitle: row.Title,
+				Outcome:       "not_recipe",
+				ErrorReason:   existingSkip.Reason,
+			},
 		}, nil
 	}
 
@@ -837,6 +1105,14 @@ func processCandidate(
 			row:            row,
 			kind:           "duplicate",
 			duplicateMatch: reqCan,
+			trace: PrepareTraceRecord{
+				URL:           row.URL,
+				CanonicalURL:  reqCan,
+				FinalURL:      row.URL,
+				BookmarkTitle: row.Title,
+				Outcome:       "duplicate",
+				ErrorReason:   "duplicate of " + reqCan,
+			},
 		}, nil
 	}
 
@@ -850,6 +1126,7 @@ func processCandidate(
 				row:    row,
 				kind:   "unrecoverable",
 				reason: err.Error(),
+				trace:  buildTraceFromResponse(row, resp, "unrecoverable", nil, err.Error()),
 			}, nil
 		}
 		if errors.Is(err, importer.ErrFetchFailed) {
@@ -858,6 +1135,9 @@ func processCandidate(
 				URL:           row.URL,
 				Reason:        err.Error(),
 				CanTryWayback: true,
+				FinalURL:      resp.FinalURL,
+				CanonicalURL:  resp.CanonicalURL,
+				HTTPStatus:    resp.HTTPStatus,
 			}
 		} else {
 			logger.Warn("recipe extraction failed; recording for retry on next run", "url", row.URL, "error", err)
@@ -865,6 +1145,7 @@ func processCandidate(
 				row:    row,
 				kind:   "extraction_failed",
 				reason: err.Error(),
+				trace:  buildTraceFromResponse(row, resp, "extraction_failed", nil, err.Error()),
 			}, nil
 		}
 	}
@@ -879,6 +1160,7 @@ func processCandidate(
 			row:            row,
 			kind:           "duplicate",
 			duplicateMatch: matched,
+			trace:          buildTraceFromResponse(row, resp, "duplicate", nil, "duplicate of "+matched),
 		}, nil
 
 	case "not_recipe":
@@ -886,41 +1168,55 @@ func processCandidate(
 			row:    row,
 			kind:   "not_recipe",
 			reason: resp.Reason,
+			trace:  buildTraceFromResponse(row, resp, "not_recipe", nil, resp.Reason),
 		}, nil
 
 	case "ok":
 		rec := draftToSeedRecipe(resp.Draft, row, false)
 		recordRecipeInTracker(dupTracker, reqCan, rec)
+		recCopy := rec
 		return candidateOutcome{
 			row:    row,
 			kind:   "recipe",
 			recipe: rec,
+			trace:  buildTraceFromResponse(row, resp, "prepared", &recCopy, ""),
 		}, nil
 
 	case "dead", "blocked":
 		initialReason := strings.TrimSpace(resp.Reason)
+		initialHTTPStatus := resp.HTTPStatus
+		initialFinalURL := resp.FinalURL
 		wbResp, wbErr := imp.Import(ctx, importer.Request{
 			URL:             row.URL,
 			TryWayback:      true,
 			IgnoreDuplicate: true,
 		})
+		if wbResp.HTTPStatus == 0 && initialHTTPStatus != 0 {
+			wbResp.HTTPStatus = initialHTTPStatus
+		}
+		if strings.TrimSpace(wbResp.FinalURL) == "" && strings.TrimSpace(initialFinalURL) != "" {
+			wbResp.FinalURL = initialFinalURL
+		}
 		if wbErr != nil {
 			if ctx.Err() != nil {
 				return candidateOutcome{}, ctx.Err()
 			}
+			combined := combineReasons(initialReason, wbErr.Error())
 			if errors.Is(wbErr, importer.ErrFetchFailed) || isBookmarkInputError(wbErr) {
 				logger.Warn("wayback recovery fetch failed", "url", row.URL, "error", wbErr)
 				return candidateOutcome{
 					row:    row,
 					kind:   "unrecoverable",
-					reason: combineReasons(initialReason, wbErr.Error()),
+					reason: combined,
+					trace:  buildTraceFromResponse(row, wbResp, "unrecoverable", nil, combined),
 				}, nil
 			}
 			logger.Warn("wayback extraction failed; recording for retry on next run", "url", row.URL, "error", wbErr)
 			return candidateOutcome{
 				row:    row,
 				kind:   "extraction_failed",
-				reason: combineReasons(initialReason, wbErr.Error()),
+				reason: combined,
+				trace:  buildTraceFromResponse(row, wbResp, "extraction_failed", nil, combined),
 			}, nil
 		}
 
@@ -928,30 +1224,37 @@ func processCandidate(
 		case "ok":
 			rec := draftToSeedRecipe(wbResp.Draft, row, true)
 			recordRecipeInTracker(dupTracker, reqCan, rec)
+			recCopy := rec
 			return candidateOutcome{
 				row:    row,
 				kind:   "recipe",
 				recipe: rec,
+				trace:  buildTraceFromResponse(row, wbResp, "prepared", &recCopy, ""),
 			}, nil
 		case "not_recipe":
 			return candidateOutcome{
 				row:    row,
 				kind:   "not_recipe",
 				reason: wbResp.Reason,
+				trace:  buildTraceFromResponse(row, wbResp, "not_recipe", nil, wbResp.Reason),
 			}, nil
 		default:
+			combined := combineReasons(initialReason, wbResp.Reason)
 			return candidateOutcome{
 				row:    row,
 				kind:   "unrecoverable",
-				reason: combineReasons(initialReason, wbResp.Reason),
+				reason: combined,
+				trace:  buildTraceFromResponse(row, wbResp, "unrecoverable", nil, combined),
 			}, nil
 		}
 
 	default:
+		reason := fmt.Sprintf("unexpected import status %q", resp.Status)
 		return candidateOutcome{
 			row:    row,
 			kind:   "unrecoverable",
-			reason: fmt.Sprintf("unexpected import status %q", resp.Status),
+			reason: reason,
+			trace:  buildTraceFromResponse(row, resp, "unrecoverable", nil, reason),
 		}, nil
 	}
 }

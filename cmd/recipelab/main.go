@@ -17,16 +17,25 @@ import (
 	"github.com/kewalaka/recipe-lab/internal/media"
 	"github.com/kewalaka/recipe-lab/internal/server"
 	"github.com/kewalaka/recipe-lab/internal/store"
+	"github.com/kewalaka/recipe-lab/internal/telemetry"
 )
 
 func main() {
 	appEnv := os.Getenv("APP_ENV")
-	var logger *slog.Logger
+	var baseHandler slog.Handler
 	if appEnv == "prod" {
-		logger = slog.New(slog.NewJSONHandler(os.Stdout, nil))
+		baseHandler = slog.NewJSONHandler(os.Stdout, nil)
 	} else {
-		logger = slog.New(slog.NewTextHandler(os.Stdout, nil))
+		baseHandler = slog.NewTextHandler(os.Stdout, nil)
 	}
+
+	otelProvider, err := telemetry.SetupFromEnv(context.Background(), telemetry.DefaultServiceName)
+	if err != nil {
+		slog.New(baseHandler).Error("failed to initialize opentelemetry", "error", err)
+		os.Exit(1)
+	}
+	logger := slog.New(otelProvider.WrapSlogHandler(baseHandler))
+	slog.SetDefault(logger)
 
 	port := envOrDefault("PORT", "8080")
 	publicBaseURL := os.Getenv("PUBLIC_BASE_URL")
@@ -170,6 +179,9 @@ func main() {
 	defer cancel()
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {
 		logger.Error("graceful shutdown failed", "error", err)
+	}
+	if err := otelProvider.Shutdown(shutdownCtx); err != nil {
+		logger.Error("opentelemetry shutdown failed", "error", err)
 	}
 }
 
