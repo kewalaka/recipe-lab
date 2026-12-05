@@ -84,6 +84,18 @@ type RecipeSourceInput struct {
 	CanonicalURL string `json:"canonical_url,omitempty"`
 }
 
+type CreateRecipeVariantInput struct {
+	Name         string       `json:"name"`
+	Servings     float64      `json:"servings"`
+	ServingsUnit string       `json:"servings_unit"`
+	PrepTimeMin  *int         `json:"prep_time_min"`
+	CookTimeMin  *int         `json:"cook_time_min"`
+	Ingredients  []Ingredient `json:"ingredients"`
+	Steps        []Step       `json:"steps"`
+	Notes        string       `json:"notes"`
+	WhatChanged  string       `json:"what_changed,omitempty"`
+}
+
 type CreateRecipeInput struct {
 	Title        string
 	Description  string
@@ -96,6 +108,7 @@ type CreateRecipeInput struct {
 	Notes        string
 	Sources      []RecipeSourceInput
 	Tags         []string
+	Variants     []CreateRecipeVariantInput
 	InCookNext   bool
 	CreatedBy    string
 }
@@ -205,6 +218,70 @@ func (s *Store) CreateRecipe(ctx context.Context, in CreateRecipeInput) (Recipe,
 		return Recipe{}, fmt.Errorf("insert active recipe version: %w", err)
 	}
 
+	variantVersions := make([]RecipeVersion, 0, len(in.Variants))
+	for i, v := range in.Variants {
+		varID := uuid.NewString()
+		vName := strings.TrimSpace(v.Name)
+		if vName == "" {
+			vName = fmt.Sprintf("Variant %d", i+1)
+		}
+		vServings := v.Servings
+		if vServings <= 0 {
+			vServings = servings
+		}
+		vServingsUnit := strings.TrimSpace(v.ServingsUnit)
+		if vServingsUnit == "" {
+			vServingsUnit = strings.TrimSpace(in.ServingsUnit)
+		}
+		vIngs := v.Ingredients
+		if vIngs == nil {
+			vIngs = []Ingredient{}
+		}
+		vSteps := v.Steps
+		if vSteps == nil {
+			vSteps = []Step{}
+		}
+		vIngBytes, err := json.Marshal(vIngs)
+		if err != nil {
+			return Recipe{}, fmt.Errorf("marshal variant ingredients: %w", err)
+		}
+		vStepBytes, err := json.Marshal(vSteps)
+		if err != nil {
+			return Recipe{}, fmt.Errorf("marshal variant steps: %w", err)
+		}
+		vNotes := strings.TrimSpace(v.Notes)
+		vWhatChanged := strings.TrimSpace(v.WhatChanged)
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO recipe_versions (
+				id, recipe_id, role, name, servings, servings_unit, prep_time_min, cook_time_min,
+				ingredients_json, steps_json, notes, what_changed, created_by, created_at, updated_at
+			) VALUES (?, ?, 'variant', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`,
+			varID, recipeID, vName, vServings, vServingsUnit,
+			v.PrepTimeMin, v.CookTimeMin, string(vIngBytes), string(vStepBytes),
+			vNotes, vWhatChanged, in.CreatedBy, now, now,
+		); err != nil {
+			return Recipe{}, fmt.Errorf("insert variant %q: %w", vName, err)
+		}
+		variantVersions = append(variantVersions, RecipeVersion{
+			ID:           varID,
+			RecipeID:     recipeID,
+			Role:         "variant",
+			Name:         vName,
+			Servings:     vServings,
+			ServingsUnit: vServingsUnit,
+			PrepTimeMin:  v.PrepTimeMin,
+			CookTimeMin:  v.CookTimeMin,
+			Ingredients:  vIngs,
+			Steps:        vSteps,
+			Notes:        vNotes,
+			WhatChanged:  vWhatChanged,
+			CreatedBy:    in.CreatedBy,
+			CreatedAt:    now,
+			UpdatedAt:    now,
+		})
+	}
+
 	sources := make([]RecipeSource, 0, len(in.Sources))
 	for i, src := range in.Sources {
 		srcID := uuid.NewString()
@@ -264,6 +341,10 @@ func (s *Store) CreateRecipe(ctx context.Context, in CreateRecipeInput) (Recipe,
 		UpdatedAt:    now,
 	}
 
+	allVersions := make([]RecipeVersion, 0, 1+len(variantVersions))
+	allVersions = append(allVersions, activeVer)
+	allVersions = append(allVersions, variantVersions...)
+
 	return Recipe{
 		ID:            recipeID,
 		Title:         title,
@@ -278,7 +359,7 @@ func (s *Store) CreateRecipe(ctx context.Context, in CreateRecipeInput) (Recipe,
 		Tags:          tags,
 		Sources:       sources,
 		ActiveVersion: activeVer,
-		Versions:      []RecipeVersion{activeVer},
+		Versions:      allVersions,
 	}, nil
 }
 
@@ -1134,4 +1215,3 @@ func (s *Store) FindRecipeByNormalizedTitle(ctx context.Context, title string) (
 	}
 	return nil, nil
 }
-
