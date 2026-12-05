@@ -21,7 +21,7 @@ test('starts an experiment, inspects side-by-side diffs in Lab, and resolves int
 
   await expect(page.getByRole('heading', { name: recipeTitle })).toBeVisible();
 
-  // 2. Fork an open Experiment from the single-textbox prompt
+  // 2. Fork an open Experiment from the generous AI text box (no manual ingredient/step form)
   await page.getByRole('button', { name: '+ Experiment' }).click();
   await page
     .getByLabel('What do you want to try?')
@@ -30,12 +30,14 @@ test('starts an experiment, inspects side-by-side diffs in Lab, and resolves int
 
   await expect(page.getByText('Open Experiment')).toBeVisible();
   await expect(page.getByLabel('Experiment title')).toHaveValue('Brown the butter first reduce');
+  await expect(page.getByRole('button', { name: 'Edit' })).toHaveCount(0);
+  await expect(page.getByText('150 g')).toBeVisible();
 
-  // Edit the Experiment's cook time and ingredient quantity to produce a diff
-  await page.getByRole('button', { name: 'Edit' }).click();
-  await page.getByLabel('Cook (min)').fill('10');
-  await page.getByLabel('Ingredient 1 quantity').fill('150');
-  await page.getByRole('button', { name: 'Save changes' }).click();
+  // Iterate on the Experiment via the generous notes/tweaks text box
+  await page
+    .getByLabel('Experiment notes and tweaks')
+    .fill('Brown the butter first, reduce sugar to 150g, cut cook time by 2 mins');
+  await page.getByRole('button', { name: 'Update Experiment' }).click();
 
   await expect(page.getByText('Cook 10m')).toBeVisible();
   await expect(page.getByTestId('lab-badge-count')).toBeVisible();
@@ -54,7 +56,9 @@ test('starts an experiment, inspects side-by-side diffs in Lab, and resolves int
 
   const expCard = page.locator('article').filter({ hasText: recipeTitle });
   await expect(expCard).toBeVisible();
-  await expect(expCard.getByText('Brown the butter first, reduce sugar to 150g')).toBeVisible();
+  await expect(
+    expCard.getByText('Brown the butter first, reduce sugar to 150g, cut cook time by 2 mins')
+  ).toBeVisible();
   await expect(expCard.getByText('Cook: 12m')).toBeVisible();
   await expect(expCard.getByText('Cook: 10m')).toBeVisible();
   await expect(expCard.getByText('200 g caster sugar')).toBeVisible();

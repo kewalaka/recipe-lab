@@ -5,7 +5,9 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 
+	"github.com/kewalaka/recipe-lab/internal/importer"
 	"github.com/kewalaka/recipe-lab/internal/store"
 )
 
@@ -44,13 +46,82 @@ func (s *Server) handleCreateExperiment(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
+	if strings.TrimSpace(req.WhatChanged) == "" {
+		writeError(w, http.StatusBadRequest, "what_changed is required")
+		return
+	}
+
+	recipe, err := s.store.GetRecipe(r.Context(), recipeID)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "recipe not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load recipe")
+		return
+	}
+
+	parentVersion := recipe.ActiveVersion
+	if parentID := strings.TrimSpace(req.ParentVersionID); parentID != "" {
+		found := false
+		for _, v := range recipe.Versions {
+			if v.ID == parentID {
+				parentVersion = v
+				found = true
+				break
+			}
+		}
+		if !found {
+			writeError(w, http.StatusBadRequest, "parent_version_id not found")
+			return
+		}
+		if parentVersion.Role != "active" && parentVersion.Role != "variant" {
+			writeError(w, http.StatusBadRequest, "experiment must fork from an active or variant version")
+			return
+		}
+	}
+
+	if s.experimentEditor == nil {
+		writeError(w, http.StatusServiceUnavailable, "experiment AI editor is not configured")
+		return
+	}
+
+	edited, err := s.experimentEditor.EditExperiment(r.Context(), importer.ExperimentEditInput{
+		RecipeTitle: recipe.Title,
+		BaseVersion: parentVersion,
+		WhatChanged: req.WhatChanged,
+	})
+	if err != nil {
+		if errors.Is(err, importer.ErrExperimentEditFailed) {
+			writeError(w, http.StatusUnprocessableEntity, err.Error())
+			return
+		}
+		s.logger.Error("experiment AI edit failed", "error", err)
+		writeError(w, http.StatusBadGateway, "failed to apply experiment changes")
+		return
+	}
+
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		name = edited.Name
+	}
+	notes := strings.TrimSpace(req.Notes)
+	if notes == "" {
+		notes = edited.Notes
+	}
 
 	user := authenticatedUser(r.Context())
 	version, err := s.store.CreateExperiment(r.Context(), recipeID, store.CreateExperimentInput{
-		WhatChanged:     req.WhatChanged,
-		Name:            req.Name,
-		ParentVersionID: req.ParentVersionID,
-		Notes:           req.Notes,
+		WhatChanged:     edited.WhatChanged,
+		Name:            name,
+		ParentVersionID: parentVersion.ID,
+		Servings:        &edited.Servings,
+		ServingsUnit:    &edited.ServingsUnit,
+		PrepTimeMin:     store.OptionalInt{Set: true, Value: edited.PrepTimeMin},
+		CookTimeMin:     store.OptionalInt{Set: true, Value: edited.CookTimeMin},
+		Ingredients:     &edited.Ingredients,
+		Steps:           &edited.Steps,
+		Notes:           notes,
 		CreatedBy:       user.Email,
 	})
 	if errors.Is(err, store.ErrNotFound) {

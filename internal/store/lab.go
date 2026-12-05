@@ -20,6 +20,12 @@ type CreateExperimentInput struct {
 	WhatChanged     string
 	Name            string
 	ParentVersionID string
+	Servings        *float64
+	ServingsUnit    *string
+	PrepTimeMin     OptionalInt
+	CookTimeMin     OptionalInt
+	Ingredients     *[]Ingredient
+	Steps           *[]Step
 	Notes           string
 	CreatedBy       string
 }
@@ -163,11 +169,42 @@ func (s *Store) CreateExperiment(ctx context.Context, recipeID string, in Create
 	}
 	notes := strings.TrimSpace(in.Notes)
 
-	ingBytes, err := json.Marshal(parent.Ingredients)
+	servings := parent.Servings
+	if in.Servings != nil && *in.Servings > 0 {
+		servings = *in.Servings
+	}
+	servingsUnit := parent.ServingsUnit
+	if in.ServingsUnit != nil && strings.TrimSpace(*in.ServingsUnit) != "" {
+		servingsUnit = strings.TrimSpace(*in.ServingsUnit)
+	}
+	prepTimeMin := parent.PrepTimeMin
+	if in.PrepTimeMin.Set {
+		prepTimeMin = in.PrepTimeMin.Value
+	}
+	cookTimeMin := parent.CookTimeMin
+	if in.CookTimeMin.Set {
+		cookTimeMin = in.CookTimeMin.Value
+	}
+	ingredients := parent.Ingredients
+	if in.Ingredients != nil {
+		ingredients = *in.Ingredients
+	}
+	if ingredients == nil {
+		ingredients = []Ingredient{}
+	}
+	steps := parent.Steps
+	if in.Steps != nil {
+		steps = *in.Steps
+	}
+	if steps == nil {
+		steps = []Step{}
+	}
+
+	ingBytes, err := json.Marshal(ingredients)
 	if err != nil {
 		return RecipeVersion{}, fmt.Errorf("marshal experiment ingredients: %w", err)
 	}
-	stepBytes, err := json.Marshal(parent.Steps)
+	stepBytes, err := json.Marshal(steps)
 	if err != nil {
 		return RecipeVersion{}, fmt.Errorf("marshal experiment steps: %w", err)
 	}
@@ -183,8 +220,8 @@ func (s *Store) CreateExperiment(ctx context.Context, recipeID string, in Create
 			created_by, created_at, updated_at
 		) VALUES (?, ?, 'experiment', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
-		expID, recipeID, name, parent.Servings, parent.ServingsUnit,
-		parent.PrepTimeMin, parent.CookTimeMin, string(ingBytes), string(stepBytes),
+		expID, recipeID, name, servings, servingsUnit,
+		prepTimeMin, cookTimeMin, string(ingBytes), string(stepBytes),
 		notes, whatChanged, sourceVersionID, in.CreatedBy, now, now,
 	); err != nil {
 		return RecipeVersion{}, fmt.Errorf("insert experiment version: %w", err)
@@ -207,12 +244,12 @@ func (s *Store) CreateExperiment(ctx context.Context, recipeID string, in Create
 		RecipeID:        recipeID,
 		Role:            "experiment",
 		Name:            name,
-		Servings:        parent.Servings,
-		ServingsUnit:    parent.ServingsUnit,
-		PrepTimeMin:     parent.PrepTimeMin,
-		CookTimeMin:     parent.CookTimeMin,
-		Ingredients:     parent.Ingredients,
-		Steps:           parent.Steps,
+		Servings:        servings,
+		ServingsUnit:    servingsUnit,
+		PrepTimeMin:     prepTimeMin,
+		CookTimeMin:     cookTimeMin,
+		Ingredients:     ingredients,
+		Steps:           steps,
 		Notes:           notes,
 		WhatChanged:     whatChanged,
 		ParentVersionID: &sourceVersionID,

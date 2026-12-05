@@ -264,7 +264,8 @@ Creates a new **Recipe** (starting **Untried**, `is_tried: false`) with its **Ac
       "qty": 500,
       "unit": "g",
       "item": "strong bread flour",
-      "note": "high protein"
+      "note": "high protein",
+      "original_text": "1 lb 2 oz bread flour"
     }
   ],
   "steps": [
@@ -274,11 +275,14 @@ Creates a new **Recipe** (starting **Untried**, `is_tried: false`) with its **Ac
     }
   ],
   "notes": "Finish with flaky sea salt.",
+  "tags": ["baking", "italian"],
+  "in_cook_next": true,
   "sources": [
     {
       "kind": "url",
       "label": "Kenji's Focaccia",
-      "url": "https://example.com/focaccia"
+      "url": "https://example.com/focaccia",
+      "canonical_url": "https://example.com/focaccia"
     }
   ]
 }
@@ -286,6 +290,8 @@ Creates a new **Recipe** (starting **Untried**, `is_tried: false`) with its **Ac
 
 - `title` (required): non-empty string.
 - `servings` (optional): defaults to `4` when omitted or `0`; must not be negative.
+- `in_cook_next` (optional): boolean, pins the newly created **Recipe** to the **Cook Next** queue when `true`.
+- `ingredients[].original_text` (optional): original source text preserved when an imported ingredient was converted to NZ/UK metric units or terminology.
 - `sources[].kind`: one of `url`, `wayback`, `book`, `person`; `sources[].label` is required.
 
 **Response (`201 Created`)**
@@ -344,7 +350,40 @@ Creates a new **Recipe** (starting **Untried**, `is_tried: false`) with its **Ac
     "created_by": "stu@example.com",
     "created_at": "2026-01-01T00:00:00Z",
     "updated_at": "2026-01-01T00:00:00Z"
-  }
+  },
+  "versions": [
+    {
+      "id": "uuid",
+      "recipe_id": "uuid",
+      "role": "active",
+      "name": "",
+      "servings": 8,
+      "servings_unit": "slices",
+      "prep_time_min": 30,
+      "cook_time_min": 25,
+      "ingredients": [
+        {
+          "group": "Dough",
+          "qty": 500,
+          "unit": "g",
+          "item": "strong bread flour",
+          "note": "high protein"
+        }
+      ],
+      "steps": [
+        {
+          "section": "Mix",
+          "text": "Whisk flour, water, and starter until shaggy."
+        }
+      ],
+      "notes": "Finish with flaky sea salt.",
+      "what_changed": "",
+      "parent_version_id": null,
+      "created_by": "stu@example.com",
+      "created_at": "2026-01-01T00:00:00Z",
+      "updated_at": "2026-01-01T00:00:00Z"
+    }
+  ]
 }
 ```
 
@@ -352,7 +391,7 @@ Creates a new **Recipe** (starting **Untried**, `is_tried: false`) with its **Ac
 
 ### `GET /api/recipes/{id}`
 
-Returns a **Recipe** by ID with its **Active** **Recipe Version** (`active_version`), all **Recipe Versions** (`versions`, ordered `active`, `variant`, `experiment`, `archived`), **Sources**, and `tags`.
+Returns a **Recipe** by ID with its **Active** **Recipe Version** (`active_version`), all **Recipe Versions** (`versions`, ordered with `active` first, then `variant`, `experiment`, `archived`), **Sources**, and `tags`.
 
 **Response (`200 OK`)**: Same JSON shape as `POST /api/recipes` (including `versions: [...]`).
 
@@ -423,12 +462,13 @@ Edits an editable **Recipe Version** (`active`, `variant`, or `experiment`) in p
 ```
 
 - `name` and `what_changed` (optional): trimmed strings. For `variant` and `experiment` versions, `name` must not be empty when supplied.
+- When `what_changed` is supplied on an open `experiment` version without manual `ingredients` or `steps`, the AI Experiment editor applies `what_changed` against the Experiment's base version (`parent_version_id`, or the Recipe's `active` version) to update `servings`, `servings_unit`, `prep_time_min`, `cook_time_min`, `ingredients`, `steps`, and `notes`.
 - `prep_time_min` and `cook_time_min` may be set to `null` to clear the stored time.
 - `servings`, `prep_time_min`, and `cook_time_min` must not be negative.
 
 **Response (`200 OK`)**: Updated **Recipe Version** JSON.
 
-**Errors**: `400` on invalid JSON or validation failure, `401` when unauthenticated, `403` on cookie CSRF failure, `404 { "error": "recipe version not found" }` if not found, `409 { "error": "archived recipe versions cannot be edited" }` when targeting an immutable `archived` version.
+**Errors**: `400` on invalid JSON or validation failure, `401` when unauthenticated, `403` on cookie CSRF failure, `404 { "error": "recipe version not found" }` if not found, `409 { "error": "archived recipe versions cannot be edited" }` when targeting an immutable `archived` version, `422` when AI Experiment editing produces an invalid draft, `502` on upstream AI editor failure, `503` when the AI Experiment editor is not configured.
 
 ## Lab, Experiments, Variants & History
 
@@ -467,25 +507,25 @@ Returns all open **Experiments** (`role = 'experiment'`) across non-**Retired** 
 
 ### `POST /api/recipes/{id}/experiments`
 
-Forks an **Active** version or **Variant** into a new open **Experiment** (`role = 'experiment'`) from a single `what_changed` note. When `name` is omitted, auto-generates an editable short title from `what_changed` (first clause up to ~5 words, title-cased). Copies `servings`, `servings_unit`, `prep_time_min`, `cook_time_min`, `ingredients`, `steps`, and `notes` from the parent version (`parent_version_id`, defaulting to the **Recipe**'s current **Active** version) and transactionally reindexes `recipes_fts`.
+Forks an **Active** version or **Variant** into a new open **Experiment** (`role = 'experiment'`) from a free-text `what_changed` note. Uses the AI Experiment editor (Azure AI Foundry in `prod`, deterministic rule-based editor in `dev`) to apply the described tweaks or pasted recipe changes against the parent version (`parent_version_id`, defaulting to the **Recipe**'s current **Active** version), producing structured `servings`, `servings_unit`, `prep_time_min`, `cook_time_min`, `ingredients`, `steps`, `notes`, and an editable short `name` (when `name` is omitted), and transactionally reindexes `recipes_fts`.
 
 **Request body (`application/json`)**
 
 ```json
 {
-  "what_changed": "Brown the butter first and reduce sugar by 20%",
-  "name": "Brown The Butter First",
+  "what_changed": "Swap butter for brown butter, double the garlic, cut bake time by 5 mins",
+  "name": "Brown Butter & 2x Garlic",
   "parent_version_id": "uuid"
 }
 ```
 
-- `what_changed` (required): non-empty string describing what is being tried.
-- `name` (optional): custom short title; auto-generated from `what_changed` when omitted.
+- `what_changed` (required): non-empty string describing the tweaks, notes, or modified recipe being tried.
+- `name` (optional): custom short title; generated from the AI edit / `what_changed` when omitted.
 - `parent_version_id` (optional): ID of an `active` or `variant` **Recipe Version** on the same **Recipe**; defaults to the current `active` version.
 
 **Response (`201 Created`)**: Newly created `experiment` **Recipe Version** JSON.
 
-**Errors**: `400` on missing `what_changed` or invalid `parent_version_id`, `401` when unauthenticated, `403` on cookie CSRF failure, `404` if recipe or parent version is not found.
+**Errors**: `400` on missing `what_changed` or invalid `parent_version_id`, `401` when unauthenticated, `403` on cookie CSRF failure, `404` if recipe or parent version is not found, `422` when AI Experiment editing produces an invalid draft, `502` on upstream AI editor failure, `503` when the AI Experiment editor is not configured.
 
 ### `POST /api/recipes/{id}/versions/{vid}/make-active`
 
@@ -550,6 +590,84 @@ Removes the **Recipe**'s hero photo and clears `hero_image_key`.
 **Response (`204 No Content`)**
 
 **Errors**: `401` when unauthenticated, `404 { "error": "recipe not found" }` if recipe not found.
+
+## Quick Import
+
+### `POST /api/import`
+
+Fetches a recipe URL (via an SSRF-safe HTTP client blocking loopback, RFC 1918 private, link-local, CGNAT, and cloud metadata IPs on both initial dial and redirects, with a 15-second timeout and 5 MB response body limit) or accepts pasted recipe text, extracts `schema.org/Recipe` JSON-LD (flattening `@graph` arrays and unquoted `<script type=application/ld+json>` attributes) with cleaned readable text fallback, and structures an **ephemeral** recipe draft via Azure AI Foundry (`gpt-5.4-nano` with `reasoning_effort: "none"` and strict `json_schema` Structured Outputs, automatically retrying once with `gpt-5.4-mini` on schema failure or empty ingredients/steps).
+
+- **Ephemeral Draft Contract**: `POST /api/import` **never** writes to SQLite. The user reviews and edits the returned `draft` in the Quick Import studio before explicitly saving via `POST /api/recipes` (starting **Untried**, with optional `in_cook_next: true`).
+- **NZ/UK Metric & Culinary Normalization**: US imperial weights/volumes (`oz`, `lb`, `fl oz`, `pt`, `qt`, butter sticks, and convertible non-trivial cups) and temperatures (`°F`) are converted to NZ/UK metric (`g`, `kg`, `ml`, `L`, `°C`, preserving `tsp`/`tbsp`), and US culinary terms are normalized to NZ/UK equivalents (`cilantro` → `coriander`, `scallions` → `spring onions`, `arugula` → `rocket`, `eggplant` → `aubergine`, `zucchini` → `courgette`, `bell pepper` → `capsicum`, `all-purpose flour` → `plain flour`, `heavy cream` → `cream`, `broiling` → `grilling`, etc.). Whenever an ingredient is converted or renamed, `original_text` preserves the verbatim source line.
+
+**Request body (`application/json`)**
+
+```json
+{
+  "url": "https://example.com/coriander-chicken-tacos",
+  "text": "",
+  "retry_smarter": false
+}
+```
+
+- Provide either `url` (`http://` or `https://`) or `text` (non-empty pasted recipe text).
+- `retry_smarter` (optional): when `true` (triggered by the user clicking **"Try again"** in the review UI), skips `gpt-5.4-nano` and runs the extraction directly with `gpt-5.4-mini`.
+
+**Response (`200 OK`)**
+
+```json
+{
+  "status": "ok",
+  "draft": {
+    "title": "Coriander Lime Chicken Tacos",
+    "description": "Charred chicken thighs with fresh coriander and spring onions.",
+    "servings": 4,
+    "servings_unit": "servings",
+    "prep_time_min": 15,
+    "cook_time_min": 12,
+    "ingredients": [
+      {
+        "group": "",
+        "qty": 680,
+        "unit": "g",
+        "item": "boneless chicken thighs",
+        "note": "cut into bite-size pieces",
+        "original_text": "1.5 lbs boneless chicken thighs"
+      },
+      {
+        "group": "",
+        "qty": 30,
+        "unit": "g",
+        "item": "fresh coriander",
+        "note": "chopped",
+        "original_text": "1/2 cup chopped cilantro"
+      }
+    ],
+    "steps": [
+      {
+        "section": "",
+        "text": "Preheat grill or cast-iron pan to 200°C (400°F)."
+      }
+    ],
+    "notes": "Serve with warm corn tortillas.",
+    "tags": ["mexican", "chicken", "dinner", "weeknight", "quick"],
+    "sources": [
+      {
+        "kind": "url",
+        "label": "Example Kitchen",
+        "url": "https://example.com/coriander-chicken-tacos",
+        "canonical_url": "https://example.com/coriander-chicken-tacos"
+      }
+    ],
+    "candidate_image_url": "https://example.com/images/tacos.jpg"
+  },
+  "raw_source": "{ ... }",
+  "retried_smarter_pass": false,
+  "possible_duplicate": null
+}
+```
+
+**Errors**: `400` on missing/invalid input or SSRF-blocked non-public URL, `401` when unauthenticated, `413` when the upstream response body exceeds the 5 MB limit, `422` when no complete recipe is found (`ErrNoRecipeFound`), `502` when upstream URL fetch or AI extraction fails, `503` when recipe import is not configured.
 
 ## Meals & Ideas
 

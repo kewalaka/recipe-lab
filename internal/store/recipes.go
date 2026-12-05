@@ -92,6 +92,7 @@ type CreateRecipeInput struct {
 	Notes        string
 	Sources      []RecipeSourceInput
 	Tags         []string
+	InCookNext   bool
 	CreatedBy    string
 }
 
@@ -182,8 +183,8 @@ func (s *Store) CreateRecipe(ctx context.Context, in CreateRecipeInput) (Recipe,
 		INSERT INTO recipes (
 			id, title, description, is_favourite, is_retired, is_tried, in_cook_next,
 			created_by, created_at, updated_at
-		) VALUES (?, ?, ?, 0, 0, 0, 0, ?, ?, ?)
-	`, recipeID, title, strings.TrimSpace(in.Description), in.CreatedBy, now, now); err != nil {
+		) VALUES (?, ?, ?, 0, 0, 0, ?, ?, ?, ?)
+	`, recipeID, title, strings.TrimSpace(in.Description), boolToInt(in.InCookNext), in.CreatedBy, now, now); err != nil {
 		return Recipe{}, fmt.Errorf("insert recipe: %w", err)
 	}
 
@@ -261,7 +262,7 @@ func (s *Store) CreateRecipe(ctx context.Context, in CreateRecipeInput) (Recipe,
 		IsFavourite:   false,
 		IsRetired:     false,
 		IsTried:       false,
-		InCookNext:    false,
+		InCookNext:    in.InCookNext,
 		CreatedBy:     in.CreatedBy,
 		CreatedAt:     now,
 		UpdatedAt:     now,
@@ -347,7 +348,12 @@ func (s *Store) GetRecipe(ctx context.Context, id string) (Recipe, error) {
 		       created_by, created_at, updated_at
 		FROM recipe_versions
 		WHERE recipe_id = ?
-		ORDER BY created_at ASC, id ASC
+		ORDER BY CASE role
+			WHEN 'active' THEN 0
+			WHEN 'variant' THEN 1
+			WHEN 'experiment' THEN 2
+			ELSE 3
+		END ASC, created_at ASC, id ASC
 	`, id)
 	if err != nil {
 		return Recipe{}, fmt.Errorf("get recipe versions: %w", err)

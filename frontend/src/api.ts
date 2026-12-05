@@ -147,8 +147,9 @@ export interface CreateRecipePayload {
   ingredients: Ingredient[];
   steps: Step[];
   notes?: string;
-  sources: Array<{ kind: SourceKind; label: string; url: string }>;
+  sources: Array<{ kind: SourceKind; label: string; url: string; canonical_url?: string }>;
   tags?: string[];
+  in_cook_next?: boolean;
 }
 
 export interface PatchRecipePayload {
@@ -157,6 +158,35 @@ export interface PatchRecipePayload {
   is_tried?: boolean;
   in_cook_next?: boolean;
   tags?: string[];
+}
+
+export interface ImportDraft {
+  title: string;
+  description: string;
+  servings: number;
+  servings_unit: string;
+  prep_time_min: number | null;
+  cook_time_min: number | null;
+  ingredients: Ingredient[];
+  steps: Step[];
+  notes: string;
+  tags: string[];
+  sources: Array<{ kind: SourceKind; label: string; url: string; canonical_url?: string }>;
+  candidate_image_url?: string;
+}
+
+export interface ImportRequest {
+  url?: string;
+  text?: string;
+  retry_smarter?: boolean;
+}
+
+export interface ImportResponse {
+  status: 'ok';
+  draft: ImportDraft;
+  raw_source: string;
+  retried_smarter_pass: boolean;
+  possible_duplicate: unknown | null;
 }
 
 export interface UpdateRecipePayload {
@@ -591,3 +621,19 @@ export async function logout(): Promise<void> {
     throw new Error(await parseError(res));
   }
 }
+
+export async function importRecipe(payload: ImportRequest): Promise<ImportResponse> {
+  const res = await fetch('/api/import', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'fetch',
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res));
+  }
+  return (await res.json()) as ImportResponse;
+}
+

@@ -96,6 +96,52 @@ func validMealStatus(status string) bool {
 	}
 }
 
+// resolveCookedByTx resolves an input cooked_by string (email or display name) to a canonical
+// lowercase email when it matches a household_member by email or a unique display_name, or
+// preserves the trimmed name as-is so custom cook names display without losing capitalization.
+func resolveCookedByTx(ctx context.Context, tx *sql.Tx, raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	var memberEmail string
+	if err := tx.QueryRowContext(ctx, `
+		SELECT email FROM household_members WHERE email = LOWER(?)
+	`, trimmed).Scan(&memberEmail); err == nil {
+		return memberEmail, nil
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return "", fmt.Errorf("resolve cooked_by by email: %w", err)
+	}
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT email FROM household_members WHERE LOWER(display_name) = LOWER(?) LIMIT 2
+	`, trimmed)
+	if err != nil {
+		return "", fmt.Errorf("resolve cooked_by by display_name: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var matches []string
+	for rows.Next() {
+		var email string
+		if err := rows.Scan(&email); err != nil {
+			return "", fmt.Errorf("scan cooked_by display_name match: %w", err)
+		}
+		matches = append(matches, email)
+	}
+	if err := rows.Err(); err != nil {
+		return "", fmt.Errorf("iterate cooked_by display_name matches: %w", err)
+	}
+	if len(matches) == 1 {
+		return matches[0], nil
+	}
+
+	if strings.Contains(trimmed, "@") {
+		return strings.ToLower(trimmed), nil
+	}
+	return trimmed, nil
+}
+
 // InstanceToday returns the current calendar date ("YYYY-MM-DD") in instance_config.timezone
 // (defaulting to Pacific/Auckland).
 func (s *Store) InstanceToday(ctx context.Context) (string, error) {
@@ -176,7 +222,11 @@ func (s *Store) CreateMealEntry(ctx context.Context, in CreateMealEntryInput) (M
 	var cookedBy sql.NullString
 	if in.CookedBy.Set {
 		if in.CookedBy.Value != nil && strings.TrimSpace(*in.CookedBy.Value) != "" {
-			cookedBy = sql.NullString{String: strings.ToLower(strings.TrimSpace(*in.CookedBy.Value)), Valid: true}
+			resolved, err := resolveCookedByTx(ctx, tx, *in.CookedBy.Value)
+			if err != nil {
+				return MealEntry{}, err
+			}
+			cookedBy = sql.NullString{String: resolved, Valid: true}
 		}
 	} else if status == "cooked" {
 		if who := strings.TrimSpace(in.CreatedBy); who != "" {
@@ -280,7 +330,11 @@ func (s *Store) UpdateMealEntry(ctx context.Context, id string, in UpdateMealEnt
 
 	if in.CookedBy.Set {
 		if in.CookedBy.Value != nil && strings.TrimSpace(*in.CookedBy.Value) != "" {
-			cookedBy = sql.NullString{String: strings.ToLower(strings.TrimSpace(*in.CookedBy.Value)), Valid: true}
+			resolved, err := resolveCookedByTx(ctx, tx, *in.CookedBy.Value)
+			if err != nil {
+				return MealEntry{}, err
+			}
+			cookedBy = sql.NullString{String: resolved, Valid: true}
 		} else {
 			cookedBy = sql.NullString{}
 		}
@@ -385,8 +439,10 @@ func scanMealEntry(scanner interface{ Scan(dest ...any) error }) (MealEntry, err
 		m.CookedBy = &v
 		if memberDisplayName != "" {
 			m.CookedByName = memberDisplayName
-		} else {
+		} else if strings.Contains(v, "@") {
 			m.CookedByName = defaultDisplayName(v)
+		} else {
+			m.CookedByName = v
 		}
 	}
 	return m, nil

@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/kewalaka/recipe-lab/internal/importer"
 	"github.com/kewalaka/recipe-lab/internal/media"
 	"github.com/kewalaka/recipe-lab/internal/store"
 )
@@ -25,6 +26,7 @@ type createRecipeRequest struct {
 	Notes        string                    `json:"notes"`
 	Sources      []store.RecipeSourceInput `json:"sources"`
 	Tags         []string                  `json:"tags"`
+	InCookNext   bool                      `json:"in_cook_next"`
 }
 
 type patchRecipeRequest struct {
@@ -70,7 +72,8 @@ func (s *Server) handleCreateRecipe(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "cook_time_min must not be negative")
 		return
 	}
-	for _, src := range req.Sources {
+	for i := range req.Sources {
+		src := &req.Sources[i]
 		if !validSourceKind(strings.TrimSpace(src.Kind)) {
 			writeError(w, http.StatusBadRequest, "source kind must be one of url, wayback, book, person")
 			return
@@ -78,6 +81,9 @@ func (s *Server) handleCreateRecipe(w http.ResponseWriter, r *http.Request) {
 		if strings.TrimSpace(src.Label) == "" {
 			writeError(w, http.StatusBadRequest, "source label is required")
 			return
+		}
+		if strings.TrimSpace(src.URL) != "" && strings.TrimSpace(src.CanonicalURL) == "" {
+			src.CanonicalURL = importer.CanonicalizeURL(src.URL)
 		}
 	}
 
@@ -94,6 +100,7 @@ func (s *Server) handleCreateRecipe(w http.ResponseWriter, r *http.Request) {
 		Notes:        req.Notes,
 		Sources:      req.Sources,
 		Tags:         req.Tags,
+		InCookNext:   req.InCookNext,
 		CreatedBy:    user.Email,
 	})
 	if err != nil {
@@ -175,7 +182,9 @@ func (s *Server) handlePatchRecipe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.Sources != nil {
-		for _, src := range *req.Sources {
+		sources := *req.Sources
+		for i := range sources {
+			src := &sources[i]
 			if !validSourceKind(strings.TrimSpace(src.Kind)) {
 				writeError(w, http.StatusBadRequest, "source kind must be one of url, wayback, book, person")
 				return
@@ -184,7 +193,11 @@ func (s *Server) handlePatchRecipe(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusBadRequest, "source label is required")
 				return
 			}
+			if strings.TrimSpace(src.URL) != "" && strings.TrimSpace(src.CanonicalURL) == "" {
+				src.CanonicalURL = importer.CanonicalizeURL(src.URL)
+			}
 		}
+		req.Sources = &sources
 	}
 
 	recipe, err := s.store.UpdateRecipe(r.Context(), id, store.UpdateRecipeInput{
@@ -245,6 +258,87 @@ func (s *Server) handlePatchRecipeVersion(w http.ResponseWriter, r *http.Request
 	if req.CookTimeMin.Set && req.CookTimeMin.Value != nil && *req.CookTimeMin.Value < 0 {
 		writeError(w, http.StatusBadRequest, "cook_time_min must not be negative")
 		return
+	}
+
+	// When iterating an open Experiment via its freeform what_changed text box
+	// (without manual ingredient/step arrays), derive the updated structured
+	// version from the Experiment's base version using the AI editor.
+	if req.WhatChanged != nil &&
+		req.Ingredients == nil &&
+		req.Steps == nil &&
+		req.Servings == nil &&
+		!req.PrepTimeMin.Set &&
+		!req.CookTimeMin.Set {
+		recipe, err := s.store.GetRecipe(r.Context(), recipeID)
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "recipe version not found")
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to load recipe")
+			return
+		}
+		var target *store.RecipeVersion
+		for i := range recipe.Versions {
+			if recipe.Versions[i].ID == versionID {
+				target = &recipe.Versions[i]
+				break
+			}
+		}
+		if target == nil {
+			writeError(w, http.StatusNotFound, "recipe version not found")
+			return
+		}
+		if target.Role == "archived" {
+			writeError(w, http.StatusConflict, "archived recipe versions cannot be edited")
+			return
+		}
+		if target.Role == "experiment" {
+			if strings.TrimSpace(*req.WhatChanged) == "" {
+				writeError(w, http.StatusBadRequest, "what_changed is required")
+				return
+			}
+			if s.experimentEditor == nil {
+				writeError(w, http.StatusServiceUnavailable, "experiment AI editor is not configured")
+				return
+			}
+			baseVersion := recipe.ActiveVersion
+			if target.ParentVersionID != nil {
+				for _, v := range recipe.Versions {
+					if v.ID == *target.ParentVersionID {
+						baseVersion = v
+						break
+					}
+				}
+			}
+			edited, err := s.experimentEditor.EditExperiment(r.Context(), importer.ExperimentEditInput{
+				RecipeTitle: recipe.Title,
+				BaseVersion: baseVersion,
+				WhatChanged: *req.WhatChanged,
+			})
+			if err != nil {
+				if errors.Is(err, importer.ErrExperimentEditFailed) {
+					writeError(w, http.StatusUnprocessableEntity, err.Error())
+					return
+				}
+				s.logger.Error("experiment AI edit failed", "error", err)
+				writeError(w, http.StatusBadGateway, "failed to apply experiment changes")
+				return
+			}
+			req.Servings = &edited.Servings
+			req.ServingsUnit = &edited.ServingsUnit
+			req.PrepTimeMin = store.OptionalInt{Set: true, Value: edited.PrepTimeMin}
+			req.CookTimeMin = store.OptionalInt{Set: true, Value: edited.CookTimeMin}
+			req.Ingredients = &edited.Ingredients
+			req.Steps = &edited.Steps
+			req.WhatChanged = &edited.WhatChanged
+			if req.Notes == nil {
+				req.Notes = &edited.Notes
+			}
+			if req.Name == nil && target.Name == store.GenerateExperimentTitle(target.WhatChanged) {
+				req.Name = &edited.Name
+			}
+		}
 	}
 
 	version, err := s.store.UpdateRecipeVersion(r.Context(), recipeID, versionID, store.UpdateRecipeVersionInput{

@@ -2,11 +2,14 @@ package server_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
+	"github.com/kewalaka/recipe-lab/internal/importer"
 	"github.com/kewalaka/recipe-lab/internal/server"
 	"github.com/kewalaka/recipe-lab/internal/store"
 )
@@ -421,3 +424,140 @@ func TestLabExperimentVariantAndHistoryLifecycle(t *testing.T) {
 		t.Fatalf("expected archived variant token to be excluded from FTS5, got %+v", ftsVarAfterList.Recipes)
 	}
 }
+
+type mockExperimentEditor struct {
+	fn func(ctx context.Context, input importer.ExperimentEditInput) (importer.ExperimentEditResult, error)
+}
+
+func (m *mockExperimentEditor) EditExperiment(ctx context.Context, input importer.ExperimentEditInput) (importer.ExperimentEditResult, error) {
+	return m.fn(ctx, input)
+}
+
+func TestExperimentAIEditorSeamAndGracefulErrors(t *testing.T) {
+	s := newTestStore(t, "stu@example.com")
+
+	var editorCalls int
+	editor := &mockExperimentEditor{
+		fn: func(_ context.Context, input importer.ExperimentEditInput) (importer.ExperimentEditResult, error) {
+			editorCalls++
+			if input.WhatChanged == "trigger-upstream-failure" {
+				return importer.ExperimentEditResult{}, errors.New("foundry timeout")
+			}
+			cook := 10
+			qtyButter := 115.0
+			qtyGarlic := 4.0
+			return importer.ExperimentEditResult{
+				Name:         "Brown butter & 2x garlic",
+				WhatChanged:  input.WhatChanged,
+				Servings:     input.BaseVersion.Servings,
+				ServingsUnit: input.BaseVersion.ServingsUnit,
+				PrepTimeMin:  input.BaseVersion.PrepTimeMin,
+				CookTimeMin:  &cook,
+				Ingredients: []store.Ingredient{
+					{Qty: &qtyButter, Unit: "g", Item: "brown butter"},
+					{Qty: &qtyGarlic, Unit: "cloves", Item: "garlic"},
+				},
+				Steps: []store.Step{
+					{Text: "Roast with brown butter and 4 cloves garlic for 10 minutes."},
+				},
+				Notes: "AI-edited experiment note",
+			}, nil
+		},
+	}
+
+	srv, err := server.New(s, server.Config{
+		AppEnv:           "dev",
+		DevUserEmail:     "stu@example.com",
+		ExperimentEditor: editor,
+	}, nil)
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+
+	// Create a base recipe
+	createRec := httptest.NewRecorder()
+	srv.ServeHTTP(createRec, httptest.NewRequest(http.MethodPost, "/api/recipes", bytes.NewBufferString(`{
+		"title": "Garlic Flatbread",
+		"servings": 4,
+		"prep_time_min": 15,
+		"cook_time_min": 15,
+		"ingredients": [
+			{"qty": 115, "unit": "g", "item": "butter"},
+			{"qty": 2, "unit": "cloves", "item": "garlic"}
+		],
+		"steps": [
+			{"text": "Bake with butter and garlic for 15 minutes."}
+		]
+	}`)))
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("create recipe failed (%d): %s", createRec.Code, createRec.Body.String())
+	}
+	var rec store.Recipe
+	if err := json.Unmarshal(createRec.Body.Bytes(), &rec); err != nil {
+		t.Fatalf("decode recipe: %v", err)
+	}
+
+	// 1. Start Experiment via AI editor seam
+	expRec := httptest.NewRecorder()
+	srv.ServeHTTP(expRec, httptest.NewRequest(http.MethodPost, "/api/recipes/"+rec.ID+"/experiments", bytes.NewBufferString(`{
+		"what_changed": "swap butter for brown butter, double the garlic, cut bake time by 5 mins"
+	}`)))
+	if expRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 from POST /experiments, got %d: %s", expRec.Code, expRec.Body.String())
+	}
+	var exp store.RecipeVersion
+	if err := json.Unmarshal(expRec.Body.Bytes(), &exp); err != nil {
+		t.Fatalf("decode experiment: %v", err)
+	}
+	if exp.Name != "Brown butter & 2x garlic" || exp.CookTimeMin == nil || *exp.CookTimeMin != 10 {
+		t.Fatalf("expected AI-edited title and cook_time_min=10, got %+v", exp)
+	}
+	if len(exp.Ingredients) != 2 || exp.Ingredients[0].Item != "brown butter" || *exp.Ingredients[1].Qty != 4 {
+		t.Fatalf("expected AI-edited ingredients on experiment, got %+v", exp.Ingredients)
+	}
+
+	// 2. Iterate Experiment via PATCH with what_changed
+	iterRec := httptest.NewRecorder()
+	srv.ServeHTTP(iterRec, httptest.NewRequest(http.MethodPatch, "/api/recipes/"+rec.ID+"/versions/"+exp.ID, bytes.NewBufferString(`{
+		"what_changed": "swap butter for brown butter, double the garlic, cut bake time by 5 mins, add flaky sea salt"
+	}`)))
+	if iterRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 from iterating experiment via PATCH, got %d: %s", iterRec.Code, iterRec.Body.String())
+	}
+	if editorCalls != 2 {
+		t.Fatalf("expected ExperimentEditor to be called twice (create + iterate), got %d", editorCalls)
+	}
+
+	// 3. Upstream AI failure returns 502 Bad Gateway
+	failRec := httptest.NewRecorder()
+	srv.ServeHTTP(failRec, httptest.NewRequest(http.MethodPost, "/api/recipes/"+rec.ID+"/experiments", bytes.NewBufferString(`{
+		"what_changed": "trigger-upstream-failure"
+	}`)))
+	if failRec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 Bad Gateway on AI editor error, got %d: %s", failRec.Code, failRec.Body.String())
+	}
+
+	// 4. Unconfigured AI editor in prod returns 503 Service Unavailable
+	prodSrv, err := server.New(s, server.Config{
+		AppEnv:             "prod",
+		PublicBaseURL:      "https://recipelab.example.com",
+		OriginVerifySecret: "origin-secret",
+		SessionSecret:      "session-secret-32-bytes-minimum!",
+		AgentAPIToken:      "agent-token",
+		AgentUserEmail:     "stu@example.com",
+	}, nil)
+	if err != nil {
+		t.Fatalf("prod server.New: %v", err)
+	}
+	unconfReq := httptest.NewRequest(http.MethodPost, "/api/recipes/"+rec.ID+"/experiments", bytes.NewBufferString(`{
+		"what_changed": "try sourdough discard"
+	}`))
+	unconfReq.Header.Set("X-Origin-Verify", "origin-secret")
+	unconfReq.Header.Set("Authorization", "Bearer agent-token")
+	unconfRec := httptest.NewRecorder()
+	prodSrv.ServeHTTP(unconfRec, unconfReq)
+	if unconfRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 Service Unavailable when AI editor is unconfigured in prod, got %d: %s", unconfRec.Code, unconfRec.Body.String())
+	}
+}
+
