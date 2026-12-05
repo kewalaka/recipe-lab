@@ -993,8 +993,14 @@ func CanonicalizeURL(rawURL string) string {
 		u.RawQuery = q.Encode()
 	}
 
-	u.Path = strings.TrimRight(u.Path, "/")
-	u.RawPath = ""
+	escaped := u.EscapedPath()
+	trimmedEscaped := strings.TrimRight(escaped, "/")
+	if trailingSlashes := len(escaped) - len(trimmedEscaped); trailingSlashes > 0 {
+		u.Path = u.Path[:len(u.Path)-trailingSlashes]
+		if u.RawPath != "" {
+			u.RawPath = trimmedEscaped
+		}
+	}
 	return u.String()
 }
 
@@ -1056,55 +1062,23 @@ func (s *Store) FindRecipeByCanonicalURL(ctx context.Context, rawOrCanonicalURL 
 		return nil, nil
 	}
 
-	httpVariant := "http://" + strings.TrimPrefix(canonical, "https://")
-	schemeless := strings.TrimPrefix(canonical, "https://")
-
 	var dup DuplicateRecipe
 	err := s.db.QueryRowContext(ctx, `
 		SELECT r.id, r.title
 		FROM recipe_sources rs
 		JOIN recipes r ON r.id = rs.recipe_id
 		WHERE r.is_retired = 0
-		  AND rs.canonical_url != ''
-		  AND rs.canonical_url IN (?, ?, ?)
+		  AND rs.canonical_url = ?
 		ORDER BY r.created_at DESC, r.id ASC
 		LIMIT 1
-	`, canonical, httpVariant, schemeless).Scan(&dup.ID, &dup.Title)
-	if err == nil {
-		return &dup, nil
+	`, canonical).Scan(&dup.ID, &dup.Title)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
 	}
-	if !errors.Is(err, sql.ErrNoRows) {
+	if err != nil {
 		return nil, fmt.Errorf("find recipe by canonical url: %w", err)
 	}
-
-	// Fallback scan for any source stored with an uncanonicalized URL or legacy canonical_url.
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT r.id, r.title, rs.url, rs.canonical_url
-		FROM recipe_sources rs
-		JOIN recipes r ON r.id = rs.recipe_id
-		WHERE r.is_retired = 0
-		  AND (rs.url != '' OR rs.canonical_url != '')
-		ORDER BY r.created_at DESC, r.id ASC
-	`)
-	if err != nil {
-		return nil, fmt.Errorf("scan recipe sources for duplicate url: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-
-	for rows.Next() {
-		var id, title, rawURL, storedCanonical string
-		if err := rows.Scan(&id, &title, &rawURL, &storedCanonical); err != nil {
-			return nil, fmt.Errorf("scan recipe source duplicate row: %w", err)
-		}
-		if (storedCanonical != "" && CanonicalizeURL(storedCanonical) == canonical) ||
-			(rawURL != "" && CanonicalizeURL(rawURL) == canonical) {
-			return &DuplicateRecipe{ID: id, Title: title}, nil
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate recipe source duplicate rows: %w", err)
-	}
-	return nil, nil
+	return &dup, nil
 }
 
 // FindRecipeByNormalizedTitle looks up an existing non-Retired Recipe whose normalized

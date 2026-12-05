@@ -235,9 +235,13 @@ func (imp *Importer) Import(ctx context.Context, req Request) (Response, error) 
 		}
 		reqCanonical := CanonicalizeURL(rawURL)
 
-		// Stage 1 pre-fetch duplicate check (unless ignore_duplicate or try_wayback is set).
-		if !req.IgnoreDuplicate && !req.TryWayback && imp.duplicates != nil && reqCanonical != "" {
-			if dup, err := imp.duplicates.FindRecipeByCanonicalURL(ctx, reqCanonical); err == nil && dup != nil {
+		// Stage 1 pre-fetch duplicate check (unless ignore_duplicate, try_wayback, or retry_smarter is set).
+		if !req.IgnoreDuplicate && !req.TryWayback && !req.RetrySmarter && imp.duplicates != nil && reqCanonical != "" {
+			dup, err := imp.duplicates.FindRecipeByCanonicalURL(ctx, reqCanonical)
+			if err != nil {
+				return Response{}, fmt.Errorf("check canonical url duplicate for %q: %w", reqCanonical, err)
+			}
+			if dup != nil {
 				return Response{
 					Status:         "duplicate",
 					ExistingRecipe: dup,
@@ -313,8 +317,12 @@ func (imp *Importer) Import(ctx context.Context, req Request) (Response, error) 
 			canonicalURL = fetched.CanonicalURL
 
 			// If the URL redirected to a different canonical URL, check Stage 1 duplicates before AI extraction.
-			if !req.IgnoreDuplicate && imp.duplicates != nil && canonicalURL != "" && canonicalURL != reqCanonical {
-				if dup, err := imp.duplicates.FindRecipeByCanonicalURL(ctx, canonicalURL); err == nil && dup != nil {
+			if !req.IgnoreDuplicate && !req.RetrySmarter && imp.duplicates != nil && canonicalURL != "" && canonicalURL != reqCanonical {
+				dup, err := imp.duplicates.FindRecipeByCanonicalURL(ctx, canonicalURL)
+				if err != nil {
+					return Response{}, fmt.Errorf("check redirected canonical url duplicate for %q: %w", canonicalURL, err)
+				}
+				if dup != nil {
 					return Response{
 						Status:         "duplicate",
 						ExistingRecipe: dup,
@@ -431,9 +439,11 @@ func (imp *Importer) Import(ctx context.Context, req Request) (Response, error) 
 	// Stage 2 post-extract duplicate check by normalized title against non-retired recipes.
 	var possibleDuplicate *store.DuplicateRecipe
 	if imp.duplicates != nil && strings.TrimSpace(extracted.Title) != "" {
-		if dup, dupErr := imp.duplicates.FindRecipeByNormalizedTitle(ctx, extracted.Title); dupErr == nil && dup != nil {
-			possibleDuplicate = dup
+		dup, dupErr := imp.duplicates.FindRecipeByNormalizedTitle(ctx, extracted.Title)
+		if dupErr != nil {
+			return Response{}, fmt.Errorf("check normalized title duplicate for %q: %w", extracted.Title, dupErr)
 		}
+		possibleDuplicate = dup
 	}
 
 	return Response{
@@ -624,9 +634,14 @@ func detectSoftDeadPage(requestedURL, finalURL string, parsed ParsedHTML) (strin
 		lastFinSegment = lowerFinPath[idx+1:]
 	}
 
+	lowerReqPath := strings.ToLower(reqPath)
+	isPrefixHubTruncation := finSegments == 1 &&
+		reqSegments >= 2 &&
+		strings.HasPrefix(lowerReqPath, lowerFinPath+"/")
+
 	if genericHubPaths[lowerFinPath] ||
 		strings.HasSuffix(lastFinSegment, "-recipes") ||
-		(reqSegments >= 2 && finSegments < reqSegments) {
+		isPrefixHubTruncation {
 		return "That recipe link redirected to a general category page instead of a specific recipe.", true
 	}
 
@@ -1019,7 +1034,9 @@ var (
 
 func looksLikeIngredientLine(s string) bool {
 	trimmed := strings.TrimSpace(s)
-	trimmed = strings.TrimSpace(leadingBulletRe.ReplaceAllString(trimmed, ""))
+	if leadingBulletRe.MatchString(trimmed) {
+		return true
+	}
 	return ingredientQtyRe.MatchString(trimmed)
 }
 

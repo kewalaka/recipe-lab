@@ -104,6 +104,7 @@ export function QuickImportView({
   const [candidateImageUrl, setCandidateImageUrl] = useState('');
   const [keepCandidateImage, setKeepCandidateImage] = useState(true);
   const [sourceDrawerOpen, setSourceDrawerOpen] = useState(false);
+  const [lastDraftOptions, setLastDraftOptions] = useState<ExtractionRunOptions>({});
 
   // Editable draft fields
   const [title, setTitle] = useState('');
@@ -207,6 +208,35 @@ export function QuickImportView({
     setSaveError(null);
   };
 
+  const startBlankDraft = (initialSource?: ImportSourceDraft | null) => {
+    clearOutcomeBanners();
+    setExtractError(null);
+    const fallbackUrl = urlInput.trim();
+    const sourceToUse: ImportSourceDraft | null =
+      initialSource ??
+      attachedSource ??
+      (fallbackUrl ? { kind: 'url', label: 'Web Import', url: fallbackUrl } : null);
+    populateDraft(
+      {
+        title: '',
+        description: '',
+        servings: 4,
+        servings_unit: 'servings',
+        prep_time_min: null,
+        cook_time_min: null,
+        ingredients: [],
+        steps: [],
+        notes: '',
+        tags: [],
+        sources: sourceToUse ? [sourceToUse] : [],
+      },
+      textInput.trim(),
+      false,
+      null
+    );
+    setLastDraftOptions({});
+  };
+
   const runExtraction = async (options: ExtractionRunOptions = {}) => {
     const retrySmarter = Boolean(options.retrySmarter);
     const ignoreDuplicate = Boolean(options.ignoreDuplicate);
@@ -246,6 +276,11 @@ export function QuickImportView({
       switch (res.status) {
         case 'ok':
           clearOutcomeBanners();
+          setLastDraftOptions({
+            ignoreDuplicate: ignoreDuplicate || undefined,
+            tryWayback: tryWayback || undefined,
+            overrideUrl: options.overrideUrl,
+          });
           populateDraft(
             res.draft,
             res.raw_source,
@@ -527,6 +562,35 @@ export function QuickImportView({
               <FileText className="w-3.5 h-3.5" />
               Paste recipe text
             </button>
+            <button
+              type="button"
+              disabled={extracting}
+              onClick={() =>
+                void runExtraction({
+                  retrySmarter: true,
+                  ignoreDuplicate: true,
+                  overrideUrl: notRecipeOutcome.url || undefined,
+                })
+              }
+              className="inline-flex items-center gap-1.5 rounded-full border border-stone-200 bg-white px-4 py-2 text-xs font-semibold text-stone-700 hover:bg-stone-50 disabled:opacity-50 cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${extracting ? 'animate-spin' : ''}`} />
+              Try again
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                startBlankDraft(
+                  notRecipeOutcome.attachedSource ||
+                    (notRecipeOutcome.url
+                      ? { kind: 'url', label: 'Web Import', url: notRecipeOutcome.url }
+                      : null)
+                )
+              }
+              className="inline-flex items-center gap-1.5 rounded-full border border-stone-200 bg-white px-4 py-2 text-xs font-semibold text-stone-700 hover:bg-stone-50 cursor-pointer"
+            >
+              Enter manually
+            </button>
           </div>
         </div>
       )}
@@ -645,14 +709,24 @@ export function QuickImportView({
             </span>
           )}
 
-          <button
-            type="submit"
-            disabled={extracting || (!urlInput.trim() && !textInput.trim())}
-            className="inline-flex items-center gap-2 rounded-full bg-stone-900 px-5 py-2.5 text-sm font-medium text-white hover:bg-stone-800 disabled:opacity-50 cursor-pointer"
-          >
-            <Sparkles className="w-4 h-4" />
-            {extracting ? 'Extracting…' : 'Extract Recipe'}
-          </button>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              disabled={extracting}
+              onClick={() => startBlankDraft()}
+              className="inline-flex items-center gap-1.5 rounded-full border border-stone-200 px-4 py-2.5 text-sm font-medium text-stone-700 hover:bg-stone-50 disabled:opacity-50 cursor-pointer"
+            >
+              Enter manually
+            </button>
+            <button
+              type="submit"
+              disabled={extracting || (!urlInput.trim() && !textInput.trim())}
+              className="inline-flex items-center gap-2 rounded-full bg-stone-900 px-5 py-2.5 text-sm font-medium text-white hover:bg-stone-800 disabled:opacity-50 cursor-pointer"
+            >
+              <Sparkles className="w-4 h-4" />
+              {extracting ? 'Extracting…' : 'Extract Recipe'}
+            </button>
+          </div>
         </div>
       </form>
 
@@ -675,15 +749,24 @@ export function QuickImportView({
               )}
             </div>
 
-            <button
-              type="button"
-              disabled={extracting}
-              onClick={() => void runExtraction({ retrySmarter: true })}
-              className="inline-flex items-center gap-1.5 rounded-full border border-stone-200 px-3.5 py-1.5 text-xs font-medium text-stone-700 hover:bg-stone-50 disabled:opacity-50 cursor-pointer"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${extracting ? 'animate-spin' : ''}`} />
-              Try again
-            </button>
+            {Boolean(
+              rawSource || urlInput.trim() || textInput.trim() || lastDraftOptions.overrideUrl
+            ) && (
+              <button
+                type="button"
+                disabled={extracting}
+                onClick={() =>
+                  void runExtraction({
+                    ...lastDraftOptions,
+                    retrySmarter: true,
+                  })
+                }
+                className="inline-flex items-center gap-1.5 rounded-full border border-stone-200 px-3.5 py-1.5 text-xs font-medium text-stone-700 hover:bg-stone-50 disabled:opacity-50 cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${extracting ? 'animate-spin' : ''}`} />
+                Try again
+              </button>
+            )}
           </div>
 
           {/* Stage 2 Post-Extract Non-Blocking Possible Duplicate Warning */}

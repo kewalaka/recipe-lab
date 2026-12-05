@@ -596,6 +596,16 @@ func TestImporterDiscriminatedOutcomesWaybackAndDuplicates(t *testing.T) {
 		w.Header().Set("Content-Type", "text/html")
 		_, _ = w.Write([]byte(`<html><head><title>How to Season Cast Iron</title></head><body><article><h1>How to Season Cast Iron</h1><p>Polymerized oil protects your skillet from rust.</p></article></body></html>`))
 	})
+	mux.HandleFunc("/2019/05/chocolate-cake", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/chocolate-cake", http.StatusMovedPermanently)
+	})
+	mux.HandleFunc("/chocolate-cake", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<html><head><title>Chocolate Cake</title></head><body><article><h1>Chocolate Cake</h1><h2>Ingredients</h2><ul><li>200 g plain flour</li><li>150 g sugar</li></ul><h2>Method</h2><p>1. Bake at 180°C for 30 minutes.</p></article></body></html>`))
+	})
+	mux.HandleFunc("/recipes/desserts/pavlova", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/recipes/existing-pavlova", http.StatusMovedPermanently)
+	})
 	mux.HandleFunc("/wayback/available", func(w http.ResponseWriter, r *http.Request) {
 		target := r.URL.Query().Get("url")
 		w.Header().Set("Content-Type", "application/json")
@@ -687,7 +697,7 @@ func TestImporterDiscriminatedOutcomesWaybackAndDuplicates(t *testing.T) {
 		t.Fatalf("expected 0 HTTP fetches and 0 AI calls on Stage 1 duplicate, got upstream=%d ai=%d", upstreamHits.Load(), aiHits.Load())
 	}
 
-	// 1b. ignore_duplicate: true bypasses Stage 1 duplicate check and extracts normally.
+	// 1b. ignore_duplicate: true or retry_smarter: true bypasses Stage 1 duplicate check and extracts normally.
 	ignoreResp, err := imp.Import(ctx, importer.Request{
 		URL:             "http://recipes.example.com/recipes/existing-pavlova",
 		IgnoreDuplicate: true,
@@ -697,6 +707,22 @@ func TestImporterDiscriminatedOutcomesWaybackAndDuplicates(t *testing.T) {
 	}
 	if ignoreResp.Status != "ok" || ignoreResp.Draft.Title != "Pavlova" {
 		t.Fatalf("expected status='ok' when ignore_duplicate=true, got %+v", ignoreResp)
+	}
+
+	retryDupResp, err := imp.Import(ctx, importer.Request{
+		URL:          "http://recipes.example.com/recipes/existing-pavlova",
+		RetrySmarter: true,
+	})
+	if err != nil {
+		t.Fatalf("RetrySmarter on duplicate URL failed: %v", err)
+	}
+	if retryDupResp.Status != "ok" || !retryDupResp.RetriedSmarterPass {
+		t.Fatalf("expected status='ok' with retried_smarter_pass=true when retry_smarter=true, got %+v", retryDupResp)
+	}
+
+	// 1c. CanonicalizeURL preserves escaped path separators (%2F) while trimming literal trailing slashes.
+	if store.CanonicalizeURL("https://recipes.example.com/recipes/a%2Fb/") == store.CanonicalizeURL("https://recipes.example.com/recipes/a/b/") {
+		t.Fatalf("expected escaped separator /recipes/a%%2Fb/ to remain distinct from /recipes/a/b/")
 	}
 
 	// 2. Dead URLs: 404, 410, homepage redirect, generic hub redirect, search redirect, and closed storefront all return status="dead" with can_try_wayback=true.
@@ -716,6 +742,27 @@ func TestImporterDiscriminatedOutcomesWaybackAndDuplicates(t *testing.T) {
 		if resp.Status != "dead" || !resp.CanTryWayback || resp.Reason == "" {
 			t.Fatalf("expected status='dead' with can_try_wayback=true for %q, got %+v", deadURL, resp)
 		}
+	}
+
+	// 2b. Valid restructured permalink redirects (/2019/05/chocolate-cake -> /chocolate-cake and /recipes/desserts/pavlova -> /recipes/existing-pavlova) are NOT flagged as dead.
+	restructuredResp, err := imp.Import(ctx, importer.Request{
+		URL: "http://recipes.example.com/2019/05/chocolate-cake",
+	})
+	if err != nil {
+		t.Fatalf("restructured permalink redirect failed: %v", err)
+	}
+	if restructuredResp.Status != "ok" || restructuredResp.Draft.Title != "Chocolate Cake" {
+		t.Fatalf("expected status='ok' for restructured permalink redirect, got %+v", restructuredResp)
+	}
+	restructuredCatResp, err := imp.Import(ctx, importer.Request{
+		URL:             "http://recipes.example.com/recipes/desserts/pavlova",
+		IgnoreDuplicate: true,
+	})
+	if err != nil {
+		t.Fatalf("restructured category redirect failed: %v", err)
+	}
+	if restructuredCatResp.Status != "ok" || restructuredCatResp.Draft.Title != "Pavlova" {
+		t.Fatalf("expected status='ok' for restructured category redirect, got %+v", restructuredCatResp)
 	}
 
 	// 3. Wayback Machine recovery (try_wayback: true) recovers the recipe, attaches BOTH url and wayback sources, and runs Stage 2 title duplicate check.
@@ -781,6 +828,17 @@ func TestImporterDiscriminatedOutcomesWaybackAndDuplicates(t *testing.T) {
 	}
 	if aiHits.Load()-beforeAI != 1 {
 		t.Fatalf("expected NotRecipeError to not retry smart model (1 AI call), got %d calls", aiHits.Load()-beforeAI)
+	}
+
+	// 6. Quantity-free bulleted ingredients without an explicit Ingredients heading are recognized.
+	bulletSaladResp, err := imp.Import(ctx, importer.Request{
+		Text: "Garden Salad\n- cos lettuce\n- ripe tomatoes\nMethod:\n1. Toss together with olive oil.",
+	})
+	if err != nil {
+		t.Fatalf("bulleted ingredients without heading failed: %v", err)
+	}
+	if bulletSaladResp.Status != "ok" || len(bulletSaladResp.Draft.Ingredients) != 2 {
+		t.Fatalf("expected 2 bulleted ingredients in draft, got %+v", bulletSaladResp)
 	}
 }
 
