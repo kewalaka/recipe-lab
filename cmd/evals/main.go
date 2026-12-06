@@ -15,11 +15,12 @@ import (
 
 func main() {
 	var (
-		model       = flag.String("model", envOr("AZURE_OPENAI_FAST_MODEL", importer.DefaultFastModel), "Model deployment or AI Gateway alias to evaluate")
-		category    = flag.String("category", "", "Optional category filter: extraction, conversion, experiment, safety")
-		concurrency = flag.Int("concurrency", 4, "Concurrent eval workers")
-		outPath     = flag.String("out", "", "Optional path to write JSON eval report")
-		timeout     = flag.Duration("timeout", 5*time.Minute, "Overall eval suite timeout")
+		model                  = flag.String("model", envOr("AZURE_OPENAI_FAST_MODEL", importer.DefaultFastModel), "Model deployment or AI Gateway alias to evaluate")
+		category               = flag.String("category", "", "Optional category filter: extraction, conversion, experiment, safety")
+		concurrency            = flag.Int("concurrency", 4, "Concurrent eval workers")
+		outPath                = flag.String("out", "", "Optional path to write JSON eval report")
+		foundryProjectEndpoint = flag.String("foundry-project-endpoint", strings.TrimSpace(os.Getenv("AZURE_FOUNDRY_PROJECT_ENDPOINT")), "Optional Microsoft Foundry Project endpoint to publish the eval run")
+		timeout                = flag.Duration("timeout", 5*time.Minute, "Overall eval suite timeout")
 	)
 	flag.Parse()
 
@@ -63,6 +64,21 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Printf("\nWrote JSON report to %s\n", *outPath)
+	}
+
+	if *foundryProjectEndpoint != "" {
+		pub, err := evals.PublishToFoundry(ctx, evals.FoundryPublishConfig{
+			ProjectEndpoint: *foundryProjectEndpoint,
+			ClientID:        os.Getenv("AZURE_MANAGED_IDENTITY_CLIENT_ID"),
+		}, report)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: publish eval run to Foundry: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("\nPublished to Microsoft Foundry: eval=%s run=%s status=%s\n", pub.EvalID, pub.RunID, pub.Status)
+		if pub.ReportURL != "" {
+			fmt.Printf("Foundry report URL: %s\n", pub.ReportURL)
+		}
 	}
 
 	if report.Failed > 0 {

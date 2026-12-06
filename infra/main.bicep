@@ -64,6 +64,10 @@ var cognitiveServicesOpenAIUserRoleId = subscriptionResourceId(
   'Microsoft.Authorization/roleDefinitions',
   '5e0bd9bd-7b93-4f28-af87-19fc36ad61bd'
 )
+var foundryUserRoleId = subscriptionResourceId(
+  'Microsoft.Authorization/roleDefinitions',
+  '53ca6127-db72-4b80-b1b0-d745d6d5456d'
+)
 var aiGatewayUserRoleId = subscriptionResourceId(
   'Microsoft.Authorization/roleDefinitions',
   'caad7a21-134e-43f4-a550-c5ffc17e051c'
@@ -258,6 +262,12 @@ module foundry 'br/public:avm/res/cognitive-services/account:0.19.3' = {
             {
               name: guid(foundryResourceId, operatorPrincipalId, cognitiveServicesOpenAIUserRoleId)
               roleDefinitionIdOrName: 'Cognitive Services OpenAI User'
+              principalId: operatorPrincipalId
+              principalType: 'User'
+            }
+            {
+              name: guid(foundryResourceId, operatorPrincipalId, foundryUserRoleId)
+              roleDefinitionIdOrName: foundryUserRoleId
               principalId: operatorPrincipalId
               principalType: 'User'
             }

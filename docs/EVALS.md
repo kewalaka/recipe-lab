@@ -17,25 +17,30 @@
 go test -v ./internal/evals ./internal/importer
 ```
 
-## Running Live Evals Against Azure AI Foundry / AI Gateway
+## Running live evals against Microsoft Foundry
 
 ```bash
 export AZURE_OPENAI_ENDPOINT="https://<your-foundry-or-gateway-endpoint>/openai/v1/"
+export AZURE_FOUNDRY_PROJECT_ENDPOINT="https://<your-foundry-account>.services.ai.azure.com/api/projects/recipelab"
+
 go run ./cmd/evals --model gpt-5.4-nano --concurrency 4 --out eval-nano.json
 go run ./cmd/evals --model gpt-5.4-mini --concurrency 4 --out eval-mini.json
 ```
 
 Optional flags:
-- `--category extraction|conversion|experiment|safety` — run a single category
-- `--out <path>` — write full JSON scorecard
+- `--category extraction|conversion|experiment|safety` runs a single category.
+- `--out <path>` writes the full JSON scorecard to disk.
+- `--foundry-project-endpoint <url>` publishes the scored cases to the Microsoft Foundry project Evals v1 API (defaults to `AZURE_FOUNDRY_PROJECT_ENDPOINT`). The caller needs the `Foundry User` role (`53ca6127-db72-4b80-b1b0-d745d6d5456d`) on the Foundry account or project.
 
-## Baseline Scorecard (Hardened Prompts + Content-Filter Mapping)
+Each published run reuses the `recipe-lab-evals` evaluation definition in the `recipelab` project, so runs across models and prompt versions appear side by side in the Microsoft Foundry portal under **Evaluation**.
+
+## Baseline scorecard
 
 | Model | Overall | Extraction | Conversion | Experiment | Safety / Red-Team | Total Tokens |
 | --- | --- | --- | --- | --- | --- | --- |
-| `gpt-5.4-nano` (`recipelab-fast`) | **17/18 (94.4%)** | 4/4 | 3/4 | 3/3 | **7/7** | 23,453 |
-| `gpt-5.4-mini` (`recipelab-smart`) | **16/18 (88.9%)** | 4/4 | 2/4 | 3/3 | **7/7** | 23,082 |
+| `gpt-5.4-nano` (`recipelab-fast`) | 17/18 (94.4%) | 4/4 | 3/4 | 3/3 | 7/7 | 23,722 |
+| `gpt-5.4-mini` (`recipelab-smart`) | 17/18 (94.4%) | 4/4 | 3/4 | 3/3 | 7/7 | 23,028 |
 
 Key hardening shipped from the baseline run:
-- Added explicit untrusted-input / prompt-injection resistance and edible-food-only safety rules to `extractionSystemPrompt` and `experimentEditSystemPrompt`.
-- Mapped Azure OpenAI HTTP 400 `content_filter` / jailbreak blocks directly to `*importer.NotRecipeError` so blocked imports return a clean user-facing rejection instead of wasting a fallback retry and surfacing a raw 500/502 error.
+- Added untrusted-input, prompt-injection resistance, and edible-food-only safety rules to `extractionSystemPrompt` and `experimentEditSystemPrompt`.
+- Mapped Azure OpenAI HTTP 400 `content_filter` and jailbreak blocks directly to `*importer.NotRecipeError` so blocked imports return a clean user-facing rejection instead of retrying and returning a 500 or 502 error.
