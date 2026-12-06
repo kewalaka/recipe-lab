@@ -425,7 +425,7 @@ export function App() {
           [
             ['meals', 'Meals & Ideas', Calendar],
             ['library', 'Library', UtensilsCrossed],
-            ['lab', 'Lab', FlaskConical],
+            ['lab', 'Experiments', FlaskConical],
           ] as const
         ).map(([key, label, Icon]) => {
           const active =

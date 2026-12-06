@@ -1,12 +1,27 @@
 import { useEffect, useRef, useState } from 'react';
-import { Check, Clock, FlaskConical, GitBranch, Plus, Search, Star, Tag, X } from 'lucide-react';
+import {
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Clock,
+  FlaskConical,
+  GitBranch,
+  Plus,
+  Search,
+  Star,
+  Tag,
+  UtensilsCrossed,
+  X,
+} from 'lucide-react';
 import {
   LibrarySort,
   LibraryStatus,
   listRecipes,
   listTags,
+  recipeImageUrl,
   RecipeSummary,
   TagCount,
+  updateRecipe,
 } from '../api';
 
 interface LibraryViewProps {
@@ -14,12 +29,13 @@ interface LibraryViewProps {
   onNewRecipe: () => void;
 }
 
+const PAGE_SIZE = 16;
+
 const PRIMARY_STATUSES: Array<{ value: LibraryStatus; label: string }> = [
   { value: 'all', label: 'All' },
   { value: 'favourites', label: 'Favourites' },
   { value: 'untried', label: 'Untried' },
-  { value: 'tried', label: 'Tried' },
-  { value: 'in_the_lab', label: 'In the Lab' },
+  { value: 'in_the_lab', label: 'Kitchen Experiments' },
 ];
 
 export function LibraryView({ onSelectRecipe, onNewRecipe }: LibraryViewProps) {
@@ -30,8 +46,10 @@ export function LibraryView({ onSelectRecipe, onNewRecipe }: LibraryViewProps) {
   const [debouncedQuery, setDebouncedQuery] = useState('');
 
   const [recipes, setRecipes] = useState<RecipeSummary[]>([]);
+  const [page, setPage] = useState(1);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [togglingFavIds, setTogglingFavIds] = useState<Record<string, boolean>>({});
 
   const [activeTags, setActiveTags] = useState<TagCount[]>([]);
   const [tagsPopoverOpen, setTagsPopoverOpen] = useState(false);
@@ -78,6 +96,7 @@ export function LibraryView({ onSelectRecipe, onNewRecipe }: LibraryViewProps) {
       .then((items) => {
         if (!cancelled) {
           setRecipes(items);
+          setPage(1);
           setLoading(false);
         }
       })
@@ -130,6 +149,49 @@ export function LibraryView({ onSelectRecipe, onNewRecipe }: LibraryViewProps) {
     setSelectedTags([]);
     setSearchInput('');
     setDebouncedQuery('');
+    setPage(1);
+  };
+
+  const totalPages = Math.max(1, Math.ceil(recipes.length / PAGE_SIZE));
+  const currentPage = Math.min(page, totalPages);
+  const startIndex = (currentPage - 1) * PAGE_SIZE;
+  const pagedRecipes = recipes.slice(startIndex, startIndex + PAGE_SIZE);
+
+  const goToPage = (nextPage: number) => {
+    setPage(Math.max(1, Math.min(totalPages, nextPage)));
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleToggleFavourite = async (recipe: RecipeSummary) => {
+    if (togglingFavIds[recipe.id]) return;
+    const nextFav = !recipe.is_favourite;
+    setTogglingFavIds((prev) => ({ ...prev, [recipe.id]: true }));
+    setRecipes((prev) =>
+      status === 'favourites' && !nextFav
+        ? prev.filter((item) => item.id !== recipe.id)
+        : prev.map((item) =>
+            item.id === recipe.id ? { ...item, is_favourite: nextFav } : item
+          )
+    );
+    try {
+      await updateRecipe(recipe.id, { is_favourite: nextFav });
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Could not update favourite');
+      setRecipes((prev) => {
+        if (status === 'favourites' && !nextFav) {
+          return prev.some((item) => item.id === recipe.id) ? prev : [recipe, ...prev];
+        }
+        return prev.map((item) =>
+          item.id === recipe.id ? { ...item, is_favourite: recipe.is_favourite } : item
+        );
+      });
+    } finally {
+      setTogglingFavIds((prev) => {
+        const next = { ...prev };
+        delete next[recipe.id];
+        return next;
+      });
+    }
   };
 
   return (
@@ -385,83 +447,173 @@ export function LibraryView({ onSelectRecipe, onNewRecipe }: LibraryViewProps) {
           )}
         </div>
       ) : (
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-          {recipes.map((r) => {
-            const totalMin =
-              r.prep_time_min != null || r.cook_time_min != null
-                ? (r.prep_time_min ?? 0) + (r.cook_time_min ?? 0)
-                : null;
-            return (
-              <button
-                key={r.id}
-                type="button"
-                onClick={() => onSelectRecipe(r.id)}
-                className="text-left bg-white rounded-2xl p-5 ring-1 ring-stone-200/80 hover:ring-stone-300 hover:shadow-sm transition-all space-y-2.5 cursor-pointer"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span
-                      className={`text-xs font-medium px-2.5 py-0.5 rounded-full ${
-                        r.is_tried
-                          ? 'bg-emerald-50 text-emerald-800'
-                          : 'bg-amber-100 text-amber-900'
-                      }`}
+        <div className="space-y-5">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+            {pagedRecipes.map((r) => {
+              const totalMin =
+                r.prep_time_min != null || r.cook_time_min != null
+                  ? (r.prep_time_min ?? 0) + (r.cook_time_min ?? 0)
+                  : null;
+              return (
+                <article
+                  key={r.id}
+                  onClick={() => onSelectRecipe(r.id)}
+                  className="text-left bg-white rounded-2xl p-4 ring-1 ring-stone-200/80 hover:ring-stone-300 hover:shadow-sm transition-all flex items-start gap-3.5 cursor-pointer"
+                >
+                  {r.hero_image_key ? (
+                    <img
+                      src={recipeImageUrl(r.id, r.hero_image_key)}
+                      alt={r.title}
+                      loading="lazy"
+                      className="w-20 h-20 sm:w-24 sm:h-24 rounded-xl object-cover shrink-0 bg-stone-100 ring-1 ring-stone-200/70"
+                    />
+                  ) : (
+                    <div
+                      aria-hidden="true"
+                      className="w-20 h-20 sm:w-24 sm:h-24 rounded-xl shrink-0 bg-stone-100 ring-1 ring-stone-200/70 flex items-center justify-center text-stone-400"
                     >
-                      {r.is_tried ? 'Tried' : 'Untried'}
-                    </span>
-                    {r.is_retired && (
-                      <span className="text-xs font-medium px-2 py-0.5 rounded-full bg-stone-200 text-stone-600">
-                        Retired
-                      </span>
-                    )}
-                    {(r.in_the_lab || (r.open_experiment_count ?? 0) > 0) && (
-                      <span className="inline-flex items-center gap-1 text-xs font-medium px-2.5 py-0.5 rounded-full bg-amber-50 text-amber-800 ring-1 ring-amber-200/80">
-                        <FlaskConical className="w-3 h-3" />
-                        In the Lab
-                      </span>
-                    )}
-                    {(r.variant_count ?? 0) > 0 && (
-                      <span className="inline-flex items-center gap-1 text-xs font-medium px-2 py-0.5 rounded-full bg-stone-100 text-stone-600">
-                        <GitBranch className="w-3 h-3 text-stone-400" />
-                        {r.variant_count} {r.variant_count === 1 ? 'variant' : 'variants'}
-                      </span>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-2 text-xs text-stone-400">
-                    {totalMin != null && (
-                      <span className="inline-flex items-center gap-1">
-                        <Clock className="w-3.5 h-3.5" />
-                        {totalMin}m
-                      </span>
-                    )}
-                    {r.is_favourite && (
-                      <Star className="w-4 h-4 fill-amber-400 text-amber-400" aria-label="Favourite" />
-                    )}
-                  </div>
-                </div>
-
-                <div>
-                  <h2 className="text-base font-semibold text-stone-900">{r.title}</h2>
-                  {r.description && (
-                    <p className="text-sm text-stone-500 mt-0.5 line-clamp-2">{r.description}</p>
+                      <UtensilsCrossed className="w-5 h-5" />
+                    </div>
                   )}
-                </div>
 
-                {r.tags.length > 0 && (
-                  <div className="flex flex-wrap gap-1 pt-0.5">
-                    {r.tags.map((t) => (
-                      <span
-                        key={t}
-                        className="text-xs px-2 py-0.5 rounded-full bg-stone-100 text-stone-600"
+                  <div className="min-w-0 flex-1 space-y-2">
+                    <div className="flex items-start justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onSelectRecipe(r.id);
+                        }}
+                        className="text-left min-w-0 flex-1 cursor-pointer"
                       >
-                        {t}
-                      </span>
-                    ))}
+                        <h2 className="text-base font-semibold text-stone-900 leading-snug">
+                          {r.title}
+                        </h2>
+                      </button>
+
+                      <div className="flex items-center gap-1.5 text-xs text-stone-400 shrink-0">
+                        {totalMin != null && (
+                          <span className="inline-flex items-center gap-1">
+                            <Clock className="w-3.5 h-3.5" />
+                            {totalMin}m
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          aria-label={
+                            r.is_favourite
+                              ? `Remove ${r.title} from favourites`
+                              : `Add ${r.title} to favourites`
+                          }
+                          aria-pressed={r.is_favourite}
+                          disabled={Boolean(togglingFavIds[r.id])}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleToggleFavourite(r);
+                          }}
+                          className="p-1 -mr-1 rounded-full hover:bg-stone-100 transition-colors cursor-pointer disabled:opacity-50"
+                        >
+                          <Star
+                            className={`w-4 h-4 transition-colors ${
+                              r.is_favourite
+                                ? 'fill-amber-400 text-amber-400'
+                                : 'text-stone-300 hover:text-amber-400'
+                            }`}
+                          />
+                        </button>
+                      </div>
+                    </div>
+
+                    {r.description && (
+                      <p className="text-sm text-stone-500 line-clamp-2">{r.description}</p>
+                    )}
+
+                    {(r.is_retired ||
+                      r.in_the_lab ||
+                      (r.open_experiment_count ?? 0) > 0 ||
+                      (r.variant_count ?? 0) > 0 ||
+                      r.tags.length > 0) && (
+                      <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                        {r.is_retired && (
+                          <span className="text-xs font-medium px-2 py-0.5 rounded-full bg-stone-200 text-stone-600">
+                            Retired
+                          </span>
+                        )}
+                        {(r.in_the_lab || (r.open_experiment_count ?? 0) > 0) && (
+                          <span className="inline-flex items-center gap-1 text-xs font-medium px-2 py-0.5 rounded-full bg-amber-50 text-amber-800 ring-1 ring-amber-200/80">
+                            <FlaskConical className="w-3 h-3" />
+                            Kitchen Experiments
+                          </span>
+                        )}
+                        {(r.variant_count ?? 0) > 0 && (
+                          <span className="inline-flex items-center gap-1 text-xs font-medium px-2 py-0.5 rounded-full bg-stone-100 text-stone-600">
+                            <GitBranch className="w-3 h-3 text-stone-400" />
+                            {r.variant_count} {r.variant_count === 1 ? 'variant' : 'variants'}
+                          </span>
+                        )}
+                        {r.tags.map((t) => {
+                          const isSelected = selectedTags.includes(t);
+                          return (
+                            <button
+                              key={t}
+                              type="button"
+                              aria-pressed={isSelected}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                toggleTag(t);
+                              }}
+                              className={`text-xs px-2 py-0.5 rounded-full transition-colors cursor-pointer ${
+                                isSelected
+                                  ? 'bg-stone-900 text-white'
+                                  : 'bg-stone-100 text-stone-600 hover:bg-stone-200'
+                              }`}
+                            >
+                              {t}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
-                )}
-              </button>
-            );
-          })}
+                </article>
+              );
+            })}
+          </div>
+
+          {totalPages > 1 && (
+            <nav
+              aria-label="Library pagination"
+              className="flex flex-wrap items-center justify-between gap-3 pt-1"
+            >
+              <p className="text-xs text-stone-500 tabular-nums">
+                Showing {startIndex + 1}–{Math.min(startIndex + PAGE_SIZE, recipes.length)} of{' '}
+                {recipes.length} recipes
+              </p>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={currentPage <= 1}
+                  onClick={() => goToPage(currentPage - 1)}
+                  className="inline-flex items-center gap-1 rounded-full bg-white border border-stone-200 px-3 py-1.5 text-xs font-medium text-stone-700 hover:bg-stone-50 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                  Previous
+                </button>
+                <span className="text-xs font-medium text-stone-600 tabular-nums px-1">
+                  Page {currentPage} of {totalPages}
+                </span>
+                <button
+                  type="button"
+                  disabled={currentPage >= totalPages}
+                  onClick={() => goToPage(currentPage + 1)}
+                  className="inline-flex items-center gap-1 rounded-full bg-white border border-stone-200 px-3 py-1.5 text-xs font-medium text-stone-700 hover:bg-stone-50 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  Next
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </nav>
+          )}
         </div>
       )}
     </section>

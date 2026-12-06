@@ -50,17 +50,17 @@ test('starts an experiment, inspects side-by-side diffs in Lab, and resolves int
   ).toBeVisible();
   await expect(page.getByTestId('lab-badge-count')).toBeVisible();
 
-  // 3. Check the Library "In the Lab" filter pill
+  // 3. Check the Library "Kitchen Experiments" filter pill
   const nav = page.getByRole('navigation', { name: 'Primary navigation' });
   await nav.getByRole('button', { name: 'Library' }).click();
 
   const statusGroup = page.getByRole('group', { name: 'Status filter' });
-  await statusGroup.getByRole('button', { name: 'In the Lab' }).click();
+  await statusGroup.getByRole('button', { name: 'Kitchen Experiments' }).click();
   await expect(page.getByText(recipeTitle)).toBeVisible();
 
-  // 4. Open the Lab tab and inspect the side-by-side Active vs. Experiment diff
-  await nav.getByRole('button', { name: 'Lab' }).click();
-  await expect(page.getByRole('heading', { name: 'Lab' })).toBeVisible();
+  // 4. Open the Experiments tab and inspect the side-by-side Active vs. Experiment diff
+  await nav.getByRole('button', { name: 'Experiments' }).click();
+  await expect(page.getByRole('heading', { name: 'Kitchen Experiments' })).toBeVisible();
 
   const expCard = page.locator('article').filter({ hasText: recipeTitle });
   await expect(expCard).toBeVisible();
@@ -80,7 +80,7 @@ test('starts an experiment, inspects side-by-side diffs in Lab, and resolves int
   await nav.getByRole('button', { name: 'Library' }).click();
   await statusGroup.getByRole('button', { name: 'All' }).click();
 
-  const libraryCard = page.getByRole('button').filter({ hasText: recipeTitle });
+  const libraryCard = page.locator('article').filter({ hasText: recipeTitle });
   await expect(libraryCard).toContainText('1 variant');
   await libraryCard.click();
 
@@ -95,7 +95,7 @@ test('starts an experiment, inspects side-by-side diffs in Lab, and resolves int
   await page.getByRole('button', { name: 'Start Experiment' }).click();
   await expect(page.getByText('Open Experiment')).toBeVisible();
 
-  await nav.getByRole('button', { name: 'Lab' }).click();
+  await nav.getByRole('button', { name: 'Experiments' }).click();
   const secondExpCard = page.locator('article').filter({ hasText: recipeTitle });
   await expect(secondExpCard).toBeVisible();
   await secondExpCard.getByRole('button', { name: 'Make Active' }).click();
@@ -103,7 +103,7 @@ test('starts an experiment, inspects side-by-side diffs in Lab, and resolves int
 
   // 6. Verify promoted Active version and collapsible immutable History on Recipe Detail
   await nav.getByRole('button', { name: 'Library' }).click();
-  await page.getByRole('button').filter({ hasText: recipeTitle }).click();
+  await page.locator('article').filter({ hasText: recipeTitle }).click();
 
   await expect(
     versionGroup.getByRole('button', { name: /Active version · Add flaky sea salt before/ })

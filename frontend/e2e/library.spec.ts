@@ -43,7 +43,7 @@ test('Library status pills, AND tag filtering, live search, and inline tag editi
   await expect(page.getByRole('heading', { name: retired.title })).toBeHidden();
 
   // Status pills: Favourites, Untried, Retired, then back to All.
-  await page.getByRole('button', { name: 'Favourites' }).click();
+  await page.getByRole('button', { name: 'Favourites', exact: true }).click();
   await expect(page.getByRole('heading', { name: pasta.title })).toBeVisible();
   await expect(page.getByRole('heading', { name: curry.title })).toBeHidden();
 
@@ -75,6 +75,25 @@ test('Library status pills, AND tag filtering, live search, and inline tag editi
   await page.getByRole('button', { name: 'Remove tag filter italian' }).click();
   await expect(page.getByRole('heading', { name: curry.title })).toBeVisible();
   await page.getByRole('button', { name: 'Remove tag filter weeknight' }).click();
+
+  // Clicking a tag directly on a Library card filters by that tag without opening the recipe.
+  const curryCard = page.locator('article', { hasText: curry.title });
+  await curryCard.getByRole('button', { name: 'indian', exact: true }).click();
+  await expect(page).toHaveURL(/\/$/);
+  await expect(page.getByRole('heading', { name: curry.title })).toBeVisible();
+  await expect(page.getByRole('heading', { name: pasta.title })).toBeHidden();
+  await page.getByRole('button', { name: 'Remove tag filter indian' }).click();
+
+  // Clicking the favourite star directly on a Library card toggles favourite inline.
+  await curryCard.getByRole('button', { name: `Add ${curry.title} to favourites` }).click();
+  await expect(page).toHaveURL(/\/$/);
+  await expect(
+    curryCard.getByRole('button', { name: `Remove ${curry.title} from favourites` })
+  ).toBeVisible();
+  await curryCard.getByRole('button', { name: `Remove ${curry.title} from favourites` }).click();
+  await expect(
+    curryCard.getByRole('button', { name: `Add ${curry.title} to favourites` })
+  ).toBeVisible();
 
   // Live debounced search by ingredient prefix ("garam").
   await page.getByLabel('Search recipes').fill('garam');

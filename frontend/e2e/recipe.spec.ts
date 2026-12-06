@@ -11,7 +11,7 @@ test('Countertop Dock shell renders and creates + views a Recipe via unified Qui
   const nav = page.getByRole('navigation', { name: 'Primary navigation' });
   await expect(nav.getByRole('button', { name: 'Meals & Ideas' })).toBeVisible();
   await expect(nav.getByRole('button', { name: 'Library' })).toBeVisible();
-  await expect(nav.getByRole('button', { name: 'Lab' })).toBeVisible();
+  await expect(nav.getByRole('button', { name: 'Experiments' })).toBeVisible();
   await expect(nav.getByRole('button', { name: 'Import' })).toHaveCount(0);
 
   // Clicking "+ New Recipe" from Library opens Quick Import directly.
@@ -85,12 +85,12 @@ test('Quick Import extracts pasted recipe text into review studio and saves to L
   await page.getByRole('checkbox', { name: /Pin to Cook Next/i }).check();
   await page.getByRole('button', { name: 'Save to Library' }).click();
 
-  // Redirects to saved Recipe detail view with Untried + Cook Next state and preserved Original text.
+  // Redirects to saved Recipe detail view with Untried + Cook Next state and clean ingredients without Original line.
   await expect(page).toHaveURL(/\/recipes\/.+/);
   await expect(page.getByRole('heading', { name: expectedNormalizedTitle })).toBeVisible();
   await expect(page.getByText('Untried', { exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Cook Next' })).toHaveAttribute('aria-pressed', 'true');
-  await expect(page.getByText('Original: 1 lb zucchini, grated')).toBeVisible();
+  await expect(page.getByText('Original: 1 lb zucchini, grated')).toHaveCount(0);
 });
 
 test('Quick Import handles Stage 1 & 2 duplicates, dead/Wayback recovery, hero photo toggle, and blocked paste fallback', async ({
