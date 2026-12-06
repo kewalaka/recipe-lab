@@ -135,3 +135,108 @@ func TestScoreExtractionTagHygiene(t *testing.T) {
 		t.Fatalf("expected forbidden tag failures for baking/noodles, got %v", failures)
 	}
 }
+
+func TestSyncFoundryCatalogEvaluators(t *testing.T) {
+	var registered []string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Foundry-Features") != "Evaluations=V1Preview" {
+			t.Errorf("missing Foundry-Features header: %q", r.Header.Get("Foundry-Features"))
+		}
+		if r.URL.Query().Get("api-version") != "2025-11-15-preview" {
+			t.Errorf("unexpected api-version: %q", r.URL.Query().Get("api-version"))
+		}
+		var body struct {
+			Name       string `json:"name"`
+			Definition struct {
+				Type       string `json:"type"`
+				PromptText string `json:"prompt_text"`
+			} `json:"definition"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatalf("decode catalog body: %v", err)
+		}
+		if body.Definition.Type != "prompt" || !strings.Contains(body.Definition.PromptText, "{{response}}") {
+			t.Errorf("unexpected prompt definition for %s: %+v", body.Name, body.Definition)
+		}
+		registered = append(registered, r.URL.Path)
+		_ = json.NewEncoder(w).Encode(map[string]any{"name": body.Name, "version": "1"})
+	}))
+	defer srv.Close()
+
+	res, err := evals.SyncFoundryCatalogEvaluators(context.Background(), evals.FoundryPublishConfig{
+		ProjectEndpoint: srv.URL,
+		TokenCredential: staticTokenCred{token: "test-token"},
+		HTTPClient:      srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("SyncFoundryCatalogEvaluators failed: %v", err)
+	}
+	if len(res) != 2 || len(registered) != 2 {
+		t.Fatalf("expected 2 registered evaluators, got %d (%v)", len(res), registered)
+	}
+	if registered[0] != "/evaluators/culinary_conversion_rubric/versions" || registered[1] != "/evaluators/recipe_clarity_rubric/versions" {
+		t.Fatalf("unexpected catalog paths: %v", registered)
+	}
+}
+
+func TestRunFoundryRedTeam(t *testing.T) {
+	var gotScenario, gotDataSourceType, gotTargetModel string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/openai/evals":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{}})
+		case r.Method == http.MethodPost && r.URL.Path == "/openai/evals":
+			var body struct {
+				DataSourceConfig struct {
+					Scenario string `json:"scenario"`
+				} `json:"data_source_config"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Fatalf("decode red team eval: %v", err)
+			}
+			gotScenario = body.DataSourceConfig.Scenario
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "eval_rt_1"})
+		case r.Method == http.MethodPost && r.URL.Path == "/openai/evals/eval_rt_1/runs":
+			var body struct {
+				DataSource struct {
+					Type   string `json:"type"`
+					Target struct {
+						Model string `json:"model"`
+					} `json:"target"`
+				} `json:"data_source"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Fatalf("decode red team run: %v", err)
+			}
+			gotDataSourceType = body.DataSource.Type
+			gotTargetModel = body.DataSource.Target.Model
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":         "evalrun_rt_1",
+				"status":     "queued",
+				"report_url": "https://ai.azure.com/redteam/eval_rt_1/runs/evalrun_rt_1",
+			})
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	res, err := evals.RunFoundryRedTeam(context.Background(), evals.FoundryRedTeamConfig{
+		ProjectEndpoint: srv.URL,
+		TargetModel:     "gpt-5.4-nano",
+		TokenCredential: staticTokenCred{token: "test-token"},
+		HTTPClient:      srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("RunFoundryRedTeam failed: %v", err)
+	}
+	if gotScenario != "red_team" || gotDataSourceType != "azure_ai_red_team" || gotTargetModel != "gpt-5.4-nano" {
+		t.Fatalf("unexpected red team payload: scenario=%q ds=%q model=%q", gotScenario, gotDataSourceType, gotTargetModel)
+	}
+	if res.EvalID != "eval_rt_1" || res.RunID != "evalrun_rt_1" {
+		t.Fatalf("unexpected red team result: %+v", res)
+	}
+}

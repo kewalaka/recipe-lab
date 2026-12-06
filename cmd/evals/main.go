@@ -23,9 +23,52 @@ func main() {
 		evalName               = flag.String("eval-name", "", "Optional Microsoft Foundry evaluation name (default: Recipe Lab AI Evals v2)")
 		judgeModel             = flag.String("judge-model", envOr("AZURE_OPENAI_SMART_MODEL", importer.DefaultSmartModel), "Model deployment used for Foundry LLM rubrics and built-in evaluators")
 		foundryProjectEndpoint = flag.String("foundry-project-endpoint", strings.TrimSpace(os.Getenv("AZURE_FOUNDRY_PROJECT_ENDPOINT")), "Optional Microsoft Foundry Project endpoint to publish the eval run")
+		syncCatalog            = flag.Bool("sync-catalog", false, "Register custom rubric evaluators in the Microsoft Foundry Evaluator Catalog and exit (unless combined with eval flags)")
+		redTeam                = flag.Bool("red-team", false, "Run a cloud AI Red Teaming scan in Microsoft Foundry against --model and exit (unless combined with eval flags)")
+		redTeamName            = flag.String("red-team-name", "", "Optional Microsoft Foundry Red Team evaluation name (default: Recipe Lab Red Team)")
 		timeout                = flag.Duration("timeout", 5*time.Minute, "Overall eval suite timeout")
 	)
 	flag.Parse()
+
+	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+	defer cancel()
+
+	if *syncCatalog || *redTeam {
+		if *foundryProjectEndpoint == "" {
+			fmt.Fprintln(os.Stderr, "error: --foundry-project-endpoint or AZURE_FOUNDRY_PROJECT_ENDPOINT is required for --sync-catalog / --red-team")
+			os.Exit(2)
+		}
+		if *syncCatalog {
+			results, err := evals.SyncFoundryCatalogEvaluators(ctx, evals.FoundryPublishConfig{
+				ProjectEndpoint: *foundryProjectEndpoint,
+				ClientID:        os.Getenv("AZURE_MANAGED_IDENTITY_CLIENT_ID"),
+			})
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: sync Foundry catalog evaluators: %v\n", err)
+				os.Exit(1)
+			}
+			for _, r := range results {
+				fmt.Printf("Registered Foundry catalog evaluator: %s (version %s)\n", r.Name, r.Version)
+			}
+		}
+		if *redTeam {
+			res, err := evals.RunFoundryRedTeam(ctx, evals.FoundryRedTeamConfig{
+				ProjectEndpoint: *foundryProjectEndpoint,
+				RedTeamName:     *redTeamName,
+				TargetModel:     *model,
+				ClientID:        os.Getenv("AZURE_MANAGED_IDENTITY_CLIENT_ID"),
+			})
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: start Foundry red team run: %v\n", err)
+				os.Exit(1)
+			}
+			fmt.Printf("Started Microsoft Foundry Red Team scan: eval=%s run=%s status=%s\n", res.EvalID, res.RunID, res.Status)
+			if res.ReportURL != "" {
+				fmt.Printf("Foundry Red Team report URL: %s\n", res.ReportURL)
+			}
+		}
+		return
+	}
 
 	endpoint := strings.TrimSpace(os.Getenv("AZURE_OPENAI_ENDPOINT"))
 	if endpoint == "" {
@@ -44,9 +87,6 @@ func main() {
 		fmt.Fprintf(os.Stderr, "error: initialize FoundryExtractor: %v\n", err)
 		os.Exit(2)
 	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
-	defer cancel()
 
 	report := evals.Run(ctx, extractor, evals.DefaultSuite(), evals.RunOptions{
 		Model:       *model,
