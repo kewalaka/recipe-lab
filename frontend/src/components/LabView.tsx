@@ -219,7 +219,7 @@ export function LabView({ onSelectRecipe, onLabChanged }: LabViewProps) {
     <section className="space-y-6">
       <div className="flex items-center justify-between">
         <div>
-          <h1 className="text-2xl font-semibold tracking-tight text-stone-900">The Lab</h1>
+          <h1 className="text-2xl font-semibold tracking-tight text-stone-900">Kitchen Experiments</h1>
           <p className="text-sm text-stone-500 mt-0.5">
             Open experiments compared side-by-side against the Active version.
           </p>
@@ -243,7 +243,7 @@ export function LabView({ onSelectRecipe, onLabChanged }: LabViewProps) {
 
       {loading ? (
         <div className="bg-white rounded-2xl p-8 ring-1 ring-stone-200/80 text-sm text-stone-500">
-          Loading Lab experiments...
+          Loading Kitchen Experiments...
         </div>
       ) : items.length === 0 ? (
         <div className="bg-white rounded-2xl p-10 ring-1 ring-stone-200/80 text-center space-y-2">

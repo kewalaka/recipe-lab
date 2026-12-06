@@ -1397,7 +1397,7 @@ export function RecipeDetail({
                   {selectedVersion.ingredients.map((ing, idx) => (
                     <li key={idx} className="space-y-0.5">
                       <div className="flex gap-2">
-                        <span className="font-medium text-stone-900">
+                        <span className="font-medium text-stone-900 whitespace-nowrap shrink-0">
                           {[ing.qty, ing.unit].filter(Boolean).join(' ')}
                         </span>
                         <span className="text-stone-700">
@@ -1407,11 +1407,6 @@ export function RecipeDetail({
                           ) : null}
                         </span>
                       </div>
-                      {ing.original_text ? (
-                        <p className="text-xs text-stone-400">
-                          Original: <span className="italic">{ing.original_text}</span>
-                        </p>
-                      ) : null}
                     </li>
                   ))}
                 </ul>
