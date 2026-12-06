@@ -1,5 +1,8 @@
-@description('Azure region for all Recipe Lab resources.')
+@description('Azure region for core Recipe Lab resources (ACA, Storage, AI Gateway, App Insights).')
 param location string = 'australiaeast'
+
+@description('Azure region for Microsoft Foundry and its project. Defaults to swedencentral for full Foundry evaluation and red-teaming support.')
+param foundryLocation string = 'swedencentral'
 
 @description('Base name prefix for Recipe Lab resources.')
 param namePrefix string = 'recipelab'
@@ -49,7 +52,14 @@ var identityName = 'id-${namePrefix}'
 var storageAccountName = toLower(take('st${namePrefix}${uniqueSuffix}', 24))
 var litestreamContainerName = 'litestream'
 var heroImagesContainerName = 'hero-images'
-var foundryName = toLower(take('aif-${namePrefix}-${uniqueSuffix}', 32))
+var foundryName = toLower(
+  take(
+    foundryLocation == location
+      ? 'aif-${namePrefix}-${uniqueSuffix}'
+      : 'aif-${namePrefix}-${take(foundryLocation, 3)}-${uniqueSuffix}',
+    32
+  )
+)
 var aiGatewayName = toLower(take('aigw-${namePrefix}-${uniqueSuffix}', 24))
 var logAnalyticsName = 'log-${namePrefix}'
 var appInsightsName = 'appi-${namePrefix}'
@@ -207,7 +217,7 @@ module foundry 'br/public:avm/res/cognitive-services/account:0.19.3' = {
   name: 'avm-${foundryName}'
   params: {
     name: foundryName
-    location: location
+    location: foundryLocation
     kind: 'AIServices'
     sku: 'S0'
     customSubDomainName: foundryName
@@ -322,7 +332,7 @@ resource foundryAccount 'Microsoft.CognitiveServices/accounts@2025-06-01' existi
 resource foundryProject 'Microsoft.CognitiveServices/accounts/projects@2025-06-01' = {
   parent: foundryAccount
   name: 'recipelab'
-  location: location
+  location: foundryLocation
   identity: {
     type: 'SystemAssigned'
   }
