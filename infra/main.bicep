@@ -570,24 +570,12 @@ resource aiGatewayRoleAssignmentOperator 'Microsoft.Authorization/roleAssignment
   }
 }
 
-@description('Cloudflare IPv4 CIDR ranges permitted to reach ACA Express ingress (https://www.cloudflare.com/ips-v4/).')
-param allowedIngressCidrs array = [
-  '173.245.48.0/20'
-  '103.21.244.0/22'
-  '103.22.200.0/22'
-  '103.31.4.0/22'
-  '141.101.64.0/18'
-  '108.162.192.0/18'
-  '190.93.240.0/20'
-  '188.114.96.0/20'
-  '197.234.240.0/22'
-  '198.41.128.0/17'
-  '162.158.0.0/15'
-  '104.16.0.0/13'
-  '104.24.0.0/14'
-  '172.64.0.0/13'
-  '131.0.72.0/22'
-]
+// ACA Express caps ingress.ipSecurityRestrictions at 10 rules (12+ fail revision provisioning
+// with "InvalidRequest: The upstream request was rejected"), so Cloudflare's 15 IPv4 CIDRs
+// cannot all fit without dropping traffic. Origin protection is enforced by X-Origin-Verify
+// middleware in the Go server; leave empty on ACA Express unless a smaller CIDR allowlist is needed.
+@description('Optional IPv4 CIDR ranges permitted to reach ACA Express ingress (max 10 rules on ACA Express).')
+param allowedIngressCidrs array = []
 
 var ingressIpSecurityRestrictions = [
   for (cidr, idx) in allowedIngressCidrs: {

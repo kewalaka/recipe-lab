@@ -2,6 +2,9 @@ name = "recipe-lab-proxy"
 main = "src/index.js"
 compatibility_date = "2026-01-01"
 
+[observability]
+enabled = true
+
 routes = [
   { pattern = "recipelab.eat/*", zone_name = "recipelab.eat" }
 ]
