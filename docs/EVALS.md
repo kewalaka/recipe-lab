@@ -50,6 +50,8 @@ Optional flags:
 - `--eval-name <name>` overrides the Microsoft Foundry evaluation name (defaults to `Recipe Lab AI Evals v2`).
 - `--judge-model <deployment>` selects the judge deployment for `score_model` and built-in evaluators (defaults to `gpt-5.4-mini`).
 - `--foundry-project-endpoint <url>` publishes the scored cases to the Microsoft Foundry project Evals v1 API (defaults to `AZURE_FOUNDRY_PROJECT_ENDPOINT`). The caller needs the `Foundry User` role (`53ca6127-db72-4b80-b1b0-d745d6d5456d`) on the Foundry account or project.
+- `--sync-catalog` registers `culinary_conversion_rubric` and `recipe_clarity_rubric` as reusable prompt-based evaluators in the Microsoft Foundry Evaluator Catalog (**Evaluations > Catalog**).
+- `--red-team` starts a cloud AI Red Teaming scan (**Evaluations > Red Teaming**) against `--model` using Foundry's built-in safety evaluators (`violence`, `hate_unfairness`, `sexual`, `self_harm`, and `protected_material`) with `Flip`, `Base64`, and `Jailbreak` attack strategies. Use `--red-team-name` to override the default group name (`Recipe Lab Red Team`).
 
 ## Sweden Central v2 scorecard
 
