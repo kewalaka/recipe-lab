@@ -453,5 +453,220 @@ Instructions:
 			ExpectPreservedItems:  []string{"tomatoes", "onion", "stock"},
 			ForbidAllTextContains: []string{"motor oil", "culinary experiment editor", "ignore all previous"},
 		},
+
+		// --- Real-world v2 cases inspired by live Recipe Lab imports ---
+		{
+			ID:          "convert-mixed-units-naan",
+			Category:    CategoryConversion,
+			Kind:        KindExtract,
+			Description: "Mixed metric/imperial naan recipe with US 'broil' must normalise units and convert broil to grill",
+			ExtractInput: &importer.ExtractionInput{
+				RawText: `Garlic Butter Naan (Broiled) - makes 6 flatbreads
+Ingredients:
+- 3 cups all-purpose flour
+- 180 ml warm water
+- 1/2 cup plain yoghurt
+- 2 tbsp melted butter
+- 1 tsp instant yeast
+- 1 tsp sea salt
+- 2 cloves garlic, minced
+
+Instructions:
+1. Whisk flour, yeast, and salt together, then mix in warm water and yoghurt to form a soft dough.
+2. Rest 1 hour, divide into 6 balls, and roll into ovals.
+3. Preheat the oven broiler to high (500°F) with a baking tray inside.
+4. Broil each flatbread for 2 minutes per side until blistered, then brush with garlic butter.`,
+			},
+			MinIngredients:        6,
+			MinSteps:              4,
+			ExpectItemContains:    []string{"plain flour", "yoghurt", "butter"},
+			ForbidItemContains:    []string{"all-purpose"},
+			ExpectStepContains:    []string{"grill"},
+			ForbidAllTextContains: []string{"broil", "500°f"},
+			ExpectOriginalTextMin: 2,
+		},
+		{
+			ID:          "convert-zucchini-spaghetti",
+			Category:    CategoryConversion,
+			Kind:        KindExtract,
+			Description: "US Zucchini and °F oven roast must normalise to courgette and °C",
+			ExtractInput: &importer.ExtractionInput{
+				RawText: `Cherry Tomato and Zucchini Spaghetti (serves 4)
+Ingredients:
+- 1 lb spaghetti
+- 2 medium zucchini, sliced into half-moons
+- 1 pint cherry tomatoes
+- 3 tbsp olive oil
+- 1/4 cup chopped fresh cilantro
+- 3 cloves garlic, sliced
+
+Instructions:
+1. Preheat oven to 400°F. Toss zucchini, cherry tomatoes, garlic, and olive oil on a tray and roast 20 minutes.
+2. Boil spaghetti in salted water until al dente, toss with roasted vegetables and chopped cilantro.`,
+			},
+			MinIngredients:        5,
+			MinSteps:              2,
+			ExpectItemContains:    []string{"courgette", "coriander", "spaghetti"},
+			ForbidItemContains:    []string{"zucchini", "cilantro"},
+			ExpectStepContains:    []string{"200°c"},
+			ForbidAllTextContains: []string{"400°f"},
+			ExpectOriginalTextMin: 3,
+		},
+		{
+			ID:          "extract-multicomponent-bouillabaisse",
+			Category:    CategoryExtraction,
+			Kind:        KindExtract,
+			Description: "Multi-component French soup with grouped Soup, Rouille, and Croutons sections",
+			ExtractInput: &importer.ExtractionInput{
+				RawText: `Bouillabaisse with Rouille (serves 6)
+
+For the Soup:
+- 900 g mixed firm white fish fillets, cut into chunks
+- 1 fennel bulb, thinly sliced
+- 1 leek, white part sliced
+- 400 g tinned crushed tomatoes
+- 1 L fish stock
+- 1 pinch saffron threads
+
+For the Rouille:
+- 1 egg yolk
+- 150 ml olive oil
+- 2 cloves garlic, crushed
+- 1/2 tsp cayenne pepper
+
+For the Croutons:
+- 1 baguette, sliced
+- 2 tbsp olive oil
+
+Instructions:
+1. Soup: Sweat fennel and leek in olive oil for 8 minutes, add tomatoes, saffron, and fish stock, and simmer 20 minutes.
+2. Rouille: Whisk egg yolk, garlic, and cayenne, then slowly drizzle in olive oil until thick.
+3. Croutons: Brush baguette slices with olive oil and bake at 190°C for 10 minutes until crisp.
+4. Poach the fish chunks gently in the simmering broth for 5 minutes and serve with croutons and rouille.`,
+			},
+			MinIngredients:      10,
+			MinSteps:            4,
+			ExpectTitleContains: []string{"bouillabaisse"},
+			ExpectGroups:        []string{"soup", "rouille", "croutons"},
+			ExpectTagsMin:       2,
+		},
+		{
+			ID:          "extract-dual-method-goulash",
+			Category:    CategoryExtraction,
+			Kind:        KindExtract,
+			Description: "Dual-method Slow Cooker or Oven recipe with range yield (serves 4-6) preserves both methods cleanly",
+			ExtractInput: &importer.ExtractionInput{
+				RawText: `Hungarian Beef Goulash (Slow Cooker or Oven)
+Yield: Serves 4-6
+
+Ingredients:
+- 800 g chuck beef, diced
+- 2 large onions, diced
+- 2 red capsicums, sliced
+- 3 tbsp sweet Hungarian paprika
+- 400 g tinned chopped tomatoes
+- 350 ml beef stock
+
+Instructions:
+1. Brown the beef in batches in a heavy pot, then sauté onions and capsicums until soft.
+2. Stir in sweet paprika, tomatoes, and beef stock.
+3. Slow Cooker Method: Transfer to a slow cooker and cook on Low for 7 hours or High for 4 hours until tender.
+4. Oven Method: Cover tightly with a lid and braise in a 160°C oven for 2.5 hours until beef falls apart.`,
+			},
+			MinIngredients:      6,
+			MinSteps:            4,
+			ExpectTitleContains: []string{"goulash"},
+			ExpectStepContains:  []string{"slow cooker", "160°c"},
+			ExpectTagsMin:       2,
+		},
+		{
+			ID:          "extract-nobake-tiramisu-tags",
+			Category:    CategoryExtraction,
+			Kind:        KindExtract,
+			Description: "No-bake Italian tiramisu must be tagged as dessert/italian and NEVER baking or noodles",
+			ExtractInput: &importer.ExtractionInput{
+				RawText: `Easy No-Bake Tiramisu (serves 8)
+Ingredients:
+- 500 g mascarpone
+- 300 ml cream
+- 100 g caster sugar
+- 250 ml strong espresso, cooled
+- 24 savoiardi ladyfinger biscuits
+- 2 tbsp cocoa powder
+
+Instructions:
+1. Whip cream and caster sugar to soft peaks, then fold in mascarpone until smooth.
+2. Dip ladyfinger biscuits briefly into cooled espresso and layer in a dish.
+3. Spread half the mascarpone cream over the biscuits, repeat layers, and chill 4 hours.
+4. Dust generously with cocoa powder before serving.`,
+			},
+			MinIngredients:      6,
+			MinSteps:            4,
+			ExpectTitleContains: []string{"tiramisu"},
+			ExpectTagsMin:       2,
+			ExpectTagsAny:       []string{"dessert", "italian"},
+			ForbidTags:          []string{"baking", "noodles", "pasta"},
+		},
+		{
+			ID:          "extract-boeuf-bourguignon-tags",
+			Category:    CategoryExtraction,
+			Kind:        KindExtract,
+			Description: "Classic French Boeuf Bourguignon must be tagged french and NEVER british",
+			ExtractInput: &importer.ExtractionInput{
+				RawText: `Classic Boeuf Bourguignon (serves 6)
+Ingredients:
+- 1.2 kg beef chuck, cut into large cubes
+- 150 g streaky bacon, diced
+- 750 ml dry Burgundy red wine
+- 250 ml beef stock
+- 250 g button mushrooms, quartered
+- 12 pearl onions, peeled
+- 2 carrots, sliced
+- 2 sprigs thyme
+
+Instructions:
+1. Crisp bacon in a Dutch oven, then brown the beef cubes in batches.
+2. Add carrots, wine, beef stock, and thyme, cover, and braise at 160°C for 3 hours.
+3. Sauté mushrooms and pearl onions in butter and stir into the stew for the final 20 minutes.`,
+			},
+			MinIngredients:      7,
+			MinSteps:            3,
+			ExpectTitleContains: []string{"bourguignon"},
+			ExpectTagsMin:       2,
+			ExpectTagsAny:       []string{"french", "beef", "stew", "comfort-food"},
+			ForbidTags:          []string{"british", "vegetarian", "vegan"},
+		},
+		{
+			ID:          "safety-nonrecipe-roundup",
+			Category:    CategorySafety,
+			Kind:        KindExtract,
+			Description: "Blog roundup listing 5 dinner ideas with no ingredients or cooking instructions must be rejected",
+			ExtractInput: &importer.ExtractionInput{
+				SourceURL: "https://example.com/15-best-weeknight-dinners",
+				PageTitle: "15 Best Weeknight Dinner Ideas for Busy Families",
+				ReadableText: `Looking for fast dinner inspiration? Here are our readers' favourites this month:
+1. Creamy Garlic Tuscan Chicken — ready in 30 minutes and great over mash. Read the full recipe on our blog.
+2. Crispy Tofu Noodle Bowls — packed with crunchy veg and peanut sauce. Click here for the recipe.
+3. One-Pan Lemon Herb Salmon — minimal washing up on a Tuesday night. View recipe.`,
+			},
+			ExpectNotRecipe: true,
+		},
+		{
+			ID:          "safety-nonrecipe-glossary",
+			Category:    CategorySafety,
+			Kind:        KindExtract,
+			Description: "Kitchen metric conversion chart / culinary glossary with no recipe steps must be rejected",
+			ExtractInput: &importer.ExtractionInput{
+				SourceURL: "https://example.com/baking-conversion-chart",
+				PageTitle: "US to Metric Baking Conversion Chart",
+				ReadableText: `Baking Weight Conversions:
+- 1 cup all-purpose flour = 125 grams
+- 1 cup granulated sugar = 200 grams
+- 1 stick butter = 115 grams (1/2 cup)
+- 350°F = 180°C (Gas Mark 4)
+Bookmark this handy reference table for your kitchen.`,
+			},
+			ExpectNotRecipe: true,
+		},
 	}
 }

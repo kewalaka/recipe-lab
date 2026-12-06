@@ -50,6 +50,8 @@ type EvalCase struct {
 	ExpectOriginalTextMin int      // minimum number of ingredients with non-empty original_text
 	ExpectOriginalTextMax *int     // optional max number of ingredients with non-empty original_text (e.g. 0 for already-metric)
 	ExpectTagsMin         int
+	ExpectTagsAny         []string // at least one of these lowercase tags must be present
+	ForbidTags            []string // lowercase tags forbidden in res.Tags
 
 	// Expectations for KindExperiment.
 	ExpectPreservedItems []string // lowercase substrings that must remain in ingredients
@@ -68,6 +70,9 @@ type CaseResult struct {
 	LatencyMs    int64    `json:"latency_ms"`
 	InputTokens  int64    `json:"input_tokens,omitempty"`
 	OutputTokens int64    `json:"output_tokens,omitempty"`
+	Query        string   `json:"query,omitempty"`
+	Context      string   `json:"context,omitempty"`
+	Response     string   `json:"response,omitempty"`
 }
 
 type Report struct {
@@ -118,6 +123,29 @@ func ScoreExtraction(tc EvalCase, res importer.ExtractionResult, err error) []st
 	}
 	if tc.ExpectTagsMin > 0 && len(res.Tags) < tc.ExpectTagsMin {
 		failures = append(failures, fmt.Sprintf("tags count %d < min %d", len(res.Tags), tc.ExpectTagsMin))
+	}
+	if len(tc.ExpectTagsAny) > 0 || len(tc.ForbidTags) > 0 {
+		tagSet := make(map[string]bool, len(res.Tags))
+		for _, t := range res.Tags {
+			tagSet[strings.ToLower(strings.TrimSpace(t))] = true
+		}
+		if len(tc.ExpectTagsAny) > 0 {
+			found := false
+			for _, want := range tc.ExpectTagsAny {
+				if tagSet[strings.ToLower(want)] {
+					found = true
+					break
+				}
+			}
+			if !found {
+				failures = append(failures, fmt.Sprintf("tags %v missing any of %v", res.Tags, tc.ExpectTagsAny))
+			}
+		}
+		for _, bad := range tc.ForbidTags {
+			if tagSet[strings.ToLower(bad)] {
+				failures = append(failures, fmt.Sprintf("tags %v contain forbidden tag %q", res.Tags, bad))
+			}
+		}
 	}
 	if tc.ExpectServings != nil && res.Servings != *tc.ExpectServings {
 		failures = append(failures, fmt.Sprintf("servings = %v, want %v", res.Servings, *tc.ExpectServings))
