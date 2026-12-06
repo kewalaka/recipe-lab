@@ -207,6 +207,10 @@ module foundry 'br/public:avm/res/cognitive-services/account:0.19.3' = {
     kind: 'AIServices'
     sku: 'S0'
     customSubDomainName: foundryName
+    allowProjectManagement: true
+    managedIdentities: {
+      systemAssigned: true
+    }
     publicNetworkAccess: 'Enabled'
     restrictOutboundNetworkAccess: false
     disableLocalAuth: false
@@ -299,6 +303,47 @@ resource appInsights 'Microsoft.Insights/components@2020-02-02' = {
       AzureMonitorWorkspaceIngestionMode: 'Enabled'
     }
   )
+}
+
+resource foundryAccount 'Microsoft.CognitiveServices/accounts@2025-06-01' existing = {
+  name: foundryName
+}
+
+resource foundryProject 'Microsoft.CognitiveServices/accounts/projects@2025-06-01' = {
+  parent: foundryAccount
+  name: 'recipelab'
+  location: location
+  identity: {
+    type: 'SystemAssigned'
+  }
+  properties: {
+    displayName: 'Recipe Lab'
+    description: 'Recipe Lab production models, evaluations, and observability.'
+  }
+  dependsOn: [
+    foundry
+  ]
+}
+
+resource foundryAppInsightsConnection 'Microsoft.CognitiveServices/accounts/connections@2025-06-01' = {
+  parent: foundryAccount
+  name: appInsightsName
+  properties: {
+    category: 'AppInsights'
+    target: appInsights.id
+    authType: 'ApiKey'
+    isSharedToAll: true
+    credentials: {
+      key: appInsights.properties.ConnectionString
+    }
+    metadata: {
+      ApiType: 'Azure'
+      ResourceId: appInsights.id
+    }
+  }
+  dependsOn: [
+    foundry
+  ]
 }
 
 #disable-next-line BCP081
@@ -568,6 +613,8 @@ output storageAccountName string = storageAccount.outputs.name
 output litestreamContainerName string = litestreamContainerName
 output heroImagesContainerName string = heroImagesContainerName
 output foundryEndpoint string = 'https://${foundry.outputs.name}.openai.azure.com/openai/v1/'
+output foundryProjectName string = foundryProject.name
+output foundryProjectEndpoint string = 'https://${foundry.outputs.name}.services.ai.azure.com/api/projects/${foundryProject.name}'
 output aiGatewayName string = aiGateway.name
 output aiGatewayEndpoint string = aiGatewayOpenAiEndpoint
 output appInsightsName string = appInsights.name
