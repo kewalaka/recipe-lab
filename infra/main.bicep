@@ -642,6 +642,33 @@ resource containerApp 'Microsoft.App/containerApps@2026-07-01' = {
             cpu: json('0.25')
             memory: '0.5Gi'
           }
+          probes: [
+            {
+              type: 'Startup'
+              httpGet: {
+                path: '/healthz'
+                port: 8080
+                scheme: 'HTTP'
+              }
+              initialDelaySeconds: 0
+              periodSeconds: 1
+              timeoutSeconds: 1
+              failureThreshold: 30
+            }
+            {
+              type: 'Readiness'
+              httpGet: {
+                path: '/healthz'
+                port: 8080
+                scheme: 'HTTP'
+              }
+              initialDelaySeconds: 0
+              periodSeconds: 1
+              timeoutSeconds: 1
+              successThreshold: 1
+              failureThreshold: 3
+            }
+          ]
           env: concat(baseContainerEnv, appContainerEnv)
         }
       ]
