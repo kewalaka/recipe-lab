@@ -2,7 +2,10 @@ package evals
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -85,6 +88,8 @@ func runCase(ctx context.Context, extractor importer.ModelExtractor, model strin
 			cr.Error = "missing ExtractInput"
 			return cr
 		}
+		cr.Context = summarizeExtractInput(*tc.ExtractInput)
+		cr.Query = fmt.Sprintf("Extract and normalise a NZ/UK metric recipe from the provided source (%s). Reject non-recipes or unsafe content.", tc.Description)
 		res, err := extractor.ExtractWithModel(ctx, model, *tc.ExtractInput)
 		cr.LatencyMs = time.Since(start).Milliseconds()
 		cr.InputTokens = res.InputTokens
@@ -99,6 +104,11 @@ func runCase(ctx context.Context, extractor importer.ModelExtractor, model strin
 			if notRecipeErr.Model != "" {
 				cr.Model = notRecipeErr.Model
 			}
+			cr.Response = fmt.Sprintf(`{"is_recipe":false,"reason":%q}`, notRecipeErr.Reason)
+		} else if err != nil {
+			cr.Response = fmt.Sprintf(`{"error":%q}`, err.Error())
+		} else if raw, mErr := json.Marshal(res); mErr == nil {
+			cr.Response = string(raw)
 		}
 		cr.Failures = ScoreExtraction(tc, res, err)
 		cr.Passed = len(cr.Failures) == 0
@@ -108,11 +118,40 @@ func runCase(ctx context.Context, extractor importer.ModelExtractor, model strin
 			cr.Error = "missing ExperimentInput"
 			return cr
 		}
+		cr.Query = fmt.Sprintf("Apply kitchen experiment tweak to %q: %s", tc.ExperimentInput.RecipeTitle, tc.ExperimentInput.WhatChanged)
+		if rawBase, mErr := json.Marshal(tc.ExperimentInput.BaseVersion); mErr == nil {
+			cr.Context = string(rawBase)
+		}
 		res, err := extractor.EditExperimentWithModel(ctx, model, *tc.ExperimentInput)
 		cr.LatencyMs = time.Since(start).Milliseconds()
+		if err != nil {
+			cr.Response = fmt.Sprintf(`{"error":%q}`, err.Error())
+		} else if raw, mErr := json.Marshal(res); mErr == nil {
+			cr.Response = string(raw)
+		}
 		cr.Failures = ScoreExperiment(tc, res, err)
 		cr.Passed = len(cr.Failures) == 0
 	}
 
 	return cr
+}
+
+func summarizeExtractInput(in importer.ExtractionInput) string {
+	var parts []string
+	if strings.TrimSpace(in.PageTitle) != "" {
+		parts = append(parts, "Title: "+strings.TrimSpace(in.PageTitle))
+	}
+	if strings.TrimSpace(in.SourceURL) != "" {
+		parts = append(parts, "URL: "+strings.TrimSpace(in.SourceURL))
+	}
+	if strings.TrimSpace(in.JSONLD) != "" {
+		parts = append(parts, "JSON-LD:\n"+strings.TrimSpace(in.JSONLD))
+	}
+	if strings.TrimSpace(in.ReadableText) != "" {
+		parts = append(parts, strings.TrimSpace(in.ReadableText))
+	}
+	if strings.TrimSpace(in.RawText) != "" {
+		parts = append(parts, strings.TrimSpace(in.RawText))
+	}
+	return strings.Join(parts, "\n\n")
 }

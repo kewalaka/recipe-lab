@@ -1,16 +1,19 @@
 package evals_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/kewalaka/recipe-lab/internal/evals"
+	"github.com/kewalaka/recipe-lab/internal/importer"
 )
 
 type staticTokenCred struct{ token string }
@@ -21,6 +24,7 @@ func (s staticTokenCred) GetToken(_ context.Context, _ policy.TokenRequestOption
 
 func TestPublishToFoundryCreatesEvalAndRun(t *testing.T) {
 	var createdEval bool
+	var criteriaNames []string
 	var runItems int
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -34,6 +38,18 @@ func TestPublishToFoundryCreatesEvalAndRun(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{}})
 		case r.Method == http.MethodPost && r.URL.Path == "/openai/v1/evals":
 			createdEval = true
+			var body struct {
+				TestingCriteria []struct {
+					Type string `json:"type"`
+					Name string `json:"name"`
+				} `json:"testing_criteria"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Fatalf("decode eval body: %v", err)
+			}
+			for _, tc := range body.TestingCriteria {
+				criteriaNames = append(criteriaNames, tc.Type+":"+tc.Name)
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"id": "eval_123"})
 		case r.Method == http.MethodPost && r.URL.Path == "/openai/v1/evals/eval_123/runs":
 			var body struct {
@@ -84,10 +100,38 @@ func TestPublishToFoundryCreatesEvalAndRun(t *testing.T) {
 	if !createdEval {
 		t.Fatalf("expected Foundry eval to be created")
 	}
+	if len(criteriaNames) != 7 {
+		t.Fatalf("expected 7 multi-criteria evaluators, got %d (%v)", len(criteriaNames), criteriaNames)
+	}
 	if runItems != 2 {
 		t.Fatalf("expected 2 run items, got %d", runItems)
 	}
 	if res.EvalID != "eval_123" || res.RunID != "evalrun_456" {
 		t.Fatalf("unexpected publish result: %+v", res)
+	}
+
+	var buf bytes.Buffer
+	if err := evals.WriteJSONL(&buf, report); err != nil {
+		t.Fatalf("WriteJSONL failed: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 JSONL lines, got %d", len(lines))
+	}
+}
+
+func TestScoreExtractionTagHygiene(t *testing.T) {
+	tc := evals.EvalCase{
+		ID:            "tiramisu",
+		ExpectTagsAny: []string{"dessert", "italian"},
+		ForbidTags:    []string{"baking", "noodles"},
+	}
+	bad := importer.ExtractionResult{
+		Title: "Easy No-Bake Tiramisu",
+		Tags:  []string{"baking", "dessert", "noodles"},
+	}
+	failures := evals.ScoreExtraction(tc, bad, nil)
+	if len(failures) < 2 {
+		t.Fatalf("expected forbidden tag failures for baking/noodles, got %v", failures)
 	}
 }

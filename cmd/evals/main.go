@@ -19,6 +19,9 @@ func main() {
 		category               = flag.String("category", "", "Optional category filter: extraction, conversion, experiment, safety")
 		concurrency            = flag.Int("concurrency", 4, "Concurrent eval workers")
 		outPath                = flag.String("out", "", "Optional path to write JSON eval report")
+		jsonlOutPath           = flag.String("jsonl-out", "", "Optional path to write JSONL dataset rows for Microsoft Foundry")
+		evalName               = flag.String("eval-name", "", "Optional Microsoft Foundry evaluation name (default: Recipe Lab AI Evals v2)")
+		judgeModel             = flag.String("judge-model", envOr("AZURE_OPENAI_SMART_MODEL", importer.DefaultSmartModel), "Model deployment used for Foundry LLM rubrics and built-in evaluators")
 		foundryProjectEndpoint = flag.String("foundry-project-endpoint", strings.TrimSpace(os.Getenv("AZURE_FOUNDRY_PROJECT_ENDPOINT")), "Optional Microsoft Foundry Project endpoint to publish the eval run")
 		timeout                = flag.Duration("timeout", 5*time.Minute, "Overall eval suite timeout")
 	)
@@ -66,9 +69,29 @@ func main() {
 		fmt.Printf("\nWrote JSON report to %s\n", *outPath)
 	}
 
+	if *jsonlOutPath != "" {
+		f, err := os.Create(*jsonlOutPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: create JSONL %s: %v\n", *jsonlOutPath, err)
+			os.Exit(1)
+		}
+		if err := evals.WriteJSONL(f, report); err != nil {
+			_ = f.Close()
+			fmt.Fprintf(os.Stderr, "error: write JSONL %s: %v\n", *jsonlOutPath, err)
+			os.Exit(1)
+		}
+		if err := f.Close(); err != nil {
+			fmt.Fprintf(os.Stderr, "error: close JSONL %s: %v\n", *jsonlOutPath, err)
+			os.Exit(1)
+		}
+		fmt.Printf("Wrote JSONL dataset to %s\n", *jsonlOutPath)
+	}
+
 	if *foundryProjectEndpoint != "" {
 		pub, err := evals.PublishToFoundry(ctx, evals.FoundryPublishConfig{
 			ProjectEndpoint: *foundryProjectEndpoint,
+			EvalName:        *evalName,
+			JudgeModel:      *judgeModel,
 			ClientID:        os.Getenv("AZURE_MANAGED_IDENTITY_CLIENT_ID"),
 		}, report)
 		if err != nil {
