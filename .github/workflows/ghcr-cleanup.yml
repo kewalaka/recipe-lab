@@ -1,0 +1,78 @@
+name: GHCR Cleanup
+
+on:
+  schedule:
+    # Weekly on Sunday at 03:00 UTC
+    - cron: '0 3 * * 0'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Log candidate deletions without deleting versions'
+        type: boolean
+        default: false
+
+concurrency:
+  group: ghcr-cleanup
+  cancel-in-progress: false
+
+permissions:
+  packages: write
+
+jobs:
+  prune-ghcr:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Prune old GHCR container versions
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OWNER: ${{ github.repository_owner }}
+          PACKAGE: recipe-lab
+          KEEP_TAGGED: '10'
+          UNTAGGED_RETENTION_DAYS: '14'
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        run: |
+          set -euo pipefail
+
+          cutoff=$(date -u -d "${UNTAGGED_RETENTION_DAYS} days ago" +%Y-%m-%dT%H:%M:%SZ)
+          versions_json=$(gh api --paginate --slurp "/users/${OWNER}/packages/container/${PACKAGE}/versions?per_page=100" | jq 'add // []')
+
+          total=$(jq 'length' <<< "$versions_json")
+          echo "Found ${total} total GHCR versions for ${OWNER}/${PACKAGE} (cutoff for untagged: ${cutoff})."
+
+          # Keep any version tagged "latest" plus the newest KEEP_TAGGED other tagged versions.
+          # Delete older tagged versions and untagged manifests older than UNTAGGED_RETENTION_DAYS.
+          delete_ids=$(jq -r --argjson keep "$KEEP_TAGGED" --arg cutoff "$cutoff" '
+            sort_by(.updated_at) | reverse |
+            (map(select((.metadata.container.tags // []) | index("latest") != null) | .id)) as $latest_ids |
+            (map(select(
+              ((.metadata.container.tags // []) | length > 0) and
+              ((.metadata.container.tags // []) | index("latest") == null)
+            ) | .id) | .[:$keep]) as $recent_tagged_ids |
+            ($latest_ids + $recent_tagged_ids | unique) as $protected |
+            .[] |
+            select(.id as $id | ($protected | index($id)) == null) |
+            select(
+              ((.metadata.container.tags // []) | length > 0) or
+              (.updated_at < $cutoff)
+            ) |
+            "\(.id)\t\(.updated_at)\t\((.metadata.container.tags // []) | join(","))"
+          ' <<< "$versions_json")
+
+          if [[ -z "$delete_ids" ]]; then
+            echo "No GHCR versions eligible for deletion."
+            exit 0
+          fi
+
+          deleted=0
+          while IFS=$'\t' read -r id updated_at tags; do
+            label="${tags:-<untagged>}"
+            if [[ "$DRY_RUN" == "true" ]]; then
+              echo "[dry-run] Would delete version ${id} (updated ${updated_at}, tags: ${label})"
+            else
+              echo "Deleting version ${id} (updated ${updated_at}, tags: ${label})"
+              gh api -X DELETE "/users/${OWNER}/packages/container/${PACKAGE}/versions/${id}"
+              deleted=$((deleted + 1))
+            fi
+          done <<< "$delete_ids"
+
+          echo "Done. Deleted ${deleted} version(s)."

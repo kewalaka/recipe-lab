@@ -9,6 +9,7 @@ on:
       - 'cloudflare/**'
       - '**/*.md'
       - '.github/workflows/infra.yml'
+      - '.github/workflows/ghcr-cleanup.yml'
       - '.github/dependabot.yml'
   workflow_dispatch:
 
